@@ -18,6 +18,7 @@ struct MetadataProvider::CatalogIndex {
 
 MetadataProvider::MetadataProvider(std::filesystem::path root)
     : root_ { std::move(root) }
+    , normalized_root_ { root_.lexically_normal() }
     , catalog_ { std::make_shared<CatalogIndex>() }
 {
 }
@@ -26,9 +27,14 @@ void MetadataProvider::remember_catalog_path(std::uint32_t catalog_id,
     std::uint32_t permanent_id, const std::filesystem::path& path) const
 {
     const std::lock_guard lock { catalog_->mutex };
-    catalog_->paths.insert_or_assign(catalog_id, path);
+    const auto remember = [&](std::uint32_t id) {
+        const auto [it, inserted] = catalog_->paths.try_emplace(id, path);
+        if (!inserted && it->second.native() != path.native())
+            it->second = path;
+    };
+    remember(catalog_id);
     if (permanent_id != catalog_id)
-        catalog_->paths.insert_or_assign(permanent_id, path);
+        remember(permanent_id);
 }
 
 std::optional<std::filesystem::path> MetadataProvider::path_for_catalog_id(

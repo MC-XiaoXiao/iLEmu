@@ -43,6 +43,7 @@
 #include <dynarmic/backend/arm64/fast_dispatch.h>
 #else
 #include <dynarmic/backend/x64/a32_jitstate.h>
+#include <dynarmic/backend/x64/fast_dispatch.h>
 #endif
 #include <dynarmic/backend/x64/exclusive_monitor_friend.h>
 #include <dynarmic/frontend/A32/a32_ir_emitter.h>
@@ -161,7 +162,8 @@ namespace {
         Dynarmic::Backend::Arm64::FastDispatchCache::entry_count;
 #else
     using NativeA32JitState = Dynarmic::Backend::X64::A32JitState;
-    constexpr std::size_t fast_dispatch_table_size = 0x10000U;
+    constexpr std::size_t fast_dispatch_table_size =
+        Dynarmic::Backend::X64::FastDispatchCache::entry_count;
 #endif
     constexpr std::size_t fast_dispatch_entry_bytes =
         sizeof(std::uint64_t) * 2U;
@@ -618,12 +620,12 @@ namespace {
 } // namespace
 
 class JitCallbacks final : public Dynarmic::A32::UserCallbacks
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
     , public Dynarmic::A32::ImmutableCodeClient
 #endif
 {
 public:
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
     bool single_stepping{};
     const SharedImmutableCodeCache* bound_immutable_cache{};
 
@@ -701,6 +703,59 @@ public:
             guard->cache.cert_failed_count.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+
+#if defined(__x86_64__) || defined(_M_X64)
+    bool CertifyCurrentTranslation(std::uint64_t descriptor) const noexcept override
+    {
+        if (FilePageFaultScope::suspended() ||
+            compilation_mode_ == JitCompilationMode::Baseline ||
+            !translation_block_ || constant_dependency_failed_ ||
+            !DescriptorEligible(descriptor))
+            return false;
+        const auto pc = static_cast<std::uint32_t>(descriptor);
+        constexpr auto page_size = AddressSpace::page_size;
+        if (translation_code_page_ != (pc & ~(page_size - 1U)) ||
+            (pc & (page_size - 1U)) > page_size - 4U)
+            return false;
+        try {
+            if (!memory_.verify_canonical_immutable_domain())
+                return false;
+            const auto* guard = memory_.immutable_guard();
+            if (!guard)
+                return false;
+            const auto visit = [&](bool publish) {
+                const auto check_range = [&](std::uint32_t address, std::uint32_t size) {
+                    const auto end = std::uint64_t{address} + size;
+                    if (!size || end > (1ULL << 32))
+                        return false;
+                    for (std::uint64_t base = address & ~(page_size - 1U);
+                         base < end; base += page_size) {
+                        const auto* page = guard->domain->page(static_cast<std::uint32_t>(base));
+                        if (!page || guard->test(guard->excluded_pages, page->bit) ||
+                            guard->cache.is_globally_excluded(page->bit))
+                            return false;
+                        if (publish && !guard->cache.publish(page->bit))
+                            return false;
+                    }
+                    return true;
+                };
+                if (!check_range(translation_code_page_, page_size))
+                    return false;
+                for (const auto& dep : translation_constant_dependencies_) {
+                    if (!check_range(dep.address, dep.size))
+                        return false;
+                }
+                return true;
+            };
+            return visit(false) &&
+                translation_vm_generation_ == memory_.executable_content_generation() &&
+                visit(true) && IsValidatedSharedEntryFast(descriptor) &&
+                translation_vm_generation_ == memory_.executable_content_generation();
+        } catch (...) {
+            return false;
+        }
+    }
+#endif
 
     bool certify_current_template(std::uint64_t descriptor) const noexcept
     {
@@ -885,11 +940,19 @@ public:
         // instructions on another page terminate the block above.
         performance_counters().record_translation_block();
         translation_code_page_ = page;
+#if defined(__x86_64__) || defined(_M_X64)
+        // Only x64 emits newly translated blocks directly into a bound slab.
+        const bool direct = bound_immutable_cache != nullptr;
+        if (direct)
+            translation_vm_generation_ = memory_.executable_content_generation();
+#else
+        constexpr bool direct = false;
+#endif
         // The first Thumb instruction can itself straddle the page. Later
         // instructions already stop at the boundary above. Never publish a
         // one-page artifact for a potentially two-page decode.
         const bool crosses = thumb && address % AddressSpace::page_size == AddressSpace::page_size - 2;
-        translation_block_ = !crosses && (portable_generation_location_ ||
+        translation_block_ = !crosses && (direct || portable_generation_location_ ||
             explicit_artifact_publication_ || native_template_reuse_enabled())
             ? &ir.block
             : nullptr;
@@ -947,16 +1010,24 @@ public:
         native_template_lookup_ = {};
         if (!artifact_store_ || !jit_artifact_producer_fingerprint_available)
             return miss();
+        bool admit_native_pack = true;
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
+        if (bound_immutable_cache && !bound_immutable_cache->slab->immutable_sealed() &&
+            DescriptorEligible(location_descriptor)) {
+            admit_native_pack = false;
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__ANDROID__)
+            // x64 can emit directly into the immutable slab. A prior fallback
+            // translation may still have published a reusable RAM template.
+            if (!artifact_store_->has_persistent_native_cache() &&
+                !artifact_store_->may_have_native_template(static_cast<std::uint32_t>(location_descriptor)))
+                return miss();
+#endif
+        }
+#endif
         try {
             const auto* key = native_artifact_key(location_descriptor);
             if (!key)
                 return miss();
-            bool admit_native_pack = true;
-#if defined(__aarch64__) || defined(_M_ARM64)
-            if (bound_immutable_cache && DescriptorEligible(location_descriptor) &&
-                !bound_immutable_cache->slab->immutable_sealed())
-                admit_native_pack = false;
-#endif
             const auto hash = JitArtifactKeyHash::with_location(native_page_prefix_, location_descriptor);
             auto lookup = artifact_store_->lookup_hashed(*key, hash, artifact_retention_, false,
                 native_template_lookup_receipt_, admit_native_pack);
@@ -964,7 +1035,7 @@ public:
                 lookup.artifact->data.native_template->LocationDescriptor() !=
                     location_descriptor)
                 return miss();
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
             if (!native_entry_covered(key->guest_pc, lookup.artifact->data))
                 return miss();
             native_template_vm_generation_ = memory_.executable_content_generation();
@@ -1015,7 +1086,7 @@ public:
         }
         if (native_template_lookup_ && artifact_store_) {
             bool immutable_resident = false;
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
             immutable_resident = imported && bound_immutable_cache &&
                 native_template_lookup_.artifact->key.location_descriptor == location_descriptor &&
                 IsValidatedSharedEntryFast(location_descriptor) &&
@@ -1846,7 +1917,7 @@ public:
                         !FilePageFaultScope::suspended();
                 };
                 const auto exec_gen = memory_.executable_code_generation();
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
                 const auto before = ObserveState();
 #endif
                 const bool handled = try_fast();
@@ -1859,7 +1930,7 @@ public:
                 }
                 if (handled) {
                     svc_.reset();
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
                     const auto after = ObserveState();
                     if (before.enabled != after.enabled || before.domain_id != after.domain_id ||
                         before.process_epoch != after.process_epoch)
@@ -1880,7 +1951,7 @@ public:
             return;
         }
         if (owner_->svc_handler_) {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
             const auto before = ObserveState();
 #endif
             if (GuestExecutionCoordinator::in_execution_channel()) {
@@ -1889,7 +1960,7 @@ public:
             } else {
                 owner_->svc_handler_(*owner_, immediate);
             }
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
             const auto after = ObserveState();
             if (before.enabled != after.enabled || before.domain_id != after.domain_id ||
                 before.process_epoch != after.process_epoch)
@@ -2384,7 +2455,7 @@ private:
         try {
             const auto pc = static_cast<std::uint32_t>(location_descriptor);
             if ((pc & (AddressSpace::page_size - 1U)) > AddressSpace::page_size - 4U) {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
                 // Native lookup checks explicit coverage before handing off the template.
                 if (use != ArtifactKeyUse::NativeLookup || !DescriptorEligible(location_descriptor))
 #endif
@@ -2637,7 +2708,7 @@ private:
     bool explicit_artifact_publication_ { };
     std::shared_ptr<const Dynarmic::A32::NativeCodeTemplate> produced_native_template_;
     JitArtifactLookup native_template_lookup_;
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
     std::uint64_t native_template_vm_generation_{};
 #endif
     // Only this executor consumes the synchronous lookup/completion pair.
@@ -2651,6 +2722,9 @@ private:
     bool portable_generation_published_ { };
     Dynarmic::IR::Block* translation_block_ { };
     std::uint32_t translation_code_page_ { };
+#if defined(__x86_64__) || defined(_M_X64)
+    std::uint64_t translation_vm_generation_ { };
+#endif
     std::vector<JitConstantDependency> translation_constant_dependencies_;
     bool constant_dependency_failed_ { };
     std::optional<Dynarmic::IR::Block> demand_artifact_;
@@ -2737,7 +2811,7 @@ public:
     {
         if (!two && opc1 == 0 && CRn == CoprocReg::C13 &&
             CRm == CoprocReg::C0 && (opc2 == 2 || opc2 == 3 || opc2 == 7)) {
-            return Callback { &read_thread_pointer, &callbacks_ };
+            return ThreadPointer { };
         }
         return std::monostate { };
     }
@@ -2762,14 +2836,6 @@ public:
 
 private:
     static std::uint64_t noop(void*, std::uint32_t, std::uint32_t) { return 0; }
-
-    static std::uint64_t read_thread_pointer(
-        void* user_arg, std::uint32_t, std::uint32_t)
-    {
-        const auto& callbacks = *reinterpret_cast<JitCallbacks*>(user_arg);
-        const auto* cpu = callbacks.current_cpu();
-        return cpu == nullptr ? 0 : cpu->cthread_self().value_or(0);
-    }
 
     static std::uint64_t write_thread_pointer(
         void* user_arg, std::uint32_t value, std::uint32_t)
@@ -2916,7 +2982,7 @@ public:
             static_cast<std::uint32_t>(execution_slot_),
             single_step ? 1U : ticks };
         const std::unique_lock lock { execution_mutex_ };
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
         callbacks_->single_stepping = single_step;
         // dyld can install its first shared region long after this executor
         // was prepared. Rebind once at a stopped boundary, keeping the
@@ -3125,7 +3191,7 @@ public:
     }
     bool immutable_ready(std::uint64_t descriptor)
     {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
         const auto& cache = execution_context_->immutable_code_cache;
         if (jit_ ? !immutable_bound_ : immutable_binding_rejected_)
             return false;
@@ -3515,6 +3581,7 @@ public:
     [[nodiscard]] std::uint32_t fpscr() const { return jit_->Fpscr(); }
 
     void set_fpscr(std::uint32_t value) { jit_->SetFpscr(value); }
+    void set_thread_pointer(std::uint32_t value) { if (jit_) jit_->SetThreadPointer(value); }
 
 private:
     static void native_code_block_lookup(
@@ -3898,7 +3965,7 @@ private:
         config.maximum_block_instructions =
             jit_compilation_block_limit(callbacks_->compilation_mode());
         config.native_code_slab = execution_context_->bind_native_code_slab();
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
         if (const auto& cache = execution_context_->immutable_code_cache;
             cache && callbacks_->ObserveState().enabled) {
             config.immutable_code_slab = cache->slab.get();
@@ -3977,7 +4044,7 @@ private:
                                  ? std::chrono::steady_clock::now()
                                  : std::chrono::steady_clock::time_point { };
         jit_ = std::make_unique<Dynarmic::A32::Jit>(config);
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
         immutable_bound_ = jit_->ImmutableSlabBound();
         callbacks_->bound_immutable_cache = immutable_bound_
             ? execution_context_->immutable_code_cache.get() : nullptr;
@@ -3988,6 +4055,7 @@ private:
             callbacks_->demand_artifact_catalog_nonempty();
         recorded_dispatch_counters_ = { };
         recorded_shared_cache_state_ = false;
+        recorded_slab_stats_version_ = 0;
         recorded_shared_range_count_ = 0;
         recorded_shared_descriptor_count_ = 0;
         recorded_invalidated_descriptors_ = 0;
@@ -4045,6 +4113,7 @@ private:
         jit_->ExtRegs() = cpu.state_.extension_registers;
         jit_->SetCpsr(cpu.state_.cpsr);
         jit_->SetFpscr(cpu.state_.fpscr);
+        jit_->SetThreadPointer(cpu.state_.cthread_self.value_or(0));
         cpu.active_executor_ = this;
         callbacks_->attach(&cpu, jit_.get());
         if (static_cast<std::uint32_t>(cpu.requested_halt_reason_) != 0) {
@@ -4066,8 +4135,6 @@ private:
         if (!jit_ || !performance_counters().enabled()) {
             return;
         }
-        const auto current = jit_->CodeCacheUsed();
-        const auto committed = logical_committed_code_bytes(current);
         if constexpr (!JitBackendCapabilities::shared_native_cache) {
             performance_counters().record_jit_executor_memory_usage(
                 execution_context_->context_id(), process_id_,
@@ -4075,6 +4142,22 @@ private:
                 executor_local_memory_bytes());
             return;
         }
+        const auto executor_local = executor_local_memory_bytes();
+#if defined(__x86_64__) || defined(_M_X64)
+        // Only the x64 backend advances stats_version on block emission
+        // and segment recycling. ARM64 needs the live counters below.
+        const auto slab_stats_version =
+            execution_context_->native_code_slab()->stats_version();
+        if (slab_stats_version != 0U && recorded_shared_memory_ &&
+            recorded_shared_cache_state_ &&
+            recorded_slab_stats_version_ == slab_stats_version &&
+            recorded_executor_local_bytes_ == executor_local) {
+            return;
+        }
+        recorded_slab_stats_version_ = slab_stats_version;
+#endif
+        const auto current = jit_->CodeCacheUsed();
+        const auto committed = logical_committed_code_bytes(current);
         if (!recorded_shared_memory_ ||
             recorded_shared_used_bytes_ != current ||
             recorded_shared_committed_bytes_ != committed) {
@@ -4131,7 +4214,6 @@ private:
             recorded_avoided_executor_halts_ =
                 cache_stats.avoided_executor_halts;
         }
-        const auto executor_local = executor_local_memory_bytes();
         if (executor_local != recorded_executor_local_bytes_) {
             performance_counters().record_jit_executor_memory_usage(
                 execution_context_->context_id(), process_id_,
@@ -4251,7 +4333,7 @@ private:
         fast_exclusive_bitmap_link_cell_address_ { };
     std::unique_ptr<Dynarmic::A32::Jit> jit_;
     JitHostExecutionBudget host_execution_budget_;
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
     bool immutable_bound_{};
     bool immutable_binding_rejected_{};
 #endif
@@ -4262,6 +4344,7 @@ private:
     std::uint64_t recorded_shared_used_bytes_ { };
     std::uint64_t recorded_shared_committed_bytes_ { };
     bool recorded_shared_cache_state_ { };
+    std::uint64_t recorded_slab_stats_version_ { };
     std::uint64_t recorded_shared_range_count_ { };
     std::uint64_t recorded_shared_descriptor_count_ { };
     std::uint64_t recorded_invalidated_descriptors_ { };
@@ -6704,6 +6787,9 @@ std::optional<std::uint32_t> Cpu::cthread_self() const
 void Cpu::set_cthread_self(std::optional<std::uint32_t> value)
 {
     state_.cthread_self = value;
+    if (active_executor_) {
+        active_executor_->set_thread_pointer(value.value_or(0));
+    }
 }
 CpuThreadState Cpu::capture_thread_state() const
 {
@@ -6723,6 +6809,9 @@ void Cpu::restore_thread_state(CpuThreadState state)
     extension_registers() = state_.extension_registers;
     set_cpsr(state_.cpsr);
     set_fpscr(state_.fpscr);
+    if (active_executor_) {
+        active_executor_->set_thread_pointer(state_.cthread_self.value_or(0));
+    }
 }
 void Cpu::set_svc_handler(SvcHandler handler)
 {

@@ -33,8 +33,8 @@
 .equ draw_elements, draw_arrays + 1
 .equ ring_size, 65536
 .equ page_size, 4096
-.equ max_vertices, 64
-.equ max_indices, 256
+.equ max_vertices, 128
+.equ max_indices, 512
 .equ max_snapshot, 3584
 
 /* Keep in sync with GuestFrontend::gli_commands. */
@@ -378,10 +378,23 @@ gles_enqueue_fog:
     cmp r7, #0
     beq .Lupdate
 .Lcopy:
+    /* Only staged draws and inline data have >= 16 bytes. The setters
+       that need r1-r3 for their shadow have at most 12 stack bytes. */
+    cmp r7, #16
+    blo .Lcopy_word
+.Lcopy_block:
+    ldmia r6!, {r0-r3}
+    stmia r8!, {r0-r3}
+    sub r7, r7, #16
+    cmp r7, #16
+    bhs .Lcopy_block
+    cmp r7, #0
+    beq .Lpublish
+.Lcopy_word:
     ldr r5, [r6], #4
     str r5, [r8], #4
     subs r7, r7, #4
-    bne .Lcopy
+    bne .Lcopy_word
 .Lupdate:
     ldr r5, [r4, #draws]
     cmp r5, #1
@@ -442,24 +455,26 @@ gles_enqueue_fog:
     cmp r2, #0
     blt .Luncertain
     sub r6, r1, #0x1400
-    cmp r6, #6                  /* FLOAT or FIXED */
+    cmp r6, #4                  /* INT, UNSIGNED_INT, FLOAT or FIXED */
+    cmpne r6, #5
+    cmpne r6, #6
     cmpne r6, #12
     moveq r0, r0, lsl #2
     beq .Lwidth
-    cmp r6, #2                  /* SHORT, or UNSIGNED_SHORT for ES2 */
+    cmp r6, #2                  /* SHORT, UNSIGNED_SHORT or HALF_FLOAT */
+    cmpne r6, #11
     beq .Lshort
     cmp r6, #3
     bne .Lbyte
 .Lshort:
-    tst r0, #1                  /* two or four components */
-    bne .Luncertain
     lsl r0, r0, #1
     b .Lwidth
 .Lbyte:
-    cmp r6, #1                  /* four UNSIGNED_BYTE components */
-    cmpeq r0, #4
-    bne .Luncertain
+    cmp r6, #1                  /* BYTE or UNSIGNED_BYTE */
+    bhi .Luncertain
 .Lwidth:
+    /* Non-word formats are valid in VBOs and disabled slots. Only the
+       client copy loop needs word alignment, which it checks per draw. */
     mov r6, #1
     mov r6, r6, lsl r5
     ldr r7, [r4, #buffered]

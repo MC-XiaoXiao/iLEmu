@@ -12,9 +12,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <fstream>
+#include <cstdio>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -70,7 +71,7 @@ namespace {
         std::optional<std::string> argument;
     };
 
-    std::array<std::byte, 4> little_endian_word(std::uint32_t value)
+    [[maybe_unused]] std::array<std::byte, 4> little_endian_word(std::uint32_t value)
     {
         return {
             static_cast<std::byte>(value & 0xffU),
@@ -81,16 +82,21 @@ namespace {
     }
 
     std::optional<InterpreterDirective> read_interpreter_directive(
-        const std::filesystem::path& path)
+        const std::filesystem::path& path, ArmArchitectureVersion architecture,
+        std::shared_ptr<const MachOImage>& cached)
     {
-        std::ifstream input { path, std::ios::binary };
+        const auto close_file = [](std::FILE* file) { std::fclose(file); };
+        std::unique_ptr<std::FILE, decltype(close_file)> input {
+            std::fopen(path.c_str(), "rb"), close_file };
         if (!input) {
             throw std::runtime_error { "cannot open executable: " +
                                        path.string() };
         }
+        cached = MachOImage::cached_executable(path, ::fileno(input.get()), architecture);
+        if (cached)
+            return std::nullopt;
         std::array<char, maximum_interpreter_line> prefix { };
-        input.read(prefix.data(), static_cast<std::streamsize>(prefix.size()));
-        const auto count = static_cast<std::size_t>(input.gcount());
+        const auto count = std::fread(prefix.data(), 1, prefix.size(), input.get());
         if (count < 2 || prefix[0] != '#' || prefix[1] != '!') {
             return std::nullopt;
         }
@@ -208,12 +214,19 @@ MachOImage ProcessImageLoader::parse_catalogued(
     const std::filesystem::path& path) const
 {
     const auto* entry = catalog_ ? catalog_->find_path(path) : nullptr;
-    if (catalog_ == nullptr || entry == nullptr || entry->file_size == 0U ||
-        !entry->uuid || !catalog_->path_is_current(path)) {
+    if (!entry || !entry->file_size || !entry->uuid)
         return MachOImage::parse(path, architecture_);
-    }
-    auto image =
-        MachOImage::parse(path, architecture_, entry->content_identity);
+    // Compare the recorded generation with fstat inside the parser instead
+    // of normalizing, looking up and statting the same path again here.
+    const auto record = std::ranges::find(entry->file_generations, path,
+        &ExecutableCatalogPathGeneration::path);
+    if (record == entry->file_generations.end())
+        return MachOImage::parse(path, architecture_);
+    const auto& g = record->generation;
+    auto image = MachOImage::parse(path, architecture_, entry->content_identity,
+        ImmutableSnapshotKind::RuntimeHot, std::nullopt, {},
+        GuestFileGeneration { g.device, g.inode, g.file_size, g.modified_seconds,
+            g.modified_nanoseconds, g.changed_seconds, g.changed_nanoseconds });
     if (image.file_size() != entry->file_size || image.uuid() != entry->uuid) {
         return MachOImage::parse(path, architecture_);
     }
@@ -229,7 +242,8 @@ PreparedProcessImage ProcessImageLoader::prepare(std::string guest_executable,
     auto mapped_executable = std::move(invocation.executable_path);
     arguments = std::move(invocation.arguments);
 
-    auto executable = parse_catalogued(host_path(mapped_executable));
+    auto executable = invocation.cached ? *invocation.cached
+                                        : parse_catalogued(invocation.host_executable);
     executable.require_supported_encryption();
     if (!executable.dynamic_linker() || !executable.entry_point()) {
         throw std::runtime_error {
@@ -362,6 +376,8 @@ LoadedProcess ProcessLoader::load(PreparedProcessImage prepared,
     if (!core_animation_ogl_is_explicit)
         environment.emplace_back(core_animation_ogl_setting);
 
+    std::vector<AddressSpace::CopyInOperation> stack_writes;
+    stack_writes.reserve(arguments.size() + environment.size() + 2U);
     std::uint32_t string_cursor = stack_top;
     auto push_string = [&](const std::string& value) {
         const auto bytes = static_cast<std::uint32_t>(value.size() + 1);
@@ -372,20 +388,19 @@ LoadedProcess ProcessLoader::load(PreparedProcessImage prepared,
         }
         string_cursor -= bytes;
         const auto* data = reinterpret_cast<const std::byte*>(value.c_str());
-        if (!memory_.copy_in(
-                string_cursor, std::span<const std::byte> { data, bytes })) {
-            throw std::runtime_error { "failed to write initial stack string" };
-        }
+        stack_writes.push_back({ string_cursor, { data, bytes } });
         return string_cursor;
     };
 
     std::vector<std::uint32_t> argument_pointers;
+    argument_pointers.reserve(arguments.size());
     for (auto it = arguments.rbegin(); it != arguments.rend(); ++it) {
         argument_pointers.push_back(push_string(*it));
     }
     std::reverse(argument_pointers.begin(), argument_pointers.end());
 
     std::vector<std::uint32_t> environment_pointers;
+    environment_pointers.reserve(environment.size());
     for (auto it = environment.rbegin(); it != environment.rend(); ++it) {
         environment_pointers.push_back(push_string(*it));
     }
@@ -408,7 +423,7 @@ LoadedProcess ProcessLoader::load(PreparedProcessImage prepared,
     const auto main_header = text_segment->vm_address;
 
     std::vector<std::uint32_t> words;
-    words.reserve(5 + argument_pointers.size() + environment_pointers.size());
+    words.reserve(6 + argument_pointers.size() + environment_pointers.size());
     words.push_back(main_header); // dyld's ARM start shim consumes this first.
     words.push_back(static_cast<std::uint32_t>(argument_pointers.size()));
     words.insert(
@@ -433,14 +448,13 @@ LoadedProcess ProcessLoader::load(PreparedProcessImage prepared,
             "initial stack vectors exceed stack mapping"
         };
     }
-    for (std::size_t index = 0; index < words.size(); ++index) {
-        const auto encoded = little_endian_word(words[index]);
-        if (!memory_.copy_in(
-                stack_pointer + static_cast<std::uint32_t>(index * 4U),
-                encoded)) {
-            throw std::runtime_error { "failed to write initial stack vector" };
-        }
+    if constexpr (std::endian::native != std::endian::little) {
+        for (auto& word : words)
+            word = std::bit_cast<std::uint32_t>(little_endian_word(word));
     }
+    stack_writes.push_back({ stack_pointer, std::as_bytes(std::span { words }) });
+    if (!memory_.copy_in_batch(stack_writes))
+        throw std::runtime_error { "failed to write initial stack vector" };
 
     const auto dyld_entry = *dynamic_linker.entry_point();
     return LoadedProcess {
@@ -461,9 +475,10 @@ ProcessImageLoader::ResolvedInvocation ProcessImageLoader::resolve_invocation(
         arguments.push_back(guest_executable);
     }
     auto mapped_executable = guest_executable;
+    auto host = host_path(mapped_executable);
+    std::shared_ptr<const MachOImage> cached;
     for (std::size_t depth = 0; depth < maximum_interpreter_depth; ++depth) {
-        const auto directive =
-            read_interpreter_directive(host_path(mapped_executable));
+        const auto directive = read_interpreter_directive(host, architecture_, cached);
         if (!directive) {
             break;
         }
@@ -480,14 +495,15 @@ ProcessImageLoader::ResolvedInvocation ProcessImageLoader::resolve_invocation(
         }
         arguments = std::move(interpreter_arguments);
         mapped_executable = directive->path;
+        host = host_path(mapped_executable);
         if (depth + 1U == maximum_interpreter_depth &&
-            read_interpreter_directive(host_path(mapped_executable))) {
+            read_interpreter_directive(host, architecture_, cached)) {
             throw std::runtime_error { "interpreter nesting limit exceeded: " +
                                        guest_executable };
         }
     }
     return ResolvedInvocation { std::move(mapped_executable),
-        std::move(arguments) };
+        std::move(arguments), std::move(host), std::move(cached) };
 }
 
 bool ProcessLoader::validate(std::string guest_executable) const

@@ -228,6 +228,9 @@ public:
         std::shared_ptr<const std::vector<std::byte>> immutable_snapshot = { },
         std::optional<GuestFileGeneration> known_generation = std::nullopt,
         std::shared_ptr<const ImmutableFileView> immutable_file_view = { });
+    // A current, previously parsed binary needs no interpreter prefix read.
+    [[nodiscard]] static std::shared_ptr<const MachOImage> cached_executable(
+        const std::filesystem::path& path, int descriptor, ArmArchitectureVersion architecture);
     [[nodiscard]] static MachOImage64 parse_arm64(
         const std::filesystem::path& path);
     [[nodiscard]] static bool supports_arm32(
@@ -378,6 +381,9 @@ private:
     std::vector<std::uint32_t> function_starts_;
     std::optional<std::string> dynamic_linker_;
     std::optional<std::uint32_t> entry_point_;
+    struct SignatureCache;
+    std::shared_ptr<SignatureCache> signature_cache_;
+    bool segment_ranges_validated_ { };
     std::vector<std::byte> code_signature_entitlements_;
     std::optional<std::pair<std::uint32_t, std::uint32_t>> code_signature_range_;
     std::vector<std::uint32_t> unknown_commands_;

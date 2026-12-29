@@ -14,11 +14,15 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
 #include <type_traits>
 #include <vector>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace ilemu {
 namespace {
@@ -78,14 +82,73 @@ namespace {
     struct Filter {
         std::int32_t first_pixel;
         std::uint32_t taps;
-        std::size_t coefficient_index;
+        std::size_t coefficient_offset;
     };
 
     [[nodiscard]] bool convolve_row(std::span<const std::byte> source,
         std::span<std::byte> output, std::int64_t first_pixel,
         std::span<const Filter> filters,
-        std::span<const std::int16_t> coefficients)
+        std::span<const std::byte> records)
     {
+        const auto* src_base = reinterpret_cast<const std::uint8_t*>(source.data());
+        auto* dst_ptr = output.data();
+#if defined(__SSE2__)
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i bias = _mm_set1_epi32(8192);
+        const __m128i max_byte = _mm_set1_epi16(255);
+        __m128i values = zero;
+        for (const auto& filter : filters) {
+            __m128i sums = bias;
+            const std::size_t taps = filter.taps;
+            if (taps != 0U) {
+                const auto* px = src_base +
+                    static_cast<std::size_t>(filter.first_pixel - first_pixel) *
+                        channels;
+                const auto* weights = records.data() + filter.coefficient_offset;
+                std::size_t tap = 0;
+                for (; tap + 2U <= taps; tap += 2U) {
+                    std::uint32_t p0_word, p1_word;
+                    std::memcpy(&p0_word, px, sizeof(p0_word));
+                    std::memcpy(&p1_word, px + 4, sizeof(p1_word));
+                    const __m128i p0 =
+                        _mm_cvtsi32_si128(static_cast<int>(p0_word));
+                    const __m128i p1 =
+                        _mm_cvtsi32_si128(static_cast<int>(p1_word));
+                    // Interleave [r0,r1,g0,g1,b0,b1,a0,a1] as unsigned 8-bit
+                    // then zero-extend to 8 signed 16-bit lanes for pmaddwd.
+                    const __m128i px16 =
+                        _mm_unpacklo_epi8(_mm_unpacklo_epi8(p0, p1), zero);
+                    std::int32_t w01;
+                    std::memcpy(&w01, weights + tap * sizeof(std::int16_t), sizeof(w01));
+                    const __m128i w16 = _mm_set1_epi32(w01);
+                    sums = _mm_add_epi32(sums, _mm_madd_epi16(px16, w16));
+                    px += 8;
+                }
+                if (tap < taps) {
+                    std::uint32_t p0_word;
+                    std::memcpy(&p0_word, px, sizeof(p0_word));
+                    const __m128i p0 =
+                        _mm_cvtsi32_si128(static_cast<int>(p0_word));
+                    const __m128i px16 =
+                        _mm_unpacklo_epi16(_mm_unpacklo_epi8(p0, zero), zero);
+                    std::uint16_t weight;
+                    std::memcpy(&weight, weights + tap * sizeof(weight), sizeof(weight));
+                    const __m128i w16 = _mm_set1_epi32(weight);
+                    sums = _mm_add_epi32(sums, _mm_madd_epi16(px16, w16));
+                }
+            }
+            const __m128i shifted = _mm_srai_epi32(sums, 14);
+            // Anything outside [0,255], including a negative result, sets
+            // a high bit. Reduce the guest's saturation flag once per row.
+            values = _mm_or_si128(values, shifted);
+            const auto packed = _mm_packs_epi32(shifted, zero);
+            const auto bytes = _mm_min_epi16(_mm_max_epi16(packed, zero), max_byte);
+            const auto clamped = _mm_unpacklo_epi16(bytes, zero);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_ptr), clamped);
+            dst_ptr += output_pixel_size;
+        }
+        return _mm_movemask_epi8(_mm_cmpeq_epi32(_mm_srli_epi32(values, 8), zero)) != 0xffff;
+#else
         bool saturated = false;
         for (const auto& filter : filters) {
             // At most 256 signed 16-bit weights times unsigned 8-bit
@@ -94,27 +157,30 @@ namespace {
             auto source_offset =
                 static_cast<std::size_t>(filter.first_pixel - first_pixel) *
                 channels;
-            for (const auto weight :
-                coefficients.subspan(filter.coefficient_index, filter.taps)) {
+            for (std::size_t tap = 0; tap < filter.taps; ++tap) {
+                const auto weight = load_little_endian<std::int16_t>(
+                    records, filter.coefficient_offset + tap * sizeof(std::int16_t));
                 for (std::size_t channel = 0; channel < channels; ++channel) {
                     sums[channel] +=
-                        weight * std::to_integer<std::int32_t>(
-                                     source[source_offset + channel]);
+                        weight * static_cast<std::int32_t>(
+                                     src_base[source_offset + channel]);
                 }
                 source_offset += channels;
             }
             for (std::size_t channel = 0; channel < channels; ++channel) {
                 const auto shifted = sums[channel] >> 14U;
-                const auto clamped = std::clamp(shifted, 0, 255);
-                saturated |= shifted != clamped;
+                const auto clamped = static_cast<std::uint32_t>(
+                    std::clamp(shifted, 0, 255));
+                saturated |= shifted != static_cast<std::int32_t>(clamped);
                 // This horizontal pass stores each byte in a 32-bit
                 // intermediate lane for the subsequent vertical filter.
-                output[channel * sizeof(std::uint32_t)] =
-                    static_cast<std::byte>(clamped);
+                std::memcpy(dst_ptr + channel * sizeof(std::uint32_t),
+                    &clamped, sizeof(clamped));
             }
-            output = output.subspan(output_pixel_size);
+            dst_ptr += output_pixel_size;
         }
         return saturated;
+#endif
     }
 
     // r0-r3: filter records, reserved taps per record, unused, output width.
@@ -205,9 +271,9 @@ namespace {
 
         std::vector<Filter> filters;
         filters.reserve(width);
-        std::vector<std::int16_t> coefficients;
-        coefficients.reserve(
-            std::min<std::size_t>(width * reserved_taps, maximum_work / rows));
+        // The private snapshot already owns the little-endian coefficients.
+        // Keep offsets into it instead of copying each tap into a second array.
+        std::size_t total_taps = 0;
         std::int64_t first_pixel = std::numeric_limits<std::int32_t>::max();
         std::int64_t end_pixel = std::numeric_limits<std::int32_t>::min();
         for (std::size_t offset = 0; offset < records->size();
@@ -216,21 +282,15 @@ namespace {
                 load_little_endian<std::int32_t>(*records, offset);
             const auto taps =
                 load_little_endian<std::uint32_t>(*records, offset + 4);
-            if (taps > reserved_taps ||
-                coefficients.size() + taps > maximum_work / rows)
+            if (taps > reserved_taps || total_taps + taps > maximum_work / rows)
                 return false;
-            filters.push_back({ first, taps, coefficients.size() });
+            total_taps += taps;
+            filters.push_back({ first, taps, offset + filter_header_size });
             if (taps == 0U)
                 continue;
             first_pixel = std::min<std::int64_t>(first_pixel, first);
             end_pixel =
                 std::max(end_pixel, static_cast<std::int64_t>(first) + taps);
-            for (std::size_t tap = 0; tap < taps; ++tap) {
-                const auto weight =
-                    offset + filter_header_size + tap * sizeof(std::int16_t);
-                coefficients.push_back(
-                    load_little_endian<std::int16_t>(*records, weight));
-            }
         }
 
         const auto source_size =
@@ -238,7 +298,10 @@ namespace {
         if (source_size <= 0 ||
             source_size > static_cast<std::int64_t>(maximum_buffer_size / rows))
             return false;
-        std::vector<std::byte> output(rows * row_bytes);
+        thread_local std::vector<std::byte> output;
+        const auto total_output_bytes = rows * row_bytes;
+        if (output.size() < total_output_bytes)
+            output.resize(total_output_bytes);
         std::vector<AddressSpace::CopyInOperation> writes;
         writes.reserve(rows + 1U);
 
@@ -290,7 +353,7 @@ namespace {
             const auto row_output =
                 std::span { output }.subspan(row * row_bytes, row_bytes);
             saturated |= convolve_row(
-                *source, row_output, first_pixel, filters, coefficients);
+                *source, row_output, first_pixel, filters, *records);
             writes.push_back({ destinations[row].address, row_output });
         }
 

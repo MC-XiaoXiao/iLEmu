@@ -9,8 +9,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <optional>
+#include <unordered_map>
 
 #include "mach/xnu_scheduler.hpp"
 
@@ -71,7 +71,9 @@ private:
 
     std::uint64_t minimum_parallel_ticks_per_svc_ { };
     std::size_t processor_count_ { };
-    std::map<XnuThreadId, ThreadHistory> histories_;
+    std::unordered_map<XnuThreadId, ThreadHistory, XnuThreadIdHash> histories_;
+    mutable std::optional<XnuThreadId> cached_thread_;
+    mutable bool cached_serialize_ { };
 };
 
 } // namespace ilemu

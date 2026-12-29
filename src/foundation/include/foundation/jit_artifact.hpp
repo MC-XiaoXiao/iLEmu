@@ -468,6 +468,10 @@ public:
     [[nodiscard]] std::shared_ptr<const BlockArtifact> find(
         const JitArtifactKey& key,
         JitArtifactRetention retention = JitArtifactRetention::Normal) const;
+    [[nodiscard]] bool has_persistent_native_cache() const noexcept
+    {
+        return native_persistent_cache_ != nullptr;
+    }
     void record_validation_success() const noexcept;
     void record_staged(const JitArtifactLookup& lookup) const noexcept;
     void record_native_imported(const JitArtifactLookup& lookup) const noexcept;
@@ -836,6 +840,17 @@ private:
     };
 
     friend class JitCallbacks;
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__ANDROID__)
+    // One bit per MiB of guest code. A clear bit rules out a RAM template
+    // before constructing the key. Evictions can only cause extra probes.
+    std::array<std::atomic<std::uint64_t>, 64> native_regions_ {};
+    [[nodiscard]] bool may_have_native_template(std::uint32_t pc) const noexcept
+    {
+        const auto region = pc >> 20U;
+        return (native_regions_[region / 64U].load(std::memory_order_acquire) &
+            (std::uint64_t { 1 } << (region % 64U))) != 0;
+    }
+#endif
     [[nodiscard]] JitArtifactLookup lookup_hashed(const JitArtifactKey& key,
         std::size_t hash, JitArtifactRetention retention, bool allow_disk_payload,
         const std::shared_ptr<JitArtifactLookupToken>& receipt, bool admit_native_pack) const;

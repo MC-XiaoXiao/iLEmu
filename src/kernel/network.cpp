@@ -525,6 +525,8 @@ bool CompatibilityKernel::receive_socket_message(
         bsd_error(cpu, ebadf);
         return true;
     }
+    // Importing SCM_RIGHTS can move entries in socket_pair_endpoints_.
+    const auto description = endpoint->second.description;
     auto& queue = endpoint->second.receive_queue();
     const auto before = std::pair { queue.read_offset, queue.ancillary.size() };
     const bool end_of_stream = !endpoint->second.local_read_open() ||
@@ -550,9 +552,9 @@ bool CompatibilityKernel::receive_socket_message(
                 });
         });
     if (before != std::pair { queue.read_offset, queue.ancillary.size() }) {
-        ++endpoint->second.description->lifetime->readiness_generation;
+        ++description->lifetime->readiness_generation;
         if (poll_gate_.attached())
-            shared_state_->note_io_object_transition(endpoint->second.io_object_id());
+            shared_state_->note_io_object_transition(description->lifetime->io_object_id);
     }
     if (!received.ready)
         return false;
@@ -760,6 +762,8 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
         std::lock_guard socket_lock { shared_state_->socket_mutex };
         if (!endpoint->second.description)
             return false;
+        // Importing SCM_RIGHTS can move entries in socket_pair_endpoints_.
+        const auto description = endpoint->second.description;
         auto& queue = endpoint->second.receive_queue();
         const auto before = std::pair { queue.read_offset, queue.ancillary.size() };
         const bool end_of_stream = !endpoint->second.local_read_open() ||
@@ -785,9 +789,9 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
                     });
             });
         if (before != std::pair { queue.read_offset, queue.ancillary.size() }) {
-            ++endpoint->second.description->lifetime->readiness_generation;
+            ++description->lifetime->readiness_generation;
             if (poll_gate_.attached())
-                shared_state_->note_io_object_transition(endpoint->second.io_object_id());
+                shared_state_->note_io_object_transition(description->lifetime->io_object_id);
         }
     }
     if (!received.ready)
@@ -1795,16 +1799,6 @@ std::uint16_t CompatibilityKernel::descriptor_poll_revents(
     return revents;
 }
 
-bool CompatibilityKernel::mach_kevent_observation_current(
-    const KeventRegistration& registration) const
-{
-    return registration.empty_mach_queue_pid == process_.pid &&
-        registration.empty_mach_queue_object != 0U &&
-        registration.empty_mach_queue_generation ==
-            shared_state_->mach_receive_generation_snapshot(
-                registration.empty_mach_queue_object);
-}
-
 bool CompatibilityKernel::kevent_mach_poll_required(std::uint32_t queue_fd,
     MachPollDependencies* dependencies) const
 {
@@ -1891,17 +1885,16 @@ std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name(
         return std::nullopt;
 
     std::lock_guard mach_lock { shared_state_->mach_mutex };
-    return probe_mach_kevent_locked(registration, message_qos);
+    return probe_mach_kevent_locked(registration, message_qos, mach_kevent_snapshot_locked());
 }
 
 std::optional<xnu::ipc::NameEntry> CompatibilityKernel::resolve_mach_kevent_locked(
-    const KeventRegistration& registration) const
+    const KeventRegistration& registration, const MachKeventSnapshot& snapshot) const
 {
-    const auto& spaces = shared_state_->mach_namespaces;
-    const auto generation = spaces.generation(process_.pid);
+    const auto generation = snapshot.names.generation();
     if (registration.resolved_mach_pid != process_.pid ||
         registration.resolved_mach_space_generation != generation) {
-        const auto entry = spaces.lookup(process_.pid, static_cast<std::uint32_t>(registration.ident));
+        const auto* entry = snapshot.names.lookup_ptr(static_cast<std::uint32_t>(registration.ident));
         registration.resolved_mach_pid = process_.pid;
         registration.resolved_mach_space_generation = generation;
         registration.resolved_mach_object = entry ? entry->object : 0;
@@ -1913,12 +1906,13 @@ std::optional<xnu::ipc::NameEntry> CompatibilityKernel::resolve_mach_kevent_lock
 }
 
 std::optional<std::uint32_t> CompatibilityKernel::probe_mach_kevent_locked(
-    const KeventRegistration& registration, MachMessageQos* message_qos) const
+    const KeventRegistration& registration, MachMessageQos* message_qos,
+    const MachKeventSnapshot& snapshot) const
 {
     using xnu::ipc::Right;
     registration.empty_mach_queue_generation = 0;
     const auto name = static_cast<std::uint32_t>(registration.ident);
-    const auto entry = resolve_mach_kevent_locked(registration);
+    const auto entry = resolve_mach_kevent_locked(registration, snapshot);
     if (!entry)
         return std::nullopt;
 
@@ -1929,7 +1923,8 @@ std::optional<std::uint32_t> CompatibilityKernel::probe_mach_kevent_locked(
         registration.empty_mach_queue_object = entry->object;
         registration.empty_mach_queue_pid = process_.pid;
         registration.empty_mach_queue_generation =
-            shared_state_->mach_receive_generation_snapshot(entry->object);
+            shared_state_->mach_queue_generation.snapshot_with_topology(
+                entry->object, snapshot.topology);
         return std::nullopt;
     };
     const auto queue_has_message = [&](std::uint32_t object) {
@@ -1952,9 +1947,7 @@ std::optional<std::uint32_t> CompatibilityKernel::probe_mach_kevent_locked(
         for (const auto member_object : preposts->second) {
             if (!queue_has_message(member_object))
                 continue;
-            if (const auto member_name =
-                    shared_state_->mach_namespaces.name_for(
-                        process_.pid, member_object)) {
+            if (const auto member_name = snapshot.names.name_for(member_object)) {
                 return member_name;
             }
         }
@@ -2081,15 +2074,20 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
     std::size_t port_index = 0, candidate_index = 0;
     std::optional<std::uint64_t> sampled_guest_time;
     std::unique_lock mach_lock { shared_state_->mach_mutex, std::defer_lock };
+    MachKeventSnapshot snapshot {};
     const auto probe = [&](const KeventRegistration& knote, MachMessageQos* qos) -> std::optional<std::uint32_t> {
         // The request sampled all Mach sources before selecting QoS buckets.
         // Only reuse that observation for its zero-capacity readiness check.
         if ((!event_count && qos_probe && qos_probe->mach_sources_empty) ||
-            mach_kevent_observation_current(knote))
+            (mach_lock.owns_lock()
+                ? mach_kevent_observation_current_with_topology(knote, snapshot.topology)
+                : mach_kevent_observation_current(knote)))
             return std::nullopt;
-        if (!mach_lock.owns_lock())
+        if (!mach_lock.owns_lock()) {
             mach_lock.lock();
-        return probe_mach_kevent_locked(knote, qos);
+            snapshot = mach_kevent_snapshot_locked();
+        }
+        return probe_mach_kevent_locked(knote, qos, snapshot);
     };
     const bool has_fsevents_or_necp = !fsevent_descriptors_.empty() || !network_policy_descriptors_.empty();
     const bool has_listeners = !listening_sockets_.empty() || !isolated_stream_sockets_.empty();
@@ -2148,7 +2146,9 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             }
         }
         const auto bucket = inspect_qos
-            ? workqueue_kevent_qos(*registration, ready_mach_name ? message_qos : MachMessageQos { }).bucket
+            ? (ready_mach_name
+                ? workqueue_kevent_qos(*registration, message_qos).bucket
+                : darwin::kqueue::workqueue_qos_bucket(registration->qos))
             : 0U;
         if (required_qos_bucket && bucket != *required_qos_bucket) {
             ++registration;

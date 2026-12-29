@@ -33,6 +33,7 @@ namespace eagl_gli {
 // an entry has the same index across driver revisions.
 class EaglContextFirstArm32Profile {
 public:
+    [[nodiscard]] static std::span<const std::uint8_t> guest_frontend();
     // The native GLI dispatch-size query selects the ABI, independently of
     // firmware release names and of the host renderer's capabilities.
     [[nodiscard]] static std::optional<EaglContextFirstArm32Profile>

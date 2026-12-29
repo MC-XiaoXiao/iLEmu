@@ -87,6 +87,9 @@ EglFramebufferFetchSource EglFramebufferFetchSource::prepare(
     result.fragment = source;
     if (native_fetch)
         return result;
+    if (source.find("GL_EXT_shader_framebuffer_fetch") == std::string_view::npos &&
+        source.find("gl_LastFragData") == std::string_view::npos)
+        return result;
     auto masked = mask_comments(source);
     static const std::regex extension(
         R"(#[ \t]*extension[ \t]+GL_EXT_shader_framebuffer_fetch[ \t]*:[ \t]*(?:require|enable|warn|disable)[^\n]*)");

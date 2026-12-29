@@ -187,6 +187,7 @@ public:
     };
     // Compare both representations under one surface lock.
     [[nodiscard]] Generations generations() const;
+    [[nodiscard]] bool initial_zero_fill() const;
     [[nodiscard]] std::uint64_t cpu_generation() const;
     [[nodiscard]] std::uint64_t gpu_generation() const;
     [[nodiscard]] std::uint64_t pixel_generation() const;

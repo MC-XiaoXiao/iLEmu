@@ -207,8 +207,7 @@ CompatibilityKernel::workqueue_kevent_deadline() const
                 event.filter == darwin::kqueue::filter_read &&
                 kqueues_.contains(static_cast<std::uint32_t>(event.ident));
             if ((!event.timer && !nested) ||
-                workqueue_kevent_bucket_active(
-                    workqueue_kevent_qos(event, { }).bucket))
+                workqueue_kevent_bucket_active(darwin::kqueue::workqueue_qos_bucket(event.qos)))
                 continue;
             if (nested) {
                 if (!event.clear_delivered || !(event.flags & darwin::kqueue::event_clear))
@@ -238,6 +237,7 @@ bool CompatibilityKernel::subscribe_workqueue_sources_locked()
 
     std::lock_guard lock { shared_state_->mach_mutex };
     auto& queues = shared_state_->mach_queue_generation;
+    const auto snapshot = mach_kevent_snapshot_locked();
     xnu::ipc::ReceiveQueueGeneration::DependencyMask mask;
     for (const auto& registration : queue->second) {
         if (!registration.enabled && !registration.workqueue_servicer)
@@ -249,7 +249,7 @@ bool CompatibilityKernel::subscribe_workqueue_sources_locked()
             if (kqueues_.contains(name) || duplicated_descriptors_.contains(name))
                 return false;
         } else if (registration.filter == filter_mach_port) {
-            const auto entry = resolve_mach_kevent_locked(registration);
+            const auto entry = resolve_mach_kevent_locked(registration, snapshot);
             if (!entry || !entry->object)
                 return false;
             xnu::ipc::ReceiveQueueGeneration::add_dependency(mask, entry->object);
@@ -261,7 +261,7 @@ bool CompatibilityKernel::subscribe_workqueue_sources_locked()
     if (queues.latest(mask) > pending_event_poll_mach_generation_)
         return false;
     auto& links = workqueue_mach_subscription_;
-    if (links.source != &queues || links.mask != mask)
+    if (!queues.matches(links) || links.mask != mask)
         queues.update_subscription(links, mask);
     return true;
 }
@@ -334,8 +334,7 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
                 registration.filter != darwin::kqueue::filter_timer)
                 registration.inactive_source_io_generation = stamp;
             return !source->ready ||
-                workqueue_kevent_bucket_active(
-                    workqueue_kevent_qos(registration, { }).bucket);
+                workqueue_kevent_bucket_active(darwin::kqueue::workqueue_qos_bucket(registration.qos));
         }
         if (io_changed)
             return false;
@@ -355,14 +354,22 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
     // Only stale Mach knotes need serialization. Never enter a descriptor,
     // timer, or QoS query with the IPC lock held.
     std::unique_lock mach_lock { shared_state_->mach_mutex, std::defer_lock };
+    MachKeventSnapshot snapshot {};
+    const auto current = [&](const KeventRegistration& registration) {
+        return mach_lock.owns_lock()
+            ? mach_kevent_observation_current_with_topology(registration, snapshot.topology)
+            : mach_kevent_observation_current(registration);
+    };
     bool busy_mach = false;
     const auto mach_quiet = [&](const KeventRegistration& registration) {
-        if (mach_kevent_observation_current(registration))
+        if (current(registration))
             return true;
-        if (!mach_lock.owns_lock())
+        if (!mach_lock.owns_lock()) {
             mach_lock.lock();
+            snapshot = mach_kevent_snapshot_locked();
+        }
         MachMessageQos qos;
-        if (!probe_mach_kevent_locked(registration, &qos))
+        if (!probe_mach_kevent_locked(registration, &qos, snapshot))
             return registration.empty_mach_queue_generation != 0;
         // Only suppress a positive level after the request has applied QoS
         // overrides. Keep generation zero: this is never an empty observation.
@@ -386,6 +393,9 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
             return mach_quiet(registration);
         if (mach_lock.owns_lock())
             mach_lock.unlock();
+        if ((registration.filter == darwin::kqueue::filter_user && !registration.user_triggered) ||
+            (registration.filter == darwin::kqueue::filter_signal && registration.data <= 0))
+            return true;
         const auto stamp = source_generation(registration);
         if (stamp && registration.inactive_source_io_generation == stamp &&
             !(rebuild_descriptors && (registration.filter == darwin::kqueue::filter_read ||
@@ -586,6 +596,12 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
     qos_probe.indexed = poll_gate_.attached();
     qos_probe.mach_sources_empty = mach_sources_empty;
     std::unique_lock mach_lock { shared_state_->mach_mutex, std::defer_lock };
+    MachKeventSnapshot snapshot {};
+    const auto current = [&](const KeventRegistration& registration) {
+        return mach_lock.owns_lock()
+            ? mach_kevent_observation_current_with_topology(registration, snapshot.topology)
+            : mach_kevent_observation_current(registration);
+    };
     for (const auto& registration : registrations) {
         MachMessageQos message_qos;
         bool mach_ready = false;
@@ -602,17 +618,20 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
             (registration.filter_flags &
                 darwin::mach_message::option_receive) != 0U &&
             (registration.empty_mach_queue_generation == 0U ||
-                !mach_kevent_observation_current(registration))) {
-            if (!mach_lock.owns_lock())
+                !current(registration))) {
+            if (!mach_lock.owns_lock()) {
                 mach_lock.lock();
-            const auto name = probe_mach_kevent_locked(registration, &message_qos);
+                snapshot = mach_kevent_snapshot_locked();
+            }
+            const auto name = probe_mach_kevent_locked(registration, &message_qos, snapshot);
             mach_ready = name.has_value();
             if (name && registration.enabled)
                 qos_probe.ports.push_back({ static_cast<std::size_t>(
                     &registration - registrations.data()), *name, message_qos });
         }
-        const auto qos = workqueue_kevent_qos(
-            registration, mach_ready ? message_qos : MachMessageQos { });
+        const auto qos = mach_ready
+            ? workqueue_kevent_qos(registration, message_qos)
+            : WorkqueueKeventQos { registered_bucket, std::nullopt };
         if (registration.workqueue_servicer && mach_lock.owns_lock())
             mach_lock.unlock();
         if (registration.workqueue_servicer &&
@@ -634,7 +653,7 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
         if (qos_probe.indexed) {
             const bool empty_port = registration.filter == darwin::kqueue::filter_mach_port &&
                 !registration.deferred_delete && !mach_ready &&
-                (mach_sources_empty || mach_kevent_observation_current(registration));
+                (mach_sources_empty || current(registration));
             if (registration.clear_delivered || (registration.enabled && !empty_port))
                 qos_probe.candidates.push_back(static_cast<std::size_t>(
                     &registration - registrations.data()));
@@ -744,9 +763,10 @@ bool CompatibilityKernel::prepare_workqueue_kevent_upcall(
     const auto stack_top = data_buffer.remaining == upcall_data_capacity
         ? list_address : data_address;
     state[13] = (stack_top - upcall_stack_gap) & ~std::uint32_t { 0x0fU };
-    output_.write("[pthread] workqueue kevents pid=" +
-        std::to_string(process_.pid) + " count=" +
-        std::to_string(*events) + "\n");
+    if (output_.enabled("[pthread] workqueue kevents "))
+        output_.write("[pthread] workqueue kevents pid=" +
+            std::to_string(process_.pid) + " count=" +
+            std::to_string(*events) + "\n");
     return true;
 }
 

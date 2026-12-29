@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "vulkan_fd_program_target.hpp"
 #include "vulkan_program_transfer.hpp"
+#include "graphics/host_graphics.hpp"
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -21,16 +22,16 @@ namespace {
         SharedTarget(std::shared_ptr<GlesRenderer> owner,
             std::shared_ptr<HostSurface> surface, DeviceIdentity device,
             std::shared_ptr<VulkanFdProgramAllocation> allocation,
-            std::shared_ptr<VulkanFdSemaphore> ready,
-            std::function<VulkanFdProgramPublication(std::shared_ptr<VulkanFdSemaphore>)> publish,
-            std::function<bool(const VulkanFdProgramPublication&)> current)
+            VulkanFdProgramOwner& publisher, bool inverted)
             : FdProgramTarget { std::move(owner), std::move(surface), device }
             , allocation_ { std::move(allocation) }
-            , ready_ { std::move(ready) }
-            , publish_ { std::move(publish) }
-            , current_ { std::move(current) }
+            , publisher_ { publisher }
+            , inverted_ { inverted }
+            , width_ { surface_->descriptor().width }
+            , height_ { surface_->descriptor().height }
         {
         }
+        ImportKey allocation_key() const override { return allocation_; }
         std::uint64_t allocation_size() const override
         {
             return allocation_->size();
@@ -39,39 +40,55 @@ namespace {
         {
             return allocation_->export_fd();
         }
-        int export_ready_fd() const override { return ready_->export_fd(); }
+        int export_ready_fd() const override { return allocation_->ready->export_fd(); }
         std::optional<std::uint32_t> initial_color() const override
         {
             return allocation_->initial_color;
         }
-        int begin_publication() override
+        ImportKey begin_publication() override
         {
-            // Reuse only after the previous Vulkan wait has retired.
-            auto& semaphore = allocation_->written;
-            if (semaphore.use_count() != 1)
-                semaphore = std::make_shared<VulkanFdSemaphore>(allocation_->device());
-            publication_ = semaphore;
-            return publication_->export_fd();
+            allocation_->prepare_publication();
+            return allocation_->written;
         }
+        int export_publication_fd() const override { return allocation_->written->export_fd(); }
         void released() override { allocation_->released = true; }
-        int publish() override
+        void publish() override
         {
-            published_ = publish_(std::move(publication_));
-            const auto fd = published_.ready->export_fd();
+            published_ = publisher_.publish_program_target(*surface_, allocation_, allocation_->written, inverted_);
+            if (published_.ready != allocation_->ready)
+                throw std::runtime_error { "external program ready semaphore changed" };
             published_.ready.reset();
-            return fd;
         }
         bool publication_current(const GlesRenderer& renderer, const HostSurface& surface) const override
         {
             return owner_.get() == &renderer && surface_.get() == &surface &&
-                published_.generation != 0 && current_(published_);
+                published_.generation != 0 && publisher_.publication_current(surface, published_);
+        }
+        bool recycle(const GlesRenderer& renderer, const std::shared_ptr<HostSurface>& surface,
+            bool inverted, bool overwrite) override
+        {
+            if (surface_ || owner_.get() != &renderer || allocation_->released || !surface)
+                return false;
+            const auto descriptor = surface->descriptor();
+            if (descriptor.kind != PerfSurfaceKind::GlesRenderTarget ||
+                descriptor.width != width_ || descriptor.height != height_)
+                return false;
+            const auto color = overwrite ? std::optional<std::uint32_t> { 0U }
+                                         : publisher_.program_clear_color(*surface);
+            if (!color)
+                return false;
+            published_ = {};
+            allocation_->initial_color = color;
+            surface_ = surface;
+            inverted_ = inverted;
+            return true;
         }
 
     private:
         std::shared_ptr<VulkanFdProgramAllocation> allocation_;
-        std::shared_ptr<VulkanFdSemaphore> ready_, publication_;
-        std::function<VulkanFdProgramPublication(std::shared_ptr<VulkanFdSemaphore>)> publish_;
-        std::function<bool(const VulkanFdProgramPublication&)> current_;
+        VulkanFdProgramOwner& publisher_;
+        bool inverted_;
+        const std::uint32_t width_, height_;
         VulkanFdProgramPublication published_;
     };
 }
@@ -155,8 +172,9 @@ std::optional<GlesProgramTarget::DeviceIdentity> configure_fd_program_target(
         device.driver.begin());
     return device;
 }
-VulkanFdSemaphore::VulkanFdSemaphore(VkDevice device)
+VulkanFdSemaphore::VulkanFdSemaphore(VkDevice device, PFN_vkGetSemaphoreFdKHR get_fd)
     : device_ { device }
+    , get_fd_ { get_fd }
 {
     VkExportSemaphoreCreateInfo external {};
     external.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
@@ -178,14 +196,16 @@ int VulkanFdSemaphore::export_fd() const
     info.semaphore = semaphore_;
     info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
     int fd;
-    const auto export_fd = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(
-        vkGetDeviceProcAddr(device_, "vkGetSemaphoreFdKHR"));
-    check(export_fd(device_, &info, &fd), "export program semaphore");
+    check(get_fd_(device_, &info, &fd), "export program semaphore");
     return fd;
 }
 VulkanFdProgramAllocation::VulkanFdProgramAllocation(VkPhysicalDevice physical,
-    VkDevice device, std::uint32_t width, std::uint32_t height)
-    : device_ { device }
+    VkDevice device, std::uint32_t width, std::uint32_t height,
+    PFN_vkGetMemoryFdKHR get_memory_fd, PFN_vkGetSemaphoreFdKHR get_semaphore_fd)
+    : ready { std::make_shared<VulkanFdSemaphore>(device, get_semaphore_fd) }
+    , device_ { device }
+    , get_memory_fd_ { get_memory_fd }
+    , get_semaphore_fd_ { get_semaphore_fd }
     , extent_ { width, height }
 {
     try {
@@ -255,10 +275,24 @@ int VulkanFdProgramAllocation::export_fd() const
     info.memory = memory_;
     info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
     int fd;
-    const auto export_fd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
-        vkGetDeviceProcAddr(device_, "vkGetMemoryFdKHR"));
-    check(export_fd(device_, &info, &fd), "export program image memory");
+    check(get_memory_fd_(device_, &info, &fd), "export program image memory");
     return fd;
+}
+void VulkanFdProgramAllocation::prepare_publication()
+{
+    // Each command slot owns its wait through fence retirement. Keep a
+    // rotating set of imports so a live wait is never signalled twice.
+    if (written.use_count() == 1)
+        return;
+    for (auto& semaphore : pending_waits_) {
+        if (semaphore.use_count() == 1) {
+            written.swap(semaphore);
+            return;
+        }
+    }
+    if (written)
+        pending_waits_.push_back(std::move(written));
+    written = std::make_shared<VulkanFdSemaphore>(device_, get_semaphore_fd_);
 }
 void VulkanFdProgramAllocation::encode(VkCommandBuffer command,
     VkImage canonical, std::uint32_t queue_family, bool inverted_vertical,
@@ -292,11 +326,9 @@ std::shared_ptr<GlesProgramTarget> make_fd_program_target(
     std::shared_ptr<GlesRenderer> owner, std::shared_ptr<HostSurface> surface,
     GlesProgramTarget::DeviceIdentity device,
     std::shared_ptr<VulkanFdProgramAllocation> allocation,
-    std::shared_ptr<VulkanFdSemaphore> ready,
-    std::function<VulkanFdProgramPublication(std::shared_ptr<VulkanFdSemaphore>)> publish,
-    std::function<bool(const VulkanFdProgramPublication&)> current)
+    VulkanFdProgramOwner& publisher, bool inverted)
 {
     return std::make_shared<SharedTarget>(std::move(owner), std::move(surface),
-        device, std::move(allocation), std::move(ready), std::move(publish), std::move(current));
+        device, std::move(allocation), publisher, inverted);
 }
 }

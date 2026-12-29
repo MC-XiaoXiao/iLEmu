@@ -164,8 +164,17 @@ struct GlesProgramDraw : GlesFragmentState {
     // One bank each for 2D, cube, 3D and 2D array bindings.
     std::array<std::uint32_t, 4 * gles_abi::programmable_texture_unit_count>
         textures { };
-    // Ordered, immutable copies for the 2D bank only. A texture name may
-    // occur on several units, all of which share the same captured image.
+    // Most packets have only the 2D bank. Test the tail as a contiguous
+    // block, including for host-built packets without program reflection.
+    [[nodiscard]] std::span<const std::uint32_t> texture_bindings() const
+    {
+        constexpr auto bank = gles_abi::programmable_texture_unit_count;
+        static constexpr std::array<std::uint32_t, 3 * bank> empty {};
+        const std::span<const std::uint32_t> all { textures };
+        return std::ranges::equal(all.subspan(bank), empty) ? all.first(bank) : all;
+    }
+    // Captures for the 2D bank. A fused resident sample pins the exact
+    // attachment for this draw only. Other captures are immutable copies.
     std::array<std::shared_ptr<GlesProgramTarget>,
         gles_abi::programmable_texture_unit_count> sampled_images { };
     std::array<bool, gles_abi::programmable_texture_unit_count> flip_sample_rows {};
@@ -176,8 +185,7 @@ struct GlesProgramDraw : GlesFragmentState {
     const GlesProgramState::Program* state { };
     [[nodiscard]] bool overwrites_color(const DisplayFrame& frame,
         std::uint32_t mode, const GlesRasterState& raster) const;
-    // Only serial publishers that invalidate on every uniform mutation may
-    // reuse the worker's immutable uniform snapshots.
+    // Reuse bounded snapshots while the COW uniform storage is unchanged.
     bool cache_uniforms {};
     bool stencil_attachment { };
     bool depth_test { };
@@ -318,8 +326,13 @@ class GlesPrivateTargetReuse {
 public:
     virtual ~GlesPrivateTargetReuse() = default;
     // A returned image owns its exact GL attachment until its draw consumes it.
+    // Destinations require matching row order. Resident samplers can flip it.
     [[nodiscard]] virtual std::shared_ptr<GlesProgramTarget> reusable_private_target(
-        const GlesRenderer&, const HostSurface&, bool inverted_vertical) = 0;
+        const GlesRenderer&, const HostSurface&, std::optional<bool> inverted_vertical) = 0;
+    // Fused FIFO draws only. A discarded allocation may be reused when
+    // the entire initial image can be reconstructed without a transfer.
+    [[nodiscard]] virtual std::shared_ptr<GlesProgramTarget> recycle_private_target(
+        const GlesRenderer&, const std::shared_ptr<HostSurface>&, bool, bool) { return {}; }
 };
 
 // A retained host-owned result is also a queue credit: completed readbacks
@@ -496,6 +509,8 @@ public:
     ~GlesProgramWorker();
     [[nodiscard]] bool contains(std::uint32_t program) const;
     class PreparedDraw;
+    // Serial producer only, before filling an empty packet.
+    void reuse_mesh(GlesProgramDraw& draw);
     // Only a single FIFO transaction can omit the target snapshot credit.
     enum class TargetCapture { Retained, PrivateFifo };
     // Freeze once before a capacity wait. No driver or guest reference is
@@ -606,6 +621,8 @@ public:
     color_outputs(const std::shared_ptr<PreparedDraw>& draw);
     // Consume ready execution errors only. Guest-facing dependencies use the
     // retained readiness level and the kernel continuation, never future wait.
+    [[nodiscard]] bool owns_target_read(GlesRenderTargetKey key,
+        const GlesWorkCompletion& reader) const;
     [[nodiscard]] bool has_pending_work() const noexcept;
     [[nodiscard]] bool errors_ready() const noexcept;
     [[nodiscard]] std::vector<std::size_t> collect_errors();

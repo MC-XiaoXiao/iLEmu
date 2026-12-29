@@ -1311,6 +1311,9 @@ private:
         IoObjectGeneration::Mask objects;
     };
     mutable std::array<DescriptorInterest, 4> descriptor_interests_ {};
+    // Keep the workqueue's root mask across collisions with ordinary fds.
+    mutable DescriptorInterest workqueue_interest_ {};
+    mutable std::uint64_t workqueue_interest_generation_ {};
     void collect_host_socket_requests(std::uint32_t fd, std::uint8_t events,
         HostSocketRequests& requests, VisitedDescriptors& visited) const;
     [[nodiscard]] HostSocketRequests host_readiness_requests(
@@ -1424,11 +1427,22 @@ private:
     [[nodiscard]] std::optional<std::uint32_t> ready_mach_kevent_name(
         const KeventRegistration& registration,
         MachMessageQos* message_qos = nullptr) const;
-    // The caller owns mach_mutex and has already rejected a cached negative.
+    // A batch borrows the task's name table and topology only while it
+    // holds mach_mutex. Every reacquisition must refresh both observations.
+    struct MachKeventSnapshot {
+        xnu::ipc::MachNamespaceTable::TaskLookup names;
+        std::uint64_t topology;
+    };
+    [[nodiscard]] MachKeventSnapshot mach_kevent_snapshot_locked() const
+    {
+        return { shared_state_->mach_namespaces.task_lookup(process_.pid),
+            shared_state_->mach_queue_generation.topology_snapshot() };
+    }
     [[nodiscard]] std::optional<xnu::ipc::NameEntry> resolve_mach_kevent_locked(
-        const KeventRegistration& registration) const;
+        const KeventRegistration& registration, const MachKeventSnapshot& snapshot) const;
     [[nodiscard]] std::optional<std::uint32_t> probe_mach_kevent_locked(
-        const KeventRegistration& registration, MachMessageQos* message_qos) const;
+        const KeventRegistration& registration, MachMessageQos* message_qos,
+        const MachKeventSnapshot& snapshot) const;
     struct KeventSourceState {
         bool ready { };
         std::uint32_t filter_flags { };
@@ -1461,7 +1475,24 @@ private:
         std::optional<std::uint64_t> mach_start = {}) const;
     void note_workqueue_kevent_transition();
     [[nodiscard]] bool mach_kevent_observation_current(
-        const KeventRegistration& registration) const;
+        const KeventRegistration& registration) const noexcept
+    {
+        return registration.empty_mach_queue_pid == process_.pid &&
+            registration.empty_mach_queue_object != 0U &&
+            registration.empty_mach_queue_generation ==
+                shared_state_->mach_receive_generation_snapshot(
+                    registration.empty_mach_queue_object);
+    }
+    [[nodiscard]] bool mach_kevent_observation_current_with_topology(
+        const KeventRegistration& registration,
+        std::uint64_t mach_topology) const noexcept
+    {
+        return registration.empty_mach_queue_pid == process_.pid &&
+            registration.empty_mach_queue_object != 0U &&
+            registration.empty_mach_queue_generation ==
+                shared_state_->mach_queue_generation.snapshot_with_topology(
+                    registration.empty_mach_queue_object, mach_topology);
+    }
     void consider_queue_deadline_locked(std::uint32_t fd,
         std::optional<std::uint64_t>& deadline) const;
     [[nodiscard]] bool kevent_mach_poll_required(std::uint32_t queue_fd,
@@ -1569,7 +1600,9 @@ private:
     bool workqueue_kevent_deferred_redrive_ { false };
     // A slot transition can expose knotes without a new source generation.
     bool workqueue_kevent_redrive_ { };
-    std::map<std::uint32_t, std::set<std::uint32_t>> workqueue_kevent_processors_;
+    boost::container::flat_map<std::uint32_t,
+        boost::container::flat_set<std::uint32_t>>
+        workqueue_kevent_processors_;
     // Knote changes key the timer view; workqueue slot changes invalidate it.
     std::uint64_t workqueue_observation_generation_ { };
     mutable std::optional<TimerDeadlineSnapshot> workqueue_timer_snapshot_;
@@ -1609,9 +1642,11 @@ private:
     std::map<std::uint32_t, DarwinFileGuard> descriptor_guards_;
     std::map<std::uint32_t, AioCompletion> aio_completions_;
     std::unordered_map<std::uint32_t, std::string> virtual_descriptors_;
-    std::map<std::uint32_t, std::shared_ptr<darwin::necp::Clients::Session>>
+    boost::container::flat_map<std::uint32_t,
+        std::shared_ptr<darwin::necp::Clients::Session>>
         network_policy_descriptors_;
-    std::map<std::uint32_t, std::shared_ptr<FseventSubscription>>
+    boost::container::flat_map<std::uint32_t,
+        std::shared_ptr<FseventSubscription>>
         fsevent_descriptors_;
     std::map<std::uint32_t, std::shared_ptr<nexus::Controller>> nexus_controllers_;
     std::map<std::uint32_t, std::shared_ptr<SemaphoreState>> posix_semaphore_descriptors_;
@@ -1623,37 +1658,44 @@ private:
         bluetooth_reset_open_descriptions_;
     std::map<std::uint32_t, std::shared_ptr<darwin::bpf::DescriptorState>>
         bpf_descriptors_;
-    std::map<std::uint32_t, std::shared_ptr<HostSocket>> host_sockets_;
+    boost::container::flat_map<std::uint32_t, std::shared_ptr<HostSocket>> host_sockets_;
     Apple80211LayoutResolver apple80211_layouts_;
-    std::map<std::uint32_t,
+    boost::container::flat_map<std::uint32_t,
         std::shared_ptr<darwin::network::apple80211_driver::EventStream>>
         wifi_driver_event_streams_;
     std::multimap<std::uint64_t, std::uint32_t> scheduled_wifi_driver_events_;
-    std::map<std::uint32_t, std::shared_ptr<bsd::VirtualUdpSocket>>
+    boost::container::flat_map<std::uint32_t,
+        std::shared_ptr<bsd::VirtualUdpSocket>>
         virtual_udp_sockets_;
-    std::map<std::uint32_t, std::shared_ptr<bsd::kernel_control::Endpoint>>
+    boost::container::flat_map<std::uint32_t,
+        std::shared_ptr<bsd::kernel_control::Endpoint>>
         kernel_control_endpoints_;
     std::map<std::uint32_t, std::string> bound_socket_names_;
-    std::map<std::uint32_t, std::shared_ptr<bsd::IsolatedStreamSocket>>
+    boost::container::flat_map<std::uint32_t,
+        std::shared_ptr<bsd::IsolatedStreamSocket>>
         isolated_stream_sockets_;
     [[nodiscard]] bool socket_listening(std::uint32_t fd) const
     {
-        if (const auto stream = isolated_stream_sockets_.find(fd);
-            stream != isolated_stream_sockets_.end())
-            return stream->second->listening();
-        return listening_sockets_.contains(fd);
+        if (!isolated_stream_sockets_.empty()) {
+            if (const auto stream = isolated_stream_sockets_.find(fd);
+                stream != isolated_stream_sockets_.end())
+                return stream->second->listening();
+        }
+        return !listening_sockets_.empty() && listening_sockets_.contains(fd);
     }
-    std::set<std::uint32_t> listening_sockets_;
-    std::map<std::uint32_t, std::shared_ptr<KernelSharedState::UnixListener>>
+    boost::container::flat_set<std::uint32_t> listening_sockets_;
+    boost::container::flat_map<std::uint32_t,
+        std::shared_ptr<KernelSharedState::UnixListener>>
         unix_listener_states_;
-    std::map<std::uint32_t, std::shared_ptr<SocketOptions>> socket_options_;
-    std::map<std::uint32_t, std::uint32_t> duplicated_descriptors_;
+    boost::container::flat_map<std::uint32_t, std::shared_ptr<SocketOptions>> socket_options_;
+    boost::container::flat_map<std::uint32_t, std::uint32_t> duplicated_descriptors_;
     std::map<std::uint32_t, std::shared_ptr<SystemEventSocket>>
         system_event_sockets_;
     std::map<std::uint32_t,
         std::shared_ptr<KernelSharedState::RouteSocketState>>
         route_socket_states_;
-    std::map<std::uint32_t, SocketPairEndpoint> socket_pair_endpoints_;
+    boost::container::flat_map<std::uint32_t, SocketPairEndpoint>
+        socket_pair_endpoints_;
     KqueueTable kqueues_;
     // Direct table edits can add or erase the private queue. Check the size
     // before even comparing a possibly retired iterator. Ordinary descriptor
@@ -1768,9 +1810,8 @@ private:
     // Keep the summary and timer snapshot in sync at the mutation boundary.
     // Make the bit a type constant so adjacent empty()/contains() tests
     // can use one mask without loading each map's bookkeeping.
-    template<class T, unsigned Index>
-    class WaitMap : private std::map<std::size_t, T> {
-        using Map = std::map<std::size_t, T>;
+    template<class T, unsigned Index, class Map = std::map<std::size_t, T>>
+    class WaitMap : private Map {
         CompatibilityKernel& kernel_;
         static_assert(Index < 32);
         static constexpr std::uint32_t bit_ = 1U << Index;
@@ -1871,6 +1912,8 @@ private:
             changed();
         }
     };
+    template<class T, unsigned Index>
+    using FlatWaitMap = WaitMap<T, Index, boost::container::flat_map<std::size_t, T>>;
     WaitMap<PendingProcessImage, 13> pending_process_images_ { *this };
     ExecHandler exec_handler_;
     SpawnExecHandler spawn_exec_handler_;
@@ -1893,7 +1936,7 @@ private:
     std::set<std::size_t> pending_thread_aborts_;
     std::map<std::size_t, PendingWait> pending_waits_;
     std::map<std::size_t, BsdSyscallContext> pending_bsd_entries_;
-    WaitMap<PendingMachSend, 0> pending_mach_sends_ { *this };
+    FlatWaitMap<PendingMachSend, 0> pending_mach_sends_ { *this };
     // The original receive object is immutable through rename and membership
     // changes. Index it even before registration and after ticket completion.
     class PendingMachReceives {
@@ -1943,7 +1986,7 @@ private:
         }
     } pending_mach_receives_ { *this };
     std::map<std::size_t, GraphicsInputWake> last_delivered_graphics_inputs_;
-    WaitMap<PendingKevent, 26> pending_kevents_ { *this };
+    FlatWaitMap<PendingKevent, 26> pending_kevents_ { *this };
     WaitMap<PendingRecvmsg, 25> pending_recvmsgs_ { *this };
     WaitMap<PendingSocketRead, 24> pending_socket_reads_ { *this };
     WaitMap<PendingHostConnect, 4> pending_host_connects_ { *this };

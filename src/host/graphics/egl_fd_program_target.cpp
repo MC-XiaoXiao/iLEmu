@@ -74,14 +74,11 @@ namespace {
         }
         return semaphore;
     }
-    void wait_for_image(GLuint texture, int fd)
+    void wait_for_image(GLuint texture, GLuint semaphore)
     {
-        const auto semaphore = import_semaphore(fd);
         const GLenum layout = GL_LAYOUT_GENERAL_EXT;
         functions().glWaitSemaphoreEXT(
             semaphore, 0, nullptr, 1, &texture, &layout);
-        functions().glDeleteSemaphoresEXT(
-            1, &semaphore);
         check("queue external program image wait");
     }
 }
@@ -113,19 +110,29 @@ std::optional<GlesProgramTarget::DeviceIdentity> EglFdProgramTarget::supported()
         return std::nullopt;
     return device;
 }
+void EglFdImport::release()
+{
+    for (const auto& [key, semaphore] : signals)
+        functions().glDeleteSemaphoresEXT(1, &semaphore);
+    if (ready)
+        functions().glDeleteSemaphoresEXT(1, &ready);
+    if (memory)
+        functions().glDeleteMemoryObjectsEXT(1, &memory);
+}
+
 EglFdProgramTarget::EglFdProgramTarget(
-    GLuint texture, std::shared_ptr<GlesProgramTarget> input)
-    : texture_ { texture }
+    EglFdImport& entry, std::shared_ptr<GlesProgramTarget> input)
+    : entry_ { entry }
     , input_ { std::static_pointer_cast<FdProgramTarget>(std::move(input)) }
 {
-    functions().glCreateMemoryObjectsEXT(
-        1, &memory_);
-    try {
+    if (!entry_.memory) {
+        functions().glCreateMemoryObjectsEXT(1, &entry_.memory);
         const GLint dedicated = GL_TRUE;
         functions().glMemoryObjectParameterivEXT(
-            memory_, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
+            entry_.memory, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
+        check("create external program memory");
         const auto fd = input_->export_memory_fd();
-        functions().glImportMemoryFdEXT(memory_,
+        functions().glImportMemoryFdEXT(entry_.memory,
             input_->allocation_size(), GL_HANDLE_TYPE_OPAQUE_FD_EXT, fd);
         if (glGetError() != GL_NO_ERROR) {
             close(fd);
@@ -134,36 +141,49 @@ EglFdProgramTarget::EglFdProgramTarget(
         const auto descriptor = input_->surface()->descriptor();
         glTexParameteri(
             GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_OPTIMAL_TILING_EXT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         functions().glTexStorageMem2DEXT(GL_TEXTURE_2D,
             1, GL_RGBA8_OES, static_cast<GLsizei>(descriptor.width),
-            static_cast<GLsizei>(descriptor.height), memory_, 0);
+            static_cast<GLsizei>(descriptor.height), entry_.memory, 0);
         check("bind external program image");
-        wait_for_image(texture_, input_->export_ready_fd());
-        input_->mark_imported();
-    } catch (...) {
-        functions().glDeleteMemoryObjectsEXT(
-            1, &memory_);
-        throw;
+        entry_.ready = import_semaphore(input_->export_ready_fd());
     }
+    wait_for_image(entry_.texture, entry_.ready);
+    input_->mark_imported();
 }
-EglFdProgramTarget::~EglFdProgramTarget()
+
+void EglFdProgramTarget::signal()
+{
+    const auto key = input_->begin_publication();
+    auto& semaphore = entry_.signals[key];
+    if (!semaphore)
+        semaphore = import_semaphore(input_->export_publication_fd());
+    const GLenum layout = GL_LAYOUT_GENERAL_EXT;
+    functions().glSignalSemaphoreEXT(semaphore, 0, nullptr, 1, &entry_.texture, &layout);
+    check("signal external program image");
+}
+
+bool EglFdProgramTarget::queue_release()
 {
     // Snapshot teardown may follow a failed consumer context restore.
-    if (eglGetCurrentContext() != context_)
-        return;
-    // Signal after the last sample before returning an allocation to the pool.
+    if (failed_ || release_queued_ || eglGetCurrentContext() != context_)
+        return false;
+    release_queued_ = true;
     try {
-        const auto semaphore = import_semaphore(input_->begin_publication());
-        const GLenum layout = GL_LAYOUT_GENERAL_EXT;
-        functions().glSignalSemaphoreEXT(semaphore, 0, nullptr, 1, &texture_, &layout);
-        glFlush();
-        functions().glDeleteSemaphoresEXT(1, &semaphore);
-        if (glGetError() == GL_NO_ERROR)
-            input_->released();
+        signal();
+        input_->released();
+        return true;
     } catch (...) {
-        // Leave the allocation unpooled on device loss.
+        // A failed release must never return this allocation to the pool.
+        return false;
     }
-    functions().glDeleteMemoryObjectsEXT(1, &memory_);
+}
+
+EglFdProgramTarget::~EglFdProgramTarget()
+{
+    if (queue_release())
+        glFlush();
 }
 std::shared_ptr<GlesProgramTarget> EglFdProgramTarget::reusable_input(
     const GlesRenderer& renderer, const HostSurface& surface)
@@ -175,19 +195,19 @@ std::shared_ptr<GlesProgramTarget> EglFdProgramTarget::reusable_input(
 }
 bool EglFdProgramTarget::publish(DisplayFrame& frame)
 {
+    if (failed_ || release_queued_ || eglGetCurrentContext() != context_)
+        return false;
     reusable_ = false;
-    const auto semaphore = import_semaphore(input_->begin_publication());
-    const GLenum layout = GL_LAYOUT_GENERAL_EXT;
-    functions().glSignalSemaphoreEXT(
-        semaphore, 0, nullptr, 1, &texture_, &layout);
+    // Failure after signalling leaves ownership uncertain. Do not issue a
+    // second signal or allow Vulkan to recycle the image on that path.
+    failed_ = true;
+    signal();
     glFlush();
-    functions().glDeleteSemaphoresEXT(1, &semaphore);
-    check("publish external program image");
-    // Acquire the shared allocation again after Vulkan has consumed it.
-    // This also orders subsequent GL writes without a CPU/GPU wait.
-    wait_for_image(texture_, input_->publish());
-    glFlush();
-    check("queue external program image reacquire");
+    input_->publish();
+    // The reacquire is a server-side wait. The next use follows it in
+    // this context, and the next handoff flushes its signal after the wait.
+    wait_for_image(entry_.texture, entry_.ready);
+    failed_ = false;
     reusable_ = true;
     frame.pixels.clear();
     frame.host_surface = input_->surface();

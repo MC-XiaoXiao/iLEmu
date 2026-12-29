@@ -8,7 +8,7 @@
 namespace ilemu {
 bool OpenGlesHle::fork_preparation_required() const
 {
-    return (guest_ && guest_->mapping.valid()) ||
+    return guest_frontend_active() ||
            !retired_guest_programs_.empty() ||
            !pending_program_targets_.empty() || program_flush_failed_ ||
            !pending_frame_draws_.empty() ||

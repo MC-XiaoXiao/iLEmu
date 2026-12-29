@@ -837,6 +837,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
             darwin::memorystatus::initial_state(shared_state_->darwin_version);
         record.syscall_counters = task_syscalls_;
         record.vm_events = task_vm_events_;
+        userland_hle_.set_process_incarnation(record.incarnation);
         shared_state_->processes.insert_or_assign(
             process_.pid, std::move(record));
     }
@@ -3460,10 +3461,16 @@ bool CompatibilityKernel::published_io_current_locked() const
 
 std::uint32_t CompatibilityKernel::socket_io_object_locked(std::uint32_t fd) const
 {
-    if (const auto pair = socket_pair_endpoints_.find(fd); pair != socket_pair_endpoints_.end())
-        return pair->second.io_object_id();
-    if (const auto options = socket_options_.find(fd); options != socket_options_.end())
-        return options->second->unix_io_object_id;
+    if (!socket_pair_endpoints_.empty()) {
+        if (const auto pair = socket_pair_endpoints_.find(fd);
+            pair != socket_pair_endpoints_.end())
+            return pair->second.io_object_id();
+    }
+    if (!socket_options_.empty()) {
+        if (const auto options = socket_options_.find(fd);
+            options != socket_options_.end())
+            return options->second->unix_io_object_id;
+    }
     return 0;
 }
 
@@ -3471,8 +3478,10 @@ std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
     IoObjectGeneration::Mask& objects) const
 {
     using namespace darwin::kqueue;
-    auto& slot = descriptor_interests_[fd % descriptor_interests_.size()];
-    if (slot.generation == host_poll_descriptor_generation_ && slot.fd == fd) {
+    const bool workqueue = fd == workqueue_descriptor;
+    auto& slot = workqueue ? workqueue_interest_ : descriptor_interests_[fd % descriptor_interests_.size()];
+    if (slot.generation == host_poll_descriptor_generation_ && slot.fd == fd &&
+        (!workqueue || workqueue_interest_generation_ == workqueue_observation_generation_)) {
         objects.merge(slot.objects);
         return slot.sources;
     }
@@ -3481,7 +3490,8 @@ std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
     IoObjectGeneration::Mask dependencies;
     // Only computed when installing a negative observation. Visit nested
     // queues iteratively so cyclic descriptor graphs cannot grow the stack.
-    DescriptorPollVisited visited;
+    // Lazily allocate the visited set only if traversal leaves the root queue.
+    std::optional<DescriptorPollVisited> visited;
     boost::container::small_vector<std::uint32_t, 8> pending { fd };
     std::uint8_t interest = 0;
     while (!pending.empty()) {
@@ -3489,25 +3499,50 @@ std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
         pending.pop_back();
         const auto queue = kqueues_.find(current);
         if (queue == kqueues_.end()) {
-            if (const auto object = socket_io_object_locked(current)) {
-                IoObjectGeneration::add_dependency(dependencies, object);
-                // A pre-connect alias shares terminal state, but not the pair.
+            std::uint32_t pair_object = 0;
+            if (!socket_pair_endpoints_.empty()) {
+                if (const auto pair = socket_pair_endpoints_.find(current);
+                    pair != socket_pair_endpoints_.end())
+                    pair_object = pair->second.io_object_id();
+            }
+            std::uint32_t unix_object = 0;
+            if (!socket_options_.empty()) {
                 if (const auto options = socket_options_.find(current);
-                    options != socket_options_.end() && options->second->unix_io_object_id &&
-                    options->second->unix_io_object_id != object)
-                    IoObjectGeneration::add_dependency(dependencies, options->second->unix_io_object_id);
-            } else if (fsevent_descriptors_.contains(current))
+                    options != socket_options_.end())
+                    unix_object = options->second->unix_io_object_id;
+            }
+            if (pair_object || unix_object) {
+                if (pair_object)
+                    IoObjectGeneration::add_dependency(dependencies, pair_object);
+                // A pre-connect alias shares terminal state, but not the pair.
+                if (unix_object && unix_object != pair_object)
+                    IoObjectGeneration::add_dependency(dependencies, unix_object);
+            } else if (!fsevent_descriptors_.empty() &&
+                       fsevent_descriptors_.contains(current)) {
                 interest |= EventPollGate::Fsevents;
-            else if (const auto dup = duplicated_descriptors_.find(current);
-                     dup != duplicated_descriptors_.end()) {
-                if (visited.try_emplace(current, true).second)
-                    pending.push_back(dup->second);
-            } else
+            } else if (!duplicated_descriptors_.empty()) {
+                if (const auto dup = duplicated_descriptors_.find(current);
+                    dup != duplicated_descriptors_.end()) {
+                    if (!visited)
+                        visited.emplace();
+                    if (visited->try_emplace(current, true).second)
+                        pending.push_back(dup->second);
+                } else {
+                    interest |= EventPollGate::Io;
+                }
+            } else {
                 interest |= EventPollGate::Io;
+            }
             continue;
         }
-        if (!visited.try_emplace(current, true).second)
-            continue;
+        if (visited || current != fd) {
+            if (!visited) {
+                visited.emplace();
+                visited->try_emplace(fd, true);
+            }
+            if (!visited->try_emplace(current, true).second)
+                continue;
+        }
         for (const auto& event : queue->second) {
             if (!event.enabled && !event.workqueue_servicer)
                 continue;
@@ -3515,7 +3550,8 @@ std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
             switch (event.filter) {
             case filter_read:
             case filter_write:
-                pending.push_back(ident);
+                if (ident != fd)
+                    pending.push_back(ident);
                 break;
             case filter_vnode:
                 if (fsevent_descriptors_.contains(ident))
@@ -3540,6 +3576,8 @@ std::uint8_t CompatibilityKernel::descriptor_interest_locked(std::uint32_t fd,
     }
     objects.merge(dependencies);
     slot = { host_poll_descriptor_generation_, fd, interest, dependencies };
+    if (workqueue)
+        workqueue_interest_generation_ = workqueue_observation_generation_;
     return interest;
 }
 
@@ -3969,7 +4007,8 @@ CompatibilityKernel::pending_io_deadline_locked(std::size_t processor) const
     const auto consider_queue = [&](std::uint32_t fd) {
         consider_queue_deadline_locked(fd, deadline);
     };
-    const auto wait_for = [=]<class T, unsigned Index>(const WaitMap<T, Index>& map) -> const T* {
+    const auto wait_for = [=]<class T, unsigned Index, class Map>(
+                              const WaitMap<T, Index, Map>& map) -> const T* {
         if (!(waits & (1U << Index)))
             return nullptr;
         if (indexed && map.size() == 1)
@@ -7130,7 +7169,7 @@ void CompatibilityKernel::copy_kqueue_descriptor_state(
     for (unsigned depth = 0; depth < 256U; ++depth) {
         if (const auto queue = kqueues_.find(source);
             queue != kqueues_.end()) {
-            kqueues_[destination] = queue->second;
+            kqueues_.insert_or_assign(destination, queue->second);
             if (poll_gate_.attached())
                 note_local_io_event_transition_locked(true);
             return;

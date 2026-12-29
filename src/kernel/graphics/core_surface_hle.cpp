@@ -162,7 +162,7 @@ CoreSurfaceHle::CoreSurfaceHle(UserlandHleRegistry& registry,
 
 void CoreSurfaceHle::reset()
 {
-    property_keys_.clear();
+    property_keys_ = {};
     buffers_.clear();
     clients_by_id_.clear();
     free_client_buffers_.clear();
@@ -180,7 +180,7 @@ void CoreSurfaceHle::reset()
 
 void CoreSurfaceHle::inherit_state(const CoreSurfaceHle& parent)
 {
-    property_keys_.clear();
+    property_keys_ = {};
     buffers_ = parent.buffers_;
     for (auto& [client, buffer] : buffers_) {
         static_cast<void>(client);
@@ -234,6 +234,35 @@ void CoreSurfaceHle::set_surface_port_handlers(
     lookup_surface_port_ = std::move(lookup);
 }
 
+std::uint32_t CoreSurfaceHle::cached_property_key(UserlandHleCall& call,
+    surface_transport::Kind transport, std::size_t index)
+{
+    const auto& profile = surface_transport::for_kind(transport);
+    if (index >= profile.create_property_symbols.size())
+        return 0;
+    const auto symbol = profile.create_property_symbols[index];
+    if (symbol.empty())
+        return 0;
+#if defined(__ANDROID__)
+    // The native adapter owns the nine-address cache, including privacy
+    // and plane keys. The scalar fallback may run without that adapter.
+    return property_key(call, symbol);
+#else
+    auto& cached = property_keys(transport);
+    const auto generation = call.symbol_generation();
+    if (cached.generation != generation) {
+        cached.addresses = {};
+        cached.generation = generation;
+    }
+    // The symbol address is stable within a generation. Its guest value
+    // can still change as the framework initializes its CFString objects.
+    auto& address = cached.addresses[index];
+    if (!address)
+        address = call.symbol_address(symbol).value_or(0);
+    return address ? call.memory().read32(address).value_or(0) : 0;
+#endif
+}
+
 CoreSurfaceHle::Buffer* CoreSurfaceHle::find(std::uint32_t client)
 {
     const auto found = buffers_.find(client);
@@ -266,9 +295,9 @@ void CoreSurfaceHle::create_from_dictionary(UserlandHleCall& call,
             const auto count = request->properties.size();
             std::array<std::uint32_t, std::tuple_size_v<decltype(request->properties)> + 2> keys {};
             const auto& profile = surface_transport::for_kind(transport);
-            auto [slot, fresh] = property_keys_.try_emplace(transport);
-            auto& cached = slot->second;
-            if (fresh || cached.generation != call.symbol_generation()) {
+            auto& cached = property_keys(transport);
+            const auto generation = call.symbol_generation();
+            if (cached.generation != generation) {
                 for (std::size_t i = 0; i < count; ++i) {
                     const auto symbol = profile.create_property_symbols[i];
                     cached.addresses[i] = symbol.empty() ? 0 : call.symbol_address(symbol).value_or(0);
@@ -277,7 +306,7 @@ void CoreSurfaceHle::create_from_dictionary(UserlandHleCall& call,
                     cached.addresses[count] = call.symbol_address("_kIOSurfaceIsGlobal").value_or(0);
                     cached.addresses[count + 1] = call.symbol_address("_kIOSurfacePlaneInfo").value_or(0);
                 }
-                cached.generation = call.symbol_generation();
+                cached.generation = generation;
             }
             for (std::size_t i = 0; i < keys.size(); ++i)
                 if (cached.addresses[i])
@@ -354,8 +383,7 @@ void CoreSurfaceHle::read_next_create_property(
         }
         return;
     }
-    const auto key = property_key(call,
-        profile.create_property_symbols[request->property_index]);
+    const auto key = cached_property_key(call, request->transport, request->property_index);
     if (key == 0) {
         ++request->property_index;
         read_next_create_property(call, request);
@@ -1031,28 +1059,30 @@ void CoreSurfaceHle::dispatch(UserlandHleCall& call)
         call.set_return(success);
         return;
     }
-    const auto transport =
-        symbol.starts_with(surface_transport::io_surface_client.symbol_prefix)
-            ? surface_transport::io_surface_kind(call)
-            : surface_transport::Kind::CoreSurfaceClientBuffer;
-    const auto& profile = surface_transport::for_kind(transport);
-    if (!symbol.starts_with(profile.symbol_prefix)) {
-        call.set_return(0);
-        return;
-    }
-    const auto operation = symbol.substr(profile.symbol_prefix.size());
+    const bool iosurface = symbol.starts_with(surface_transport::io_surface_client.symbol_prefix);
+    const auto prefix = iosurface ? surface_transport::io_surface_client.symbol_prefix : client_buffer_prefix;
+    if (!symbol.starts_with(prefix))
+        return call.set_return(0);
+    const auto operation = symbol.substr(prefix.size());
+    const auto argument = call.argument(0);
+    // Live wrappers already carry the ABI selected at creation. Probe the
+    // firmware accessors only for new clients and unresolved native wrappers.
+    const auto transport_kind = [&] {
+        return iosurface ? surface_transport::io_surface_kind(call)
+                         : surface_transport::Kind::CoreSurfaceClientBuffer;
+    };
 
     if (operation == "Create") {
-        create_from_dictionary(call, call.argument(0), transport);
+        create_from_dictionary(call, argument, transport_kind());
         return;
     }
     if (operation == "WrapClientMemory") {
         call.set_return(wrap_client_memory(
-            call, call.argument(0), call.argument(1), transport));
+            call, argument, call.argument(1), transport_kind()));
         return;
     }
     if (operation == "WrapClientImage") {
-        const auto width = call.argument(0);
+        const auto width = argument;
         const auto height = call.argument(1);
         const auto pixel_format = call.argument(2);
         const auto bytes_per_row = call.argument(3);
@@ -1074,22 +1104,23 @@ void CoreSurfaceHle::dispatch(UserlandHleCall& call)
                     !call.memory().mapped(base, allocation_size)
                 ? 0
                 : create_buffer(call, base, allocation_size, width, height,
-                      bytes_per_row, pixel_format, false, 0, true, transport));
+                      bytes_per_row, pixel_format, false, 0, true, transport_kind()));
         return;
     }
     if (operation == "Lookup") {
-        call.set_return(lookup_buffer(call, call.argument(0), transport));
+        call.set_return(lookup_buffer(call, argument, transport_kind()));
         return;
     }
     if (operation == "LookupFromMachPort") {
         call.set_return(
-            lookup_from_mach_port(call, call.argument(0), transport));
+            lookup_from_mach_port(call, argument, transport_kind()));
         return;
     }
 
-    const auto argument = call.argument(0);
     auto* buffer = find(argument);
     if (buffer == nullptr) {
+        const auto transport = transport_kind();
+        const auto& profile = surface_transport::for_kind(transport);
         // Also accept a direct transport identifier or a native client object
         // carrying that identifier at its profile-defined offset.
         auto client = clients_by_id_.find({ argument, transport });

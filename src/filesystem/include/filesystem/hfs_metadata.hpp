@@ -289,6 +289,7 @@ private:
     void remember_catalog_path(std::uint32_t catalog_id,
         std::uint32_t permanent_id, const std::filesystem::path& path) const;
     std::filesystem::path root_;
+    std::filesystem::path normalized_root_;
     // Copies belong to the same mounted volume and share observed vnode paths.
     std::shared_ptr<CatalogIndex> catalog_;
 };

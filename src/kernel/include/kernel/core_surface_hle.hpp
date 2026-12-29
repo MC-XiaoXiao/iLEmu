@@ -98,10 +98,15 @@ private:
             std::make_shared<BufferLifetime>() };
     };
     struct PropertyKeys {
-        std::uint64_t generation {};
+        std::uint64_t generation { UINT64_MAX };
         std::array<std::uint32_t, 9> addresses {};
     };
-    std::map<surface_transport::Kind, PropertyKeys> property_keys_;
+    // Both IOSurface layouts export the same property symbols.
+    std::array<PropertyKeys, 2> property_keys_ {};
+    PropertyKeys& property_keys(surface_transport::Kind transport)
+    {
+        return property_keys_[transport == surface_transport::Kind::CoreSurfaceClientBuffer ? 0U : 1U];
+    }
     struct CreateRequest {
         std::uint32_t dictionary { };
         std::array<std::uint32_t, 7> properties { };
@@ -164,6 +169,8 @@ private:
         std::uint32_t size, std::uint64_t mapping_lease_token);
     void update_mapping_references(AddressSpace& memory, std::uint32_t id,
         std::uint32_t base, std::uint32_t size, bool retain);
+    [[nodiscard]] std::uint32_t cached_property_key(UserlandHleCall& call,
+        surface_transport::Kind transport, std::size_t index);
     [[nodiscard]] Buffer* find(std::uint32_t client);
     void submit(Buffer& buffer, UserlandHleCall& call);
 

@@ -70,6 +70,8 @@ private:
     struct ResolvedInvocation {
         std::string executable_path;
         std::vector<std::string> arguments;
+        std::filesystem::path host_executable;
+        std::shared_ptr<const MachOImage> cached;
     };
     [[nodiscard]] std::filesystem::path host_path(
         const std::string& guest_path) const;

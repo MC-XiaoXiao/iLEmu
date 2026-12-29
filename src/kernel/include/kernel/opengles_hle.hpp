@@ -672,17 +672,21 @@ private:
         std::size_t owner_processor {};
         bool attempted {}, owner_retired {};
         AddressSpace::MappingObservation mapping;
+        AddressSpace::MappingObservation header_guard;
         std::vector<UserlandHleCall::ArmFrontendPatch> patches;
         std::string_view install(UserlandHleCall& call,
             std::span<const std::uint8_t> code);
+        void observe(AddressSpace& memory);
+        void guard_producer(AddressSpace& memory) const;
+        void disable_draws(AddressSpace& memory) const;
         void disarm(AddressSpace& memory);
     };
     std::optional<GuestFrontend> guest_;
     bool guest_skip_logged_ {};
     std::vector<std::uint32_t> retired_guest_programs_;
-    bool runner_batch_available() const
+    bool guest_frontend_active() const
     {
-        return !guest_ || !guest_->mapping.valid();
+        return guest_ && (guest_->mapping.valid() || !guest_->records.empty());
     }
     ContextState* guest_context();
     bool has_linked_program(const ContextState* context) const;
@@ -735,8 +739,6 @@ private:
     void set_attribute_enabled(const StateCall& call);
     void set_attribute_pointer(const StateCall& call);
     void set_current_attribute(const StateCall& call);
-    void set_uniform_scalar(const StateCall& call);
-    void set_uniform_data(const StateCall& call);
     void set_blend_equation(const StateCall& call);
     void set_load_identity(const StateCall& call);
     void set_push_matrix(const StateCall& call);
@@ -973,7 +975,8 @@ private:
         std::shared_ptr<GlesProgramWorker::PreparedDraw> prepared);
     void submit_program_draw(UserlandHleCall& call,
         const RenderTargetBinding& binding, DisplayGeometry dimensions,
-        std::shared_ptr<GlesProgramWorker::PreparedDraw> prepared);
+        std::shared_ptr<GlesProgramWorker::PreparedDraw> prepared,
+        bool fused = false);
     void enter_graphics_call(
         UserlandHleCall& call, const UserlandHleRegistry::Handler& handler);
     template<class F>

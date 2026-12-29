@@ -86,9 +86,12 @@ struct XnuThreadWakeResult {
 struct XnuThreadIdHash {
     [[nodiscard]] std::size_t operator()(XnuThreadId thread) const noexcept
     {
-        const auto value = (static_cast<std::uint64_t>(thread.process) << 32U) |
-                           static_cast<std::uint64_t>(thread.thread);
-        return std::hash<std::uint64_t> { }(value);
+        auto value = (static_cast<std::uint64_t>(thread.process) << 32U) |
+                     static_cast<std::uint64_t>(thread.thread);
+        value ^= value >> 33U;
+        value *= 0xff51afd7ed558ccdULL;
+        value ^= value >> 33U;
+        return static_cast<std::size_t>(value);
     }
 };
 
@@ -372,11 +375,32 @@ public:
     // bindings, realtime deadlines and the queue's continuation/FIFO order.
     template <class Eligible>
     [[nodiscard]] std::optional<XnuThreadId> peek_matching_for_processor(
-        std::size_t processor, Eligible eligible, std::size_t queue_limit = SIZE_MAX) const
+        std::size_t processor, Eligible eligible, std::size_t queue_limit = SIZE_MAX,
+        bool include_global = true) const
     {
         const auto* found = matching_record(processor, queue_limit,
-            [&](const ThreadRecord& record) { return eligible(record.id); });
+            [&](const ThreadRecord& record) { return eligible(record.id); }, include_global);
         return found ? std::optional { found->id } : std::nullopt;
+    }
+
+    // Search the shared global queue once and each non-empty per-processor
+    // local queue, preserving the same per-processor precedence order.
+    template <class Eligible>
+    [[nodiscard]] std::optional<XnuThreadId> peek_matching_any_processor(
+        Eligible eligible) const
+    {
+        if (!runnable_count_)
+            return std::nullopt;
+        const auto match = [&](const ThreadRecord& record) { return eligible(record.id); };
+        if (const auto* found = matching_record(0, SIZE_MAX, match))
+            return found->id;
+        // A miss on processor zero exhausted the global queue as well.
+        if (processor_set_run_queue_.count != runnable_count_) {
+            for (std::size_t i = 1; i < processor_run_queues_.size(); ++i)
+                if (const auto* found = scan_queue(processor_run_queues_[i], SIZE_MAX, nullptr, match))
+                    return found->id;
+        }
+        return std::nullopt;
     }
 
     [[nodiscard]] XnuPreemption preemption_for(
@@ -424,10 +448,17 @@ public:
         return DispatchInfo { info.state, record.suspend_count != 0 || record.execution_pending,
             info.scheduled_priority, info.bound_processor, info.requested_qos };
     }
-    [[nodiscard]] bool is_runnable(XnuThreadId thread) const
+    // Borrow only while the scheduler is serialized. Use info() for a
+    // snapshot including the current stamp, suspension and execution state.
+    [[nodiscard]] const XnuThreadSchedulingInfo* find_info(XnuThreadId thread) const
     {
         const auto found = threads_.find(thread);
-        return found != threads_.end() && found->second.info.state == XnuThreadState::Runnable;
+        return found == threads_.end() ? nullptr : &found->second.info;
+    }
+    [[nodiscard]] bool is_runnable(XnuThreadId thread) const
+    {
+        const auto* info = find_info(thread);
+        return info && info->state == XnuThreadState::Runnable;
     }
     [[nodiscard]] std::optional<XnuThreadSchedulingInfo> info(
         XnuThreadId thread) const;
@@ -663,11 +694,14 @@ private:
     }
 
     template<class Match>
-    const ThreadRecord* matching_record(std::size_t processor, std::size_t limit, Match match) const
+    const ThreadRecord* matching_record(std::size_t processor, std::size_t limit,
+        Match match, bool include_global = true) const
     {
         if (processor >= processor_run_queues_.size() || !limit)
             return nullptr;
         const auto* local = scan_queue(processor_run_queues_[processor], limit, nullptr, match);
+        if (!include_global)
+            return local;
         const auto* global = scan_queue(processor_set_run_queue_, limit, nullptr, match);
         if (!local || !global)
             return local ? local : global;

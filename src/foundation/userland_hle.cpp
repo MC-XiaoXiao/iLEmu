@@ -2233,6 +2233,11 @@ public:
         }
     }
 
+    [[nodiscard]] bool has_symbol_rules() const noexcept
+    {
+        return !exact_.empty() || !prefixes_.empty() || !guest_functions_.empty();
+    }
+
     [[nodiscard]] const Registration* select_registration(
         std::string_view symbol) const
     {
@@ -2260,10 +2265,18 @@ public:
     }
 
 private:
-    std::unordered_map<std::string_view, const Registration*> exact_;
+    struct StringViewHash {
+        using is_transparent = void;
+        [[nodiscard]] std::size_t operator()(std::string_view value) const noexcept
+        {
+            return std::hash<std::string_view> { }(value);
+        }
+    };
+
+    std::unordered_map<std::string_view, const Registration*, StringViewHash, std::equal_to<>> exact_;
     std::vector<const Registration*> prefixes_;
-    std::unordered_set<std::string_view> guest_functions_;
-    std::unordered_set<std::string_view> guest_data_symbols_;
+    std::unordered_set<std::string_view, StringViewHash, std::equal_to<>> guest_functions_;
+    std::unordered_set<std::string_view, StringViewHash, std::equal_to<>> guest_data_symbols_;
 };
 
 void UserlandHleRegistry::prepare_shared_cache_plan(
@@ -2405,48 +2418,50 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
 
         const ImageSymbolBindings bindings { *this, image.path };
         FrontendPatchExtents extents { *parsed };
-        for (const auto& location : parsed->symbol_file_locations()) {
-            if (location.symbol_index >= parsed->symbols().size())
-                continue;
-            const auto& symbol = parsed->symbols()[location.symbol_index];
-            const auto* registration =
-                bindings.select_registration(symbol.name);
-            if (symbol.cache_local && registration &&
-                registration->lookup != SymbolLookup::ImageAndCacheLocals)
-                registration = nullptr;
-            auto guest_function = bindings.guest_function(symbol.name);
-            if (registration && !installs_registration(*registration)) {
-                // Keep callable symbols available to other HLE handlers.
-                guest_function |= registration->details().thumb_instructions.empty();
-                registration = nullptr;
-            }
-            if (registration && !registration->details().thumb_instructions.empty()) {
-                for (const auto& site : registration->details().thumb_instructions) {
-                    const auto offset = thumb_instruction_offset(
-                        site, *parsed, symbol, architecture);
-                    if (offset) {
-                        add_patch(image, location.file_offset + *offset,
-                            thumb_patch_size(
-                                *parsed, symbol.value + *offset, architecture),
-                            true, symbol.name, rule_key(*registration), false);
-                    }
+        if (bindings.has_symbol_rules()) {
+            for (const auto& location : parsed->symbol_file_locations()) {
+                if (location.symbol_index >= parsed->symbols().size())
+                    continue;
+                const auto& symbol = parsed->symbols()[location.symbol_index];
+                const auto* registration =
+                    bindings.select_registration(symbol.name);
+                if (symbol.cache_local && registration &&
+                    registration->lookup != SymbolLookup::ImageAndCacheLocals)
+                    registration = nullptr;
+                auto guest_function = bindings.guest_function(symbol.name);
+                if (registration && !installs_registration(*registration)) {
+                    // Keep callable symbols available to other HLE handlers.
+                    guest_function |= registration->details().thumb_instructions.empty();
+                    registration = nullptr;
                 }
-                // Keep a callable dependency at the function entry, if any.
-                registration = nullptr;
+                if (registration && !registration->details().thumb_instructions.empty()) {
+                    for (const auto& site : registration->details().thumb_instructions) {
+                        const auto offset = thumb_instruction_offset(
+                            site, *parsed, symbol, architecture);
+                        if (offset) {
+                            add_patch(image, location.file_offset + *offset,
+                                thumb_patch_size(
+                                    *parsed, symbol.value + *offset, architecture),
+                                true, symbol.name, rule_key(*registration), false);
+                        }
+                    }
+                    // Keep a callable dependency at the function entry, if any.
+                    registration = nullptr;
+                }
+                if (registration == nullptr && !guest_function)
+                    continue;
+                const auto patch_size =
+                    registration == nullptr ? std::size_t { 0 }
+                    : symbol.thumb_definition()
+                        ? thumb_patch_size(*parsed, symbol.value, architecture)
+                        : sizeof(std::uint32_t);
+                add_patch(image, location.file_offset, patch_size,
+                    symbol.thumb_definition(), symbol.name,
+                    registration ? std::optional { rule_key(*registration) }
+                                 : std::nullopt,
+                    guest_function, registration &&
+                        extents.allows_eight_bytes(symbol.value));
             }
-            if (registration == nullptr && !guest_function)
-                continue;
-            const auto patch_size =
-                registration == nullptr ? std::size_t { 0 }
-                : symbol.thumb_definition()
-                    ? thumb_patch_size(*parsed, symbol.value, architecture)
-                    : sizeof(std::uint32_t);
-            add_patch(image, location.file_offset, patch_size,
-                symbol.thumb_definition(), symbol.name,
-                registration ? std::optional { rule_key(*registration) }
-                             : std::nullopt,
-                guest_function, registration &&
-                    extents.allows_eight_bytes(symbol.value));
         }
 
         for (const auto& registration : registrations_) {
@@ -3339,7 +3354,9 @@ bool UserlandHleRegistry::try_dispatch_parallel(Cpu& cpu, std::uint32_t process_
         return false;
     const auto symbol = local ? std::string_view { local->symbol }
                               : shared ? shared->symbol : registration->symbol;
-    if (traced_symbols_.size() < maximum_traced_hle_symbols && !traced_symbols_.contains(symbol))
+    if (traced_symbols_.size() < maximum_traced_hle_symbols &&
+        (!registration->traced || symbol != registration->symbol) &&
+        !traced_symbols_.contains(symbol))
         return false;
 
     UserlandHleCall call { *this, cpu, memory_, output_, process_id, symbol,
@@ -3489,11 +3506,17 @@ void UserlandHleRegistry::invoke(UserlandHleCall& call,
 {
     const auto symbol = call.symbol();
     if (traced_symbols_.size() < maximum_traced_hle_symbols &&
+        (!registration.traced || symbol != registration.symbol) &&
         !traced_symbols_.contains(symbol)) {
+        // Only the serial path publishes new traces. Aliases and prefix
+        // matches still need a separate check for each distinct symbol.
         traced_symbols_.emplace(symbol);
-        output_.write("[hle] call pid=" + std::to_string(call.process_id_) +
-                      " cpu=" + std::to_string(call.cpu_.processor_id()) +
-                      " symbol=" + std::string { symbol } + "\n");
+        if (symbol == registration.symbol)
+            registration.traced = true;
+        if (output_.enabled("[hle] call "))
+            output_.write("[hle] call pid=" + std::to_string(call.process_id_) +
+                          " cpu=" + std::to_string(call.cpu_.processor_id()) +
+                          " symbol=" + std::string { symbol } + "\n");
     }
     const HleMeasurement measurement;
     if (registration.gate)
@@ -4232,6 +4255,8 @@ void UserlandHleRegistry::reset_mappings()
     thread_callback_return_address_ = 0;
     pending_thread_callbacks_.clear();
     traced_symbols_.clear();
+    for (auto& registration : registrations_)
+        registration.traced = false;
 }
 
 void UserlandHleRegistry::inherit_mappings(const UserlandHleRegistry& parent)

@@ -264,6 +264,18 @@ public:
         return global_.load(std::memory_order_acquire);
     }
 
+    [[nodiscard]] std::uint64_t topology_snapshot() const noexcept
+    {
+        return topology_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] std::uint64_t snapshot_with_topology(
+        std::uint32_t object, std::uint64_t topology) const noexcept
+    {
+        return std::max(topology,
+            objects_[bucket(object)].load(std::memory_order_acquire));
+    }
+
     [[nodiscard]] std::uint64_t snapshot(std::uint32_t object) const
     {
         return std::max(topology_.load(std::memory_order_acquire),

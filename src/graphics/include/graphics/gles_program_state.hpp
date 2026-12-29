@@ -105,6 +105,12 @@ public:
         bool empty() const { return read().values.empty(); }
         auto size() const { return read().values.size(); }
         std::uint64_t revision() const { return read().revision; }
+        // A retained snapshot forces every subsequent write to detach.
+        // Independent programs can have equal numeric revisions after a fork.
+        bool same_snapshot(const Uniforms& other) const noexcept
+        {
+            return entries_ == other.entries_;
+        }
         void clear() { entries_.reset(); }
         auto upper_bound(std::int32_t location) const
         {
@@ -214,6 +220,8 @@ public:
         FragmentLocations fragment_locations;
         using SampledUnits = std::array<bool, gles_abi::programmable_texture_unit_count>;
         SampledUnits sampled_units_ {};
+        // Updated with sampled_units_ on link, restoration and sampler writes.
+        SampledUnits rectangle_units {}, extra_texture_banks {};
         void refresh_sampled_units();
         [[nodiscard]] const SampledUnits& sampled_units() const { return sampled_units_; }
         [[nodiscard]] std::vector<std::byte> binary() const;

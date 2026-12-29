@@ -16,7 +16,7 @@ namespace {
     [[nodiscard]] bool outranked_by_run_queue(
         const XnuScheduler& scheduler, XnuThreadId thread)
     {
-        const auto info = scheduler.dispatch_info(thread);
+        const auto* info = scheduler.find_info(thread);
         const auto head = scheduler.peek_candidate_for_processor(
             info->bound_processor.value_or(0U));
         return head && head->priority > info->scheduled_priority;
@@ -110,7 +110,7 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
         if (!target)
             target = observation.frame_preference_thread;
     }
-    const auto info = target ? scheduler.dispatch_info(*target) : std::nullopt;
+    const auto* info = target ? scheduler.find_info(*target) : nullptr;
     const auto processor = info && info->bound_processor
         ? *info->bound_processor : 0U;
 
@@ -145,7 +145,7 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
             if (!result.preferred_thread)
                 continue;
             std::erase_if(turns, [&](const auto& entry) {
-                const auto state = scheduler.dispatch_info(entry.ordinary_head);
+                const auto* state = scheduler.find_info(entry.ordinary_head);
                 return !state || state->state == XnuThreadState::Waiting;
             });
             if (turns.capacity() == 0U)
@@ -518,8 +518,8 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
     if (observation.realtime_callback_thread && observation.realtime_process &&
         (observation.realtime_notification_pending ||
             observation.realtime_lease_active)) {
-        const auto callback_info =
-            scheduler.dispatch_info(*observation.realtime_callback_thread);
+        const auto* callback_info =
+            scheduler.find_info(*observation.realtime_callback_thread);
         if (callback_info && callback_info->state != XnuThreadState::Runnable) {
             if (observation.realtime_receiver_thread &&
                 scheduler.is_runnable(*observation.realtime_receiver_thread)) {
@@ -538,8 +538,8 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
 
     if (observation.realtime_inflight && observation.realtime_inflight_thread &&
         observation.realtime_process) {
-        const auto callback_info =
-            scheduler.dispatch_info(*observation.realtime_inflight_thread);
+        const auto* callback_info =
+            scheduler.find_info(*observation.realtime_inflight_thread);
         if (callback_info && callback_info->state != XnuThreadState::Runnable) {
             if (const auto dependency =
                     scheduler.highest_priority_runnable_thread(

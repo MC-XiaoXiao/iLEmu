@@ -498,6 +498,7 @@ private:
         StateAbi state_abi { StateAbi::None };
         bool parallel_safe { false };
         const std::function<void(UserlandHleCall&, const Handler&)>* gate {};
+        mutable bool traced { false };
     };
     [[nodiscard]] static constexpr bool uses_instruction_overlay(EntryPatch patch)
     {

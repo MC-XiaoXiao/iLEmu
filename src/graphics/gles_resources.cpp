@@ -1957,21 +1957,25 @@ std::uint32_t GlesResourceStore::refresh_surface_texture(
     return gles_abi::no_error;
 }
 
+static bool current_texture_target(const GlesResourceStore::TextureLevel& image,
+    bool writable, bool shared)
+{
+    if (!image.host_surface || !image.native_lifetime ||
+        (writable && (shared || image.native_lifetime.use_count() > 1)))
+        return false;
+    const auto descriptor = image.host_surface->descriptor();
+    return descriptor.width == image.width && descriptor.height == image.height;
+}
+
 bool GlesResourceStore::needs_texture_render_target(std::uint32_t name,
     std::uint32_t level, bool writable) const
 {
-    const auto* object = texture(name);
-    if (!object)
+    const auto object = textures_.find(name);
+    if (object == textures_.end())
         return false;
-    const auto found = object->levels.find(level);
-    if (found == object->levels.end())
-        return false;
-    const auto& image = found->second;
-    return !image.host_surface || !image.native_lifetime ||
-           image.host_surface->descriptor().width != image.width ||
-           image.host_surface->descriptor().height != image.height ||
-           (writable && (image.native_lifetime.use_count() > 1 ||
-               textures_.at(name).use_count() > 1));
+    const auto found = object->second->levels.find(level);
+    return found != object->second->levels.end() &&
+           !current_texture_target(found->second, writable, object->second.use_count() > 1);
 }
 
 std::shared_ptr<HostSurface> GlesResourceStore::ensure_texture_render_target(
@@ -1980,24 +1984,29 @@ std::shared_ptr<HostSurface> GlesResourceStore::ensure_texture_render_target(
     std::shared_ptr<GlesRendererOwner> lifetime,
     std::uint64_t owner, std::uint64_t target_namespace, bool writable)
 {
-    auto* texture = this->texture(name);
-    if (!renderer || !lifetime || name == 0U || !texture)
+    const auto object = textures_.find(name);
+    if (!renderer || !lifetime || !name || object == textures_.end())
         return nullptr;
-    auto level = texture->levels.find(level_index);
-    if (level == texture->levels.end() || level->second.width == 0U ||
-        level->second.height == 0U || level->second.surface_id ||
-        level->second.pixels().size() !=
-            static_cast<std::size_t>(level->second.width) *
-                level->second.height) {
+    const auto found = object->second->levels.find(level_index);
+    if (found == object->second->levels.end())
         return nullptr;
-    }
-    const auto descriptor = HostSurfaceDescriptor { level->second.width,
-        level->second.height, level->second.width * 4U,
-        surface_pixel_format_bgra, PerfSurfaceKind::GlesRenderTarget };
-    if (needs_texture_render_target(name, level_index, writable)) {
-        if (level->second.host_surface &&
-            level->second.argb_generation !=
-                level->second.host_surface->pixel_generation())
+    const auto& current = found->second;
+    if (!current.width || !current.height || current.surface_id ||
+        current.pixel_count() != static_cast<std::size_t>(current.width) * current.height)
+        return nullptr;
+    // A continuation needs no mutation. Leave unrelated sample snapshots
+    // cached, and detach a shared target only when it really needs a write.
+    if (current.render_target_inverted_vertical &&
+        current_texture_target(current, writable, object->second.use_count() > 1))
+        return current.host_surface;
+    auto& image = this->texture(name)->levels.at(level_index);
+    if (!current_texture_target(image, writable, false)) {
+        const auto descriptor = HostSurfaceDescriptor { image.width,
+            image.height, image.width * 4U, surface_pixel_format_bgra,
+            PerfSurfaceKind::GlesRenderTarget };
+        if (image.host_surface &&
+            image.argb_generation !=
+                image.host_surface->pixel_generation())
             return nullptr; // The guest preparation boundary must capture first.
         // Names may be reused while another fork or host packet still owns
         // the old image. Reserve a new identity from the existing revision
@@ -2010,19 +2019,19 @@ std::shared_ptr<HostSurface> GlesResourceStore::ensure_texture_render_target(
             renderer, std::move(lifetime), key);
         if (!native->activate())
             return nullptr;
-        auto surface = renderer->create_surface(key, descriptor, level->second.pixels());
+        auto surface = renderer->create_surface(key, descriptor, image.pixels());
         if (!surface)
             return nullptr;
-        level->second.host_surface = std::move(surface);
-        level->second.native_lifetime = std::move(native);
-        level->second.host_generation =
-            level->second.host_surface->cpu_generation();
-        level->second.argb_generation = level->second.host_generation;
+        image.host_surface = std::move(surface);
+        image.native_lifetime = std::move(native);
+        image.host_generation =
+            image.host_surface->cpu_generation();
+        image.argb_generation = image.host_generation;
     }
     // A texture's first row is its GL lower edge. Native host targets use a
     // top-left row origin, so ordinary framebuffer rendering reverses Y.
-    level->second.render_target_inverted_vertical = true;
-    return level->second.host_surface;
+    image.render_target_inverted_vertical = true;
+    return image.host_surface;
 }
 
 bool GlesResourceStore::commit_texture_render_target(std::uint32_t name,

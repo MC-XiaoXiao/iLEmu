@@ -98,6 +98,18 @@ namespace {
     }
 }
 
+std::span<const std::uint8_t> EaglContextFirstArm32Profile::guest_frontend()
+{
+#ifdef ILEMU_GLES_GUEST_GLI
+    static constexpr std::uint8_t image[] {
+#include "gles_guest_gli.inc"
+    };
+    return image;
+#else
+    return {};
+#endif
+}
+
 std::optional<EaglContextFirstArm32Profile>
 EaglContextFirstArm32Profile::from_dispatch_bytes(std::uint32_t bytes)
 {
@@ -430,7 +442,8 @@ EaglContextFirstArm64Profile::resolve_functions(const DyldSharedCache& cache,
         }
         const auto previous = std::ranges::find(host.programmable_slots, *slot);
         if (previous != host.programmable_slots.end()) {
-            const auto earlier = programmable_symbols[previous - host.programmable_slots.begin()];
+            const auto earlier = programmable_symbols[
+                static_cast<std::size_t>(previous - host.programmable_slots.begin())];
             if (!(earlier == "_glDeleteShader" && name == "_glDeleteProgram") &&
                 !(earlier == "_glDeleteProgram" && name == "_glDeleteShader")) {
                 host.programmable_slots.clear();
@@ -442,7 +455,7 @@ EaglContextFirstArm64Profile::resolve_functions(const DyldSharedCache& cache,
     if (const auto texture = std::ranges::find(programmable_symbols, "_glTexImage2D");
         !host.programmable_slots.empty() && texture != programmable_symbols.end())
         host.quartzcore_bitmap = quartzcore_bitmap_profile(cache,
-            host.programmable_slots[texture - programmable_symbols.begin()]);
+            host.programmable_slots[static_cast<std::size_t>(texture - programmable_symbols.begin())]);
     // Optional operations are independent of each other and of the core
     // tables. Preserve request order even if a wrapper is absent or aliased.
     for (const auto name : extension_symbols) {

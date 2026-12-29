@@ -15,6 +15,16 @@
 
 namespace ilemu {
 namespace {
+    bool shareable(const GlesResourceStore::Texture& texture, std::uint32_t index,
+        const GlesResourceStore::TextureLevel& level)
+    {
+        return (texture.target == gles_abi::texture_2d ||
+                   texture.target == gles_abi::texture_rectangle_apple) &&
+               !index && texture.levels.size() == 1 && !level.texels && level.width && level.height &&
+               (level.internal_format == gles_abi::rgba ||
+                   level.internal_format == gles_abi::bgra_apple || level.internal_format == 0x8058U);
+    }
+
     bool resident(const GlesProgramDraw* draw, std::uint32_t name)
     {
         if (draw && name)
@@ -95,29 +105,28 @@ GlesPreparedTextures::GlesPreparedTextures(const GlesResourceStore& source,
         for (const auto& entry : texture->levels)
             count += entry.second.host_surface != nullptr;
     }
-    sources_.reserve(count);
+    if (!count)
+        return;
     for (const auto& texture : sampled)
         for (const auto& [level, image] : texture->levels) {
             const auto name = texture->name;
             if (!image.host_surface)
                 continue;
-            const auto generation =
-                std::max(image.host_surface->cpu_generation(),
-                    image.host_surface->gpu_generation());
+            const auto generation = image.host_surface->pixel_generation();
             const auto writer = image.host_surface->writer();
             if ((!writer || writer->succeeded()) &&
-                image.pixels().size() ==
+                image.pixel_count() ==
                     static_cast<std::size_t>(image.width) * image.height &&
                 image.argb_generation == generation)
                 continue;
+            if (sources_.empty())
+                sources_.reserve(count);
             Source input { name, level, image.revision, image.native_lifetime,
                 { }, { } };
             if (image.surface_id) {
                 input.transport =
-                    surfaces.acquire_transport_lease(*image.surface_id);
-                if (!input.transport ||
-                    surfaces.host_surface(*image.surface_id) !=
-                        image.host_surface)
+                    surfaces.acquire_transport_lease(*image.surface_id, image.host_surface.get());
+                if (!input.transport)
                     throw std::invalid_argument { "stale GLES shared texture" };
             } else if (!input.native_lifetime) {
                 throw std::invalid_argument { "unowned GLES native texture" };
@@ -168,25 +177,27 @@ void ProgramSampleCache::erase(const HostSurface* surface)
     }
 }
 
-bool GlesPreparedTextures::gpu_inputs_only(const GlesProgramDraw& draw) const
+bool GlesPreparedTextures::can_share_all(const GlesProgramDraw& draw) const
 {
     for (const auto& input : sources_) {
         const auto& texture = *std::as_const(textures_).texture(input.name);
         const auto& level = texture.levels.at(input.level);
         const auto& surface = input.readback.surface;
         const auto descriptor = surface->descriptor();
-        if (texture.target != gles_abi::texture_2d || input.level != 0 ||
-            texture.levels.size() != 1 || level.texels ||
-            (level.internal_format != gles_abi::rgba &&
-                level.internal_format != gles_abi::bgra_apple) ||
-            !level.width || !level.height || descriptor.width != level.width ||
+        if (!shareable(texture, input.level, level) || descriptor.width != level.width ||
             descriptor.height != level.height || !surface->generations().gpu_newer() ||
-            !surface->work_succeeded() ||
             std::find(draw.textures.begin(), draw.textures.begin() + gles_abi::programmable_texture_unit_count,
                 input.name) == draw.textures.begin() + gles_abi::programmable_texture_unit_count)
             return false;
     }
     return true;
+}
+
+bool GlesPreparedTextures::gpu_inputs_only(const GlesProgramDraw& draw) const
+{
+    return can_share_all(draw) && std::ranges::all_of(sources_, [](const auto& input) {
+        return input.readback.surface->work_succeeded();
+    });
 }
 
 void GlesPreparedTextures::record_reads(
@@ -198,10 +209,12 @@ void GlesPreparedTextures::record_reads(
 
 bool GlesPreparedTextures::capture(
     const std::shared_ptr<GlesRenderer>& renderer,
-    GlesProgramDraw* shared_draw, ProgramSampleCache* cache)
+    GlesProgramDraw* shared_draw, ProgramSampleCache* cache,
+    GlesPrivateTargetReuse* fused, HostSurfaceKey destination)
 {
     if (shared_draw && !sources_.empty() &&
-        renderer->program_target_api() == GlesProgramTarget::Api::AndroidHardwareBuffer) {
+        renderer->program_target_api() != GlesProgramTarget::Api::None) {
+        const bool fd = renderer->program_target_api() == GlesProgramTarget::Api::ExternalMemoryFd;
         constexpr auto units = gles_abi::programmable_texture_unit_count;
         std::array<GlesRenderer::ProgramCapture, units> batch {};
         std::array<HostSurface::Generations, units> versions {};
@@ -212,12 +225,15 @@ bool GlesPreparedTextures::capture(
             const auto& level = texture.levels.at(input.level);
             const auto& surface = input.readback.surface;
             const auto gens = surface->generations();
-            if ((texture.target != gles_abi::texture_2d &&
-                    texture.target != gles_abi::texture_rectangle_apple) ||
-                input.level || texture.levels.size() != 1 || level.texels ||
-                (level.internal_format != gles_abi::rgba &&
-                    level.internal_format != gles_abi::bgra_apple && level.internal_format != 0x8058U) ||
-                !level.width || !level.height || !gens.gpu_newer())
+            if (!shareable(texture, input.level, level) || !gens.gpu_newer())
+                continue;
+            // One FD allocation has one immutable GL texture. Aliases with
+            // different texture state need independent storage for this draw.
+            if (fd && std::ranges::any_of(sources_, [&](const auto& other) {
+                    return other.sampled && other.readback.surface == surface &&
+                        static_cast<const GlesResourceStore::TextureParameters&>(texture) !=
+                            *std::as_const(textures_).texture(other.name);
+                }))
                 continue;
             const auto descriptor = surface->descriptor();
             if (!surface->work_succeeded(gles_executing_work_sequence()) ||
@@ -226,6 +242,18 @@ bool GlesPreparedTextures::capture(
 
             bool inverted = true;
             auto image = cache ? cache->find(surface.get(), gens.cpu, gens.gpu, &inverted) : nullptr;
+            // Only a fused command can borrow a published FD attachment:
+            // no other draw can change it between this check and sampling.
+            // Never put a writable attachment in the immutable sample cache.
+            bool borrowed = false;
+            if (!image && fd && fused && surface->key() != destination &&
+                !texture.base_level && texture.swizzle == GlesResourceStore::TextureParameters{}.swizzle &&
+                (texture.min_filter == gles_abi::nearest || texture.min_filter == gles_abi::linear)) {
+                // Resident binding uses the attachment's own row order and
+                // caches any required flip by write generation.
+                image = fused->reusable_private_target(*renderer, *surface, std::nullopt);
+                borrowed = image != nullptr;
+            }
             std::size_t index = 0;
             if (!image) {
                 // Aliases in the same draw share an immutable capture.
@@ -237,6 +265,8 @@ bool GlesPreparedTextures::capture(
                     continue;
                 if (image) {
                     shared_draw->sampled_images[unit] = image;
+                    if (borrowed)
+                        shared_draw->resident_sample_targets[unit] = surface->key();
                     shared_draw->flip_sample_rows[unit] = !inverted;
                 } else {
                     if (index == count) {
@@ -283,6 +313,27 @@ bool GlesPreparedTextures::capture(
             return false;
     }
     return true;
+}
+
+void GlesPreparedTextures::complete_worker_fallback()
+{
+    if (completed_)
+        return;
+    // A CPU writer can win after admission. Materialize only the packet's
+    // private COW copy. Zero forces an upload without allocating a live
+    // revision, publishing CPU state, or acknowledging native damage here.
+    for (auto& input : sources_) {
+        if (input.sampled)
+            continue;
+        auto& image = textures_.texture(input.name)->levels.at(input.level);
+        auto& snapshot = input.readback.snapshot;
+        image.set_pixels(std::move(snapshot.frame.pixels));
+        image.host_generation = std::max(snapshot.cpu_generation, snapshot.gpu_generation);
+        image.argb_generation = image.host_generation;
+        image.revision = 0;
+    }
+    // record_reads() can still be walking the leases on the serial owner.
+    completed_ = true;
 }
 
 void GlesPreparedTextures::complete(GlesResourceStore& revisions)

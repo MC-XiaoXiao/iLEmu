@@ -23,6 +23,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace ilemu {
 namespace {
@@ -37,6 +38,32 @@ namespace {
     constexpr std::uint32_t bad_renderer = 10015U;
     constexpr std::uint32_t host_renderer_id = 0x01020000U;
     using DispatchProfile = EaglContextFirstArm32Profile;
+
+    // The caller holds ExclusiveAccess across the gap search and publication.
+    std::optional<std::uint32_t> map_frontend(AddressSpace& memory, std::uint32_t bytes)
+    {
+        constexpr auto start = 0x10000000U;
+        constexpr auto limit = 0x30000000U;
+        constexpr auto rw = MemoryPermission::Read | MemoryPermission::Write;
+        if (memory.supports_native_anywhere_search())
+            return memory.map_native_anonymous_anywhere(start, bytes, rw);
+
+        // VM intervals have page-aligned, 64-bit exclusive ends. The first
+        // interval can contain start, and the last can end at 2^32.
+        for (std::uint64_t cursor = start; cursor + bytes <= limit;) {
+            const auto candidate = static_cast<std::uint32_t>(cursor);
+            const auto region = memory.mapping_region_at_or_after(candidate);
+            if (!region || cursor + bytes <= region->address) {
+                if (memory.map_anonymous(candidate, bytes, rw, AddressSpace::AnonymousMappingMode::Anywhere))
+                    return candidate;
+                break;
+            }
+            if (region->end <= cursor)
+                break;
+            cursor = region->end;
+        }
+        return {};
+    }
 }
 
 OpenGlesDispatchHle::OpenGlesDispatchHle(
@@ -127,6 +154,12 @@ OpenGlesDispatchHle::OpenGlesDispatchHle(
                     ? 0U : bad_address);
                 return;
             }
+            if (parameter == eagl_gli::iosurface_attachment ||
+                parameter == eagl_gli::iosurface_orientation) {
+                call.set_return(set_surface_parameter(call,
+                    found->second.host_context, parameter, call.argument(2)));
+                return;
+            }
             const auto value = call.memory().read32(call.argument(2));
             if (!value) {
                 call.set_return(bad_address);
@@ -162,28 +195,14 @@ OpenGlesDispatchHle::OpenGlesDispatchHle(
                     call.set_return(bad_attribute);
                     return;
                 }
-                const auto host_context = found->second.host_context;
-                const auto identity = owner_.contexts_.at(host_context).identity;
-                owner_.await_graphics_call(call,
-                    [this, host_context, identity, priority = *value](UserlandHleCall& ready) {
-                        const auto current = owner_.contexts_.find(host_context);
-                        if (current == owner_.contexts_.end() || current->second.identity != identity) {
-                            ready.set_return(bad_context);
-                            return;
-                        }
-                        // Native priority zero without this entitlement leaves
-                        // the current priority unchanged and succeeds.
-                        if (priority != 0U || has_priority_entitlement(ready))
-                            current->second.gpu_priority = priority;
-                        ready.set_return(0U);
-                    });
+                // The GLEngine call gate already serialized this handler.
+                // Unentitled priority zero succeeds without changing state.
+                auto& priority = owner_.contexts_.at(found->second.host_context).gpu_priority;
+                if (priority != *value && (*value != 0U || has_priority_entitlement(call)))
+                    priority = *value;
+                call.set_return(0U);
                 return;
             }
-            case 0x38eU:
-            case eagl_gli::iosurface_orientation:
-                call.set_return(set_surface_parameter(call,
-                    found->second.host_context, parameter, call.argument(2)));
-                return;
             case 322U:
             case 607U:
             case 610U:
@@ -375,8 +394,10 @@ void OpenGlesDispatchHle::install_frontend(UserlandHleCall& call,
     constexpr auto directory = std::size(Frontend::gli_commands) * 8;
     constexpr auto svc = 0xef000000U;
     auto& memory = call.memory();
-    if (!owner_.guest_ || symbols.size() != table.size() || image.size() < directory || image.size() > 2 * page ||
-        image.size() % 4 || !memory.supports_native_anywhere_search())
+    // Dynarmic uses AllowHostAcceleration, so it has no legacy producer.
+    // Engage guest_ only after the GLI mapping and fallback entries are ready.
+    if ((!owner_.guest_ && !owner_.jit_draws_) || symbols.size() != table.size() ||
+        image.size() < directory || image.size() > 2 * page || image.size() % 4)
         return;
     const AddressSpace::ExclusiveAccess access { memory };
     auto& registry = call.registry_;
@@ -406,12 +427,13 @@ void OpenGlesDispatchHle::install_frontend(UserlandHleCall& call,
         guest.registrations[i] = rule->id;
         slots.emplace(index, i);
     }
-    if (slots.empty() || (!owner_.guest_->patches.empty() && !owner_.retire_guest_frontend(call)))
+    if (slots.empty() || (owner_.guest_ && !owner_.guest_->patches.empty() &&
+                             !owner_.retire_guest_frontend(call)))
         return;
     const auto code_bytes = static_cast<std::uint32_t>((image.size() + page - 1) & ~(page - 1));
     guest.code_size = code_bytes;
-    const auto base = memory.map_native_anonymous_anywhere(0x10000000U,
-        code_bytes + Frontend::ring_size, MemoryPermission::Read | MemoryPermission::Write);
+    const auto total_bytes = code_bytes + Frontend::ring_size;
+    const auto base = map_frontend(memory, total_bytes);
     if (!base)
         return;
     guest.data = *base + code_bytes;
@@ -419,13 +441,13 @@ void OpenGlesDispatchHle::install_frontend(UserlandHleCall& call,
     if (!memory.copy_in(*base, std::as_bytes(std::span { code })) ||
         !memory.write32(guest.data + 16, guest.host_read_offset) ||
         !memory.protect(*base, code_bytes, MemoryPermission::Read | MemoryPermission::Execute)) {
-        memory.unmap(*base, code_bytes + Frontend::ring_size);
+        memory.unmap(*base, total_bytes);
         return;
     }
     call.cpu().invalidate_cache_range(*base, code_bytes);
-    guest.mapping = memory.observe_mapping(guest.data, guest.capacity());
+    guest.observe(memory);
     if (!guest.mapping.valid()) {
-        memory.unmap(*base, code_bytes + Frontend::ring_size);
+        memory.unmap(*base, total_bytes);
         return;
     }
     for (const auto& [slot, i] : slots) {
@@ -433,7 +455,7 @@ void OpenGlesDispatchHle::install_frontend(UserlandHleCall& call,
             UserlandHleRegistry::InstalledCall { guest.registrations[i], symbols[slot], false, {}, 1 });
         table[slot] = *base + code[2*i];
     }
-    call.output().write("[native-a32] GLI guest installed=" +
+    call.output().write("[gles-guest] GLI guest installed=" +
         std::to_string(slots.size()) + " bytes=" + std::to_string(image.size()) + "\n");
     owner_.guest_ = std::move(guest);
 }
@@ -712,7 +734,7 @@ std::uint32_t OpenGlesDispatchHle::set_surface_parameter(UserlandHleCall& call,
     const auto found = owner_.contexts_.find(host_context);
     if (found == owner_.contexts_.end())
         return bad_context;
-    const bool attach = parameter == 0x38eU;
+    const bool attach = parameter == eagl_gli::iosurface_attachment;
     std::array<std::uint32_t, 9> words { };
     const auto count = attach ? 9U : 2U;
     if (!call.memory().copy_out(
@@ -775,11 +797,13 @@ std::uint32_t OpenGlesDispatchHle::set_surface_parameter(UserlandHleCall& call,
         context.guest_capabilities =
             open_gles_framebuffer_capabilities(context.guest_capabilities);
     } else {
-        auto* resource = owner_.resources_.texture(texture);
-        if (resource == nullptr || !resource->levels.contains(0U))
+        // A mutable lookup detaches textures held by queued draws.
+        const auto* resource = std::as_const(owner_.resources_).texture(texture);
+        if (!resource || !resource->levels.contains(0U))
             return bad_value;
-        resource->levels.at(0U).render_target_inverted_vertical =
-            words[1] == 0U;
+        const bool inverted = words[1] == 0U;
+        if (resource->levels.at(0U).render_target_inverted_vertical != inverted)
+            owner_.resources_.texture(texture)->levels.at(0U).render_target_inverted_vertical = inverted;
     }
     return 0U;
 }

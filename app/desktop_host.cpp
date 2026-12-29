@@ -18,8 +18,28 @@
 #include "host/video_encoder.hpp"
 #include "app/sdl_audio_sink.hpp"
 #include "app/sdl_display.hpp"
+#include "runtime/host_event_owner.hpp"
 
 namespace ilemu {
+
+DesktopHost::DesktopHost()
+    : event_owner_ { std::make_unique<HostEventOwner>() }
+{
+}
+
+DesktopHost::~DesktopHost() = default;
+
+bool DesktopHost::stop_requested() const
+{
+    return event_owner_->stop_requested();
+}
+
+void DesktopHost::run_guest_control(bool jit_control_input,
+    const std::function<void(bool)>& control)
+{
+    event_owner_->run_guest_control(
+        control, [] { return false; }, jit_control_input);
+}
 
 void DesktopHost::initialize_graphics()
 {
@@ -36,15 +56,15 @@ std::unique_ptr<DisplayPresenter> DesktopHost::create_display(
             "--display sdl requested, but SDL2 support is not built"
         };
     }
-    return std::make_unique<SdlDisplay>(
-        device.screen.panel, device.screen.user_interface);
+    return event_owner_->wrap_display(std::make_unique<SdlDisplay>(
+        device.screen.panel, device.screen.user_interface));
 }
 
 std::unique_ptr<ControlChannel> DesktopHost::create_control(
     const DeviceModel& device)
 {
-    return std::make_unique<LiveControl>(
-        0, device.screen.user_interface, device.input.system_gestures);
+    return event_owner_->wrap_control(std::make_unique<LiveControl>(
+        0, device.screen.user_interface, device.input.system_gestures));
 }
 
 SessionAudio DesktopHost::create_audio()

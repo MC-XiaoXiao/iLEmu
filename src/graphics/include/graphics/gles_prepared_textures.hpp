@@ -23,12 +23,19 @@ public:
         std::span<const std::uint32_t> names, const SurfaceStore& surfaces,
         const GlesProgramDraw* draw = nullptr);
     [[nodiscard]] bool needs_capture() const { return !sources_.empty(); }
+    // True when every captured texture is eligible for GPU-to-GPU image
+    // sharing so the draw does not need a serial CPU readback round-trip.
+    [[nodiscard]] bool can_share_all(const GlesProgramDraw& draw) const;
     [[nodiscard]] bool capture(const std::shared_ptr<GlesRenderer>& renderer,
-        GlesProgramDraw* shared_draw = nullptr, class ProgramSampleCache* cache = nullptr);
+        GlesProgramDraw* shared_draw = nullptr, class ProgramSampleCache* cache = nullptr,
+        class GlesPrivateTargetReuse* fused = nullptr, HostSurfaceKey destination = {});
     // A FIFO draw may capture these inputs without a CPU revision commit.
     [[nodiscard]] bool gpu_inputs_only(const GlesProgramDraw& draw) const;
     void record_reads(const std::shared_ptr<const GlesWorkCompletion>& completion) const;
     void complete(GlesResourceStore& revisions);
+    // Worker-side completion for fused GPU draws when an unexpected concurrent
+    // CPU write forced a texture back onto the CPU readback path.
+    void complete_worker_fallback();
     [[nodiscard]] const GlesResourceStore& resources() const
     {
         return textures_;

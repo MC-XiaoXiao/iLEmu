@@ -16,6 +16,8 @@
 #include <cerrno>
 #include <cstring>
 #include <limits>
+#include <list>
+#include <mutex>
 #include <set>
 #include <span>
 #include <sstream>
@@ -520,14 +522,77 @@ namespace {
 
     constexpr std::uint64_t mapped_snapshot_threshold = 128U * 1024U;
 
+    // Runtime standalone images only. Keep the unslid value immutable and
+    // copy it outside the lock: each process slides its own symbols/segments.
+    struct ParsedImages {
+        struct Entry {
+            std::uint64_t architecture;
+            std::shared_ptr<const MachOImage> image;
+        };
+        std::mutex mutex;
+        std::list<Entry> recent;
+        std::uint64_t bytes {};
+
+        std::shared_ptr<const MachOImage> find(const std::filesystem::path& path,
+            const GuestFileGeneration& generation, std::uint64_t architecture,
+            const ContentIdentity& identity)
+        {
+            std::lock_guard lock { mutex };
+            for (auto it = recent.begin(); it != recent.end(); ++it) {
+                const auto& image = *it->image;
+                if (it->architecture == architecture && image.file_generation() == generation &&
+                    image.path().native() == path.native() &&
+                    image.content_identity() == identity) {
+                    recent.splice(recent.begin(), recent, it);
+                    return it->image;
+                }
+            }
+            return {};
+        }
+
+        void insert(const MachOImage& image, std::uint64_t architecture)
+        {
+            constexpr auto budget = 32U * 1024U * 1024U;
+            if (image.file_size() > budget)
+                return;
+            auto copy = std::make_shared<const MachOImage>(image);
+            std::list<Entry> retired;
+            std::lock_guard lock { mutex };
+            for (auto it = recent.begin(); it != recent.end(); ++it) {
+                if (it->architecture == architecture &&
+                    it->image->path().native() == image.path().native()) {
+                    bytes -= it->image->file_size();
+                    retired.splice(retired.end(), recent, it);
+                    break;
+                }
+            }
+            recent.push_front({ architecture, std::move(copy) });
+            bytes += image.file_size();
+            while (recent.size() > 32 || bytes > budget) {
+                bytes -= recent.back().image->file_size();
+                retired.splice(retired.end(), recent, std::prev(recent.end()));
+            }
+        }
+    };
+
+    ParsedImages parsed_images;
+
+    bool valid_segment_range(const MachSegment& segment, std::size_t size)
+    {
+        return segment.file_size <= segment.vm_size && segment.file_offset <= size &&
+               segment.file_size <= size - segment.file_offset;
+    }
+
     std::shared_ptr<const std::vector<std::byte>> read_file_snapshot(
         const std::filesystem::path& path,
         std::optional<GuestFileGeneration>& generation,
-        std::optional<ContentIdentity> known_identity = std::nullopt,
+        std::optional<ContentIdentity>& known_identity,
         std::uint64_t architecture_key = 0U,
         ImmutableSnapshotKind snapshot_kind = ImmutableSnapshotKind::RuntimeHot,
         std::optional<ContentIdentity>* cached_container = nullptr,
-        std::shared_ptr<const ImmutableFileView>* mapped_view = nullptr)
+        std::shared_ptr<const ImmutableFileView>* mapped_view = nullptr,
+        std::shared_ptr<const MachOImage>* parsed = nullptr,
+        std::optional<GuestFileGeneration> expected_generation = std::nullopt)
     {
         ScopedFileDescriptor input;
         std::shared_ptr<const std::vector<std::byte>> image_bytes;
@@ -546,9 +611,22 @@ namespace {
                                        path.string() };
         }
         generation = file_generation_from_stat(file_stat);
+        // Validate a catalog hint against the opened descriptor. A pathname
+        // replacement between catalog lookup and open invalidates the hint.
+        if ((expected_generation && generation != expected_generation) ||
+            (parsed && !expected_generation))
+            known_identity.reset();
         if (!known_identity && cached_container) {
             *cached_container = cached_file_identity(path, *generation);
             known_identity = *cached_container;
+        }
+        if (parsed && known_identity) {
+            *parsed = parsed_images.find(path, *generation, architecture_key, *known_identity);
+            if (*parsed) {
+                if (file_descriptor_generation(input.value) != generation)
+                    throw std::runtime_error { "Mach-O changed while reading: " + path.string() };
+                return {};
+            }
         }
         if (known_identity && mapped_view && generation->file_size >= mapped_snapshot_threshold) {
             // A FAT identity covers the container, never the selected slice.
@@ -793,7 +871,8 @@ MachOImage64 MachOImage::parse_arm64(const std::filesystem::path& path)
     MachOImage64 image;
     image.path_ = path;
     std::optional<GuestFileGeneration> generation;
-    image.bytes_ = read_file_snapshot(path, generation);
+    std::optional<ContentIdentity> identity;
+    image.bytes_ = read_file_snapshot(path, generation, identity);
     image.slice_size_ = image.bytes_->size();
     return parse_arm64_image(std::move(image), std::nullopt);
 }
@@ -956,6 +1035,27 @@ const MachSymbol64* MachOImage64::find_symbol(std::string_view name) const
     return symbol == symbols_.end() ? nullptr : &*symbol;
 }
 
+std::shared_ptr<const MachOImage> MachOImage::cached_executable(
+    const std::filesystem::path& path, int descriptor, ArmArchitectureVersion architecture)
+{
+    const auto generation = file_descriptor_generation(descriptor);
+    if (!generation)
+        return {};
+    const auto identity = cached_file_identity(path, *generation);
+    if (!identity)
+        return {};
+    auto image = parsed_images.find(path, *generation,
+        static_cast<std::uint64_t>(architecture), *identity);
+    if (image && file_descriptor_generation(descriptor) != generation)
+        return {};
+    return image;
+}
+
+struct MachOImage::SignatureCache {
+    std::once_flag once;
+    std::optional<CodeSignature> result;
+};
+
 MachOImage MachOImage::parse(const std::filesystem::path& path,
     ArmArchitectureVersion architecture,
     std::optional<ContentIdentity> known_identity,
@@ -992,12 +1092,14 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
     const bool map_snapshot = read_from_file && !image_header_offset &&
         snapshot_kind == ImmutableSnapshotKind::RuntimeHot;
     if (read_from_file) {
+        std::shared_ptr<const MachOImage> parsed;
         image_bytes = read_file_snapshot(path, image.file_generation_,
             known_identity, static_cast<std::uint64_t>(architecture),
             snapshot_kind, &cached_container,
-            map_snapshot ? &image.immutable_file_view_ : nullptr);
-        if (!known_identity)
-            known_identity = cached_container;
+            map_snapshot ? &image.immutable_file_view_ : nullptr,
+            map_snapshot ? &parsed : nullptr, known_generation);
+        if (parsed)
+            return *parsed;
     }
 
     const auto header_offset = image_header_offset.value_or(0U);
@@ -1218,6 +1320,7 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
                     "LC_SEGMENT section array is truncated"
                 };
             }
+            segment.sections.reserve(section_count);
             for (std::uint32_t section_index = 0; section_index < section_count;
                 ++section_index) {
                 const auto section_offset = offset + 56 + section_index * 68;
@@ -1470,6 +1573,20 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
                 return left.file_offset < right.file_offset;
             return left.symbol_index < right.symbol_index;
         });
+    if (map_snapshot && !image.segments_.empty()) {
+        // A slide never changes the file ranges. Preserve map_into's error
+        // timing for malformed images and keep them out of the runtime LRU.
+        image.segment_ranges_validated_ = std::ranges::all_of(image.segments_,
+            [&](const auto& segment) {
+                return !segment.vm_size || segment.name == "__PAGEZERO" ||
+                    valid_segment_range(segment, bytes.size());
+            });
+        if (image.segment_ranges_validated_) {
+            if (code_signature)
+                image.signature_cache_ = std::make_shared<SignatureCache>();
+            parsed_images.insert(image, static_cast<std::uint64_t>(architecture));
+        }
+    }
     return image;
 }
 
@@ -1481,15 +1598,20 @@ std::optional<CodeSignature> MachOImage::code_signature() const
     const auto [offset, size] = *code_signature_range_;
     if (offset > bytes.size() || size > bytes.size() - offset)
         return std::nullopt;
-    auto signature = CodeSignature::inspect(bytes.first(offset), bytes.subspan(offset, size));
+    const auto inspect = [&] {
+        auto signature = CodeSignature::inspect(bytes.first(offset), bytes.subspan(offset, size));
 #if defined(__linux__) && !defined(__x86_64__)
-    // Verification walks every code page. Drop the resulting translations
-    // for both kinds of immutable views. Their contents remain in the
-    // file cache and subsequent guest accesses fault them back on demand.
-    if (immutable_file_view_)
-        ::madvise(const_cast<std::byte*>(bytes.data()), bytes.size(), MADV_DONTNEED);
+        // Drop translations after verification. The immutable bytes remain
+        // in the file cache and guest accesses fault them back on demand.
+        if (immutable_file_view_)
+            ::madvise(const_cast<std::byte*>(bytes.data()), bytes.size(), MADV_DONTNEED);
 #endif
-    return signature;
+        return signature;
+    };
+    if (!signature_cache_)
+        return inspect();
+    std::call_once(signature_cache_->once, [&] { signature_cache_->result = inspect(); });
+    return signature_cache_->result;
 }
 
 std::optional<CodeSignature> MachOImage64::code_signature() const
@@ -1944,9 +2066,7 @@ void MachOImage::map_into(
         if (segment.vm_size == 0 || segment.name == "__PAGEZERO") {
             continue;
         }
-        if (segment.file_size > segment.vm_size ||
-            segment.file_offset > bytes.size() ||
-            segment.file_size > bytes.size() - segment.file_offset) {
+        if (!segment_ranges_validated_ && !valid_segment_range(segment, bytes.size())) {
             throw std::runtime_error { "invalid file range in segment " +
                                        segment.name };
         }

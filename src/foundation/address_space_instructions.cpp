@@ -33,8 +33,9 @@ SharedImmutableCodeDomain::SharedImmutableCodeDomain(const DyldSharedCache& cach
                 range.file_offset > view->size() || range.size > view->size() - range.file_offset)
                 continue;
             const auto end = range.address + range.size;
-            intervals.push_back({static_cast<std::uint32_t>(range.address), end,
-                range.file_offset, std::move(view), file.content_identity,
+            intervals.push_back({static_cast<std::uint32_t>(range.address),
+                static_cast<std::uint32_t>(page_count), end, range.file_offset,
+                std::move(view), file.content_identity,
                 sha256(file.content_identity.digest)});
             for (auto base = range.address; base < end; base += AddressSpace::page_size) {
                 auto& chunk = directory[base >> 22];
@@ -150,11 +151,6 @@ bool AddressSpace::verify_canonical_immutable_domain()
         guard->cache.domain_retry_count.fetch_add(1, std::memory_order_relaxed);
         return false;
     };
-    const auto exclude = [&](std::uint32_t address) {
-        if (guard->exclude(guard->domain->page(address)->bit))
-            mutex_.interrupt_all_leases();
-        return !guard->revoked.load();
-    };
     const auto reject = [&] {
         if (guard->reject_mapping())
             mutex_.interrupt_all_leases();
@@ -186,17 +182,34 @@ bool AddressSpace::verify_canonical_immutable_domain()
             cursor = limit;
             ++mapping;
         }
-        // A whole-range write query would miss a single writable subrange.
-        for (std::uint64_t base = interval.guest_start; base < interval.guest_end; base += page_size) {
-            const auto address = static_cast<std::uint32_t>(base);
-            if (!range_accessible_locked(address, page_size, MemoryPermission::Read | MemoryPermission::Execute) ||
-                range_accessible_locked(address, page_size, MemoryPermission::Write)) {
-                if (!exclude(address))
+        // vm_map_ owns the page-rounded protections. The normal case takes
+        // two interval walks. overlaps catches even a single writable island.
+        constexpr auto rx = MemoryPermission::Read | MemoryPermission::Execute;
+        const bool canonical = vm_map_.accessible(interval.guest_start, interval.guest_end, rx) &&
+            !vm_map_.overlaps(interval.guest_start, interval.guest_end, MemoryPermission::Write);
+        cursor = canonical ? interval.guest_end : interval.guest_start;
+        while (cursor < interval.guest_end) {
+            const auto address = static_cast<std::uint32_t>(cursor);
+            const auto region = vm_map_.region_at_or_after(address);
+            const bool mapped = region && region->address <= address;
+            const auto limit = !region ? interval.guest_end :
+                std::min(interval.guest_end, mapped ? region->end : region->address);
+            if (!mapped || region->permissions != rx) {
+                const auto count = static_cast<std::uint32_t>((limit - cursor) / page_size);
+                if (guard->exclude(interval.bit_for(address), count)) {
+                    mutex_.interrupt_all_leases();
                     return false;
+                }
             }
+            cursor = limit;
         }
         for (auto it = pages_->pages.lower_bound(interval.guest_start);
              it != pages_->pages.end() && it->first < interval.guest_end; ++it) {
+            // Overlay and COW writes have already excluded these pages.
+            // The final conflict scan covers inherited/local marks as well.
+            const auto bit = interval.bit_for(it->first);
+            if (guard->test(guard->excluded_pages, bit))
+                continue;
             const auto& page = it->second;
             const auto offset = interval.file_offset + (it->first - interval.guest_start);
             if (!page.backing || !page.file_cached || page.shared_writable ||
@@ -204,14 +217,17 @@ bool AddressSpace::verify_canonical_immutable_domain()
                 page.backing->shared_write_tracking_enabled() || !page.backing->has_immutable_bytes() ||
                 page.backing->bytes().data() != interval.view->range(offset, page_size).data() ||
                 page.instructions) {
-                if (!exclude(it->first))
+                if (guard->exclude(bit)) {
+                    mutex_.interrupt_all_leases();
                     return false;
+                }
             }
         }
     }
     // Includes inherited exclusions and pages excluded before verification.
     for (std::size_t i = 0; i < guard->excluded_pages.size(); ++i) {
-        if (guard->excluded_pages[i].load() & guard->cache.published_pages[i].load())
+        const auto excluded = guard->excluded_pages[i].load();
+        if (excluded && (excluded & guard->cache.published_pages[i].load()))
             return reject();
     }
     guard->cache.domain_verified_count.fetch_add(1, std::memory_order_relaxed);
@@ -231,8 +247,8 @@ void AddressSpace::immutable_change_locked(std::uint32_t first, std::uint64_t en
     if (!active && !exclude)
         return;
     const auto already_excluded = [guard](std::uint32_t bit) noexcept {
-        return guard->test(guard->excluded_pages, bit) &&
-            guard->cache.is_globally_excluded(bit);
+        // A local mark always finishes publishing globally under this gate.
+        return guard->test(guard->excluded_pages, bit);
     };
     const auto revoke_active = [&] {
         if (guard->revoke()) {
@@ -269,38 +285,32 @@ void AddressSpace::immutable_change_locked(std::uint32_t first, std::uint64_t en
         if (first >= interval.guest_end || end <= interval.guest_start)
             continue;
         const auto limit = std::min(end, interval.guest_end);
-        const auto range_start = std::max<std::uint64_t>(first, interval.guest_start);
-        if (active) {
-            bool all_excluded = true;
-            for (std::uint64_t base = range_start; base < limit; base += page_size) {
-                if (!already_excluded(guard->domain->page(static_cast<std::uint32_t>(base))->bit)) {
-                    all_excluded = false;
-                    break;
-                }
+        const auto range_start = std::max(first, interval.guest_start);
+        const auto first_bit = interval.bit_for(range_start);
+        const auto count = static_cast<std::uint32_t>(
+            (limit - range_start + page_size - 1U) / page_size);
+        if (!active) {
+            if (guard->exclude(first_bit, count)) {
+                mutex_.interrupt_all_leases();
+                return;
             }
-            if (all_excluded) {
-                guard->cache.excluded_already_count.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            const auto pages_in_range = (limit - range_start + page_size - 1U) / page_size;
-            if (exclude && pages_in_range <= 16U) {
-                for (std::uint64_t base = range_start; base < limit; base += page_size) {
-                    const auto bit = guard->domain->page(static_cast<std::uint32_t>(base))->bit;
-                    if (already_excluded(bit))
-                        continue;
-                    if (guard->exclude(bit)) {
-                        guard->cache.active_revoked_count.fetch_add(1, std::memory_order_relaxed);
-                        mutex_.interrupt_all_leases();
-                        return;
-                    }
-                }
-                continue;
-            }
+            continue;
+        }
+        auto bit = first_bit;
+        const auto past = first_bit + count;
+        while (bit < past && already_excluded(bit))
+            ++bit;
+        if (bit == past) {
+            guard->cache.excluded_already_count.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        if (!exclude || count > 16U) {
             revoke_active();
             return;
         }
-        for (std::uint64_t base = range_start; base < limit; base += page_size) {
-            if (guard->exclude(guard->domain->page(static_cast<std::uint32_t>(base))->bit)) {
+        for (; bit < past; ++bit) {
+            if (!already_excluded(bit) && guard->exclude(bit)) {
+                guard->cache.active_revoked_count.fetch_add(1, std::memory_order_relaxed);
                 mutex_.interrupt_all_leases();
                 return;
             }

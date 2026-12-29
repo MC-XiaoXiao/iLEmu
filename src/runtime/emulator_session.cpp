@@ -100,7 +100,7 @@
 #include "foundation/host_resource_controller.hpp"
 #include "foundation/jit_tiered_execution.hpp"
 #include "foundation/jit_artifact.hpp"
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
 #include "foundation/shared_immutable_code.hpp"
 #include <dynarmic/interface/A32/a32.h>
 #endif
@@ -686,7 +686,7 @@ namespace {
                     dispatch.slot = 0;
                 else
                     dispatch.interrupt_callback = std::make_shared<execution::NativeInterrupt>();
-                lane.qos = scheduler_.dispatch_info(slice.scheduled.thread)->requested_qos;
+                lane.qos = scheduler_.find_info(slice.scheduled.thread)->requested_qos;
                 lane.policy_changed.store(false, std::memory_order_relaxed);
                 // Lane storage is fixed. The owner moves the slice only after
                 // joining this channel, so the callable needs just one pointer.
@@ -1143,7 +1143,7 @@ void EmulatorSession::run()
     // affinity. A spinning consumer must let its producer run concurrently.
     enable_gles_worker_spin(native_a32 && display_presenter && gles_renderer->accelerated());
 #else
-    enable_gles_worker_spin();
+    enable_gles_worker_spin(display_presenter && gles_renderer->accelerated());
 #endif
     if (const auto path = options.frame_output) {
         frame_file_presenter = std::make_unique<FrameFilePresenter>(*path);
@@ -1317,7 +1317,7 @@ void EmulatorSession::run()
             " pressure-limited=" +
             std::to_string(jit_code_cache_governor.pressure_limited() ? 1 : 0));
     }
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
     std::shared_ptr<SharedImmutableCodeCache> immutable_code_cache;
     if (!native_a32 && !options.executor_factory && !gdb_enabled) {
         immutable_code_cache = std::make_shared<SharedImmutableCodeCache>();
@@ -2046,7 +2046,7 @@ void EmulatorSession::run()
             }
         };
     const auto configure_runtime_executor = [&](Runtime& runtime) {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
         if (immutable_code_cache)
             runtime.cpus->set_immutable_code_cache(immutable_code_cache);
 #endif
@@ -2734,7 +2734,7 @@ void EmulatorSession::run()
         runtime.kernel->set_thread_scheduling_state_query(
             [&scheduler](std::uint32_t pid,
                 std::uint32_t slot) -> std::optional<XnuThreadState> {
-                const auto info = scheduler.dispatch_info(XnuThreadId { pid, slot });
+                const auto* info = scheduler.find_info(XnuThreadId { pid, slot });
                 return info ? std::optional { info->state } : std::nullopt;
             });
         runtime.kernel->set_task_statistics_query(
@@ -2860,7 +2860,7 @@ void EmulatorSession::run()
             if (native_thread_qos && inheritance == CompatibilityKernel::ProcessInheritance::Fork) {
                 scheduler.set_task_qos_policy(child_pid,
                     child->kernel->process().execution_policy->qos_policy());
-                const auto parent = scheduler.info({ runtime_ptr->kernel->process().pid,
+                const auto* parent = scheduler.find_info({ runtime_ptr->kernel->process().pid,
                     static_cast<std::uint32_t>(parent_cpu.processor_id()) });
                 if (parent)
                     static_cast<void>(scheduler.set_requested_qos(
@@ -3437,7 +3437,7 @@ void EmulatorSession::run()
                         runtime->cpus->native_code_ranges(0));
                 }
             }
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
             // One shared code pool backs firmware blocks in many processes.
             // Reserve (pid, context) = (0, 0) for it instead of charging
             // shared executable addresses to an arbitrary guest process.
@@ -3511,7 +3511,7 @@ void EmulatorSession::run()
                 if (snapshot.context_id)
                     write_pool(snapshot);
             }
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
             if (immutable_code_cache)
                 write_pool({ 0, 0, immutable_code_cache->slab->GetCodeRanges(
                     maximum_ranges_per_context) });
@@ -4805,7 +4805,7 @@ void EmulatorSession::run()
                 for (std::size_t slot = 0; slot < task.allocated.size(); ++slot) {
                     if (!task.allocated[slot])
                         continue;
-                    const auto info = scheduler.dispatch_info({ pid, static_cast<std::uint32_t>(slot) });
+                    const auto* info = scheduler.find_info({ pid, static_cast<std::uint32_t>(slot) });
                     if (!info || info->state != XnuThreadState::Waiting) {
                         waiting = false;
                         break;
@@ -5845,7 +5845,7 @@ void EmulatorSession::run()
                 const auto format_thread = [&](const auto& thread) {
                     if (!thread)
                         return std::string { "none" };
-                    const auto info = scheduler.info(*thread);
+                    const auto* info = scheduler.find_info(*thread);
                     return std::to_string(thread->process) + ":" +
                            std::to_string(thread->thread) + ":" +
                            (info ? std::to_string(
@@ -6252,11 +6252,7 @@ void EmulatorSession::run()
                 const auto* runtime = runtime_index.find(thread.process);
                 return runtime && thread != yielded_thread && lane_role(*runtime).critical();
             };
-            for (std::size_t processor = 0; processor < guest_processor_count; ++processor) {
-                frame_preference = scheduler.peek_matching_for_processor(processor, critical);
-                if (frame_preference)
-                    break;
-            }
+            frame_preference = scheduler.peek_matching_any_processor(critical);
         }
         const GuestDispatchObservation dispatch_observation {
             .now = dispatch_now,
@@ -6327,8 +6323,9 @@ void EmulatorSession::run()
         const bool debugger_only =
             dispatch.reason == GuestDispatchReason::Debugger;
         const bool explicit_handoff = dispatch.reason == GuestDispatchReason::ExplicitHandoff;
-        const auto preferred_info =
-            preferred_thread ? scheduler.dispatch_info(*preferred_thread) : std::nullopt;
+        const auto* preferred_info =
+            preferred_thread ? scheduler.find_info(*preferred_thread) : nullptr;
+        const bool preferred_runnable = preferred_info && preferred_info->state == XnuThreadState::Runnable;
         const auto preferred_processor = preferred_info &&
                 preferred_info->bound_processor
             ? *preferred_info->bound_processor
@@ -6438,21 +6435,21 @@ void EmulatorSession::run()
                                              std::optional<XnuThreadId> hint,
                                              std::optional<XnuThreadId> ordinary_head) {
             const bool cpu_diagnostics = performance_counters().cpu_source_diagnostics_enabled();
-            const auto ordinary_info = cpu_diagnostics && ordinary_head
-                ? scheduler.dispatch_info(*ordinary_head) : std::nullopt;
+            const auto* ordinary_info = cpu_diagnostics && ordinary_head
+                ? scheduler.find_info(*ordinary_head) : nullptr;
+            const auto ordinary_priority = ordinary_info ? ordinary_info->scheduled_priority : -1;
             auto scheduled = scheduler.reserve_slice(processor, hint);
             if (!scheduled && hint && !async_jit && !debugger_only && scheduled_batch.empty())
                 scheduled = scheduler.reserve_slice(processor);
             if (scheduled && cpu_diagnostics) {
-                const auto info = scheduler.dispatch_info(scheduled->thread);
+                const auto* info = scheduler.find_info(scheduled->thread);
                 dispatch_contexts[processor] = {
                     .dispatched_at = std::chrono::steady_clock::now(),
                     .selected_priority = info ? info->scheduled_priority : -1,
                     .processor = static_cast<std::uint32_t>(processor),
                     .ordinary_process = ordinary_head ? ordinary_head->process : 0U,
                     .ordinary_thread = ordinary_head ? ordinary_head->thread : 0U,
-                    .ordinary_priority = ordinary_info
-                        ? ordinary_info->scheduled_priority : -1,
+                    .ordinary_priority = ordinary_priority,
                     .reason = static_cast<std::uint32_t>(dispatch.reason),
                     .preferred = preferred_thread == scheduled->thread,
                 };
@@ -6465,6 +6462,7 @@ void EmulatorSession::run()
         const auto reserve_async_lanes = [&](bool refill) {
             scheduled_batch.clear();
             const auto yielded = frame_yield.issuer() ? frame_yield.issuer() : display_yielded_thread;
+            bool global_peer_exhausted = false;
             for (std::size_t lane = 0; lane < scheduler.processor_count() &&
                     scheduler.runnable_count(); ++lane) {
                 const auto processor = lane == 0U ? preferred_processor
@@ -6494,12 +6492,17 @@ void EmulatorSession::run()
                     return pos >= scheduled_batch.size() ||
                         reserved_runtimes[scheduled_batch[pos].processor] != runtime;
                 };
-                const auto hint = primary && processor == preferred_processor &&
-                        preferred_thread && preferred_info &&
-                        preferred_info->state == XnuThreadState::Runnable && eligible(*preferred_thread)
-                    ? preferred_thread : scheduler.peek_matching_for_processor(processor, eligible);
-                if (!hint)
+                const bool use_preferred = primary && processor == preferred_processor &&
+                    preferred_runnable && eligible(*preferred_thread);
+                const auto hint = use_preferred
+                    ? preferred_thread
+                    : scheduler.peek_matching_for_processor(
+                        processor, eligible, SIZE_MAX, !global_peer_exhausted);
+                if (!hint) {
+                    if (!use_preferred)
+                        global_peer_exhausted = true;
                     continue;
+                }
                 const auto ordinary = performance_counters().cpu_source_diagnostics_enabled()
                     ? scheduler.peek_next_for_processor(processor) : std::nullopt;
                 if (auto selected = reserve_guest_slice(processor, hint, ordinary)) {
@@ -6518,6 +6521,8 @@ void EmulatorSession::run()
         const bool async_batch = async_jit && scheduled_batch.size() > 1U;
         auto reservable_ticks = remaining_ticks;
         std::optional<XnuThreadId> skipped_same_vm;
+        std::array<const AddressSpace*, maximum_virtual_processors> selected_memories;
+        bool global_peer_exhausted = false;
         for (std::size_t lane = 0;
             !native_a32 && !async_jit && lane < guest_processor_count; ++lane) {
             if (bounded_execution && reservable_ticks == 0)
@@ -6540,31 +6545,44 @@ void EmulatorSession::run()
                     const auto* runtime = runtime_index.find(thread.process);
                     if (!runtime)
                         return false;
-                    bool independent = true;
-                    for (const auto& selected : scheduled_batch) {
-                        const auto* owner = reserved_runtimes[selected.processor];
-                        if (!owner || owner->memory.get() == runtime->memory.get()) {
+                    const auto* memory = runtime->memory.get();
+                    for (std::size_t i = 0; i < scheduled_batch.size(); ++i) {
+                        const auto* used = selected_memories[i];
+                        if (!used || used == memory) {
                             if (thread == ordinary_head && !skipped_same_vm)
                                 skipped_same_vm = thread;
-                            independent = false;
-                            break;
+                            return false;
                         }
                     }
-                    return JitLanePolicy::admit_peer(interactive_window, independent,
-                        hard_serial(thread), interactive_window ? lane_role(*runtime) : JitLaneRole { },
-                        lane_policy.host_mapped && selection_time < runtime->peer_translation_cooldown);
+                    const bool cold = lane_policy.host_mapped &&
+                        selection_time < runtime->peer_translation_cooldown;
+                    if (interactive_window && cold)
+                        return false;
+                    const auto role = interactive_window ? lane_role(*runtime) : JitLaneRole { };
+                    if (interactive_window && !role.relevant_peer())
+                        return false;
+                    return JitLanePolicy::admit_peer(interactive_window, true,
+                        hard_serial(thread), role, cold);
                 };
                 // Look past an ineligible head without dequeuing it. A bound
                 // thread on a later processor may still own an independent VM.
-                hint = eligible(*ordinary_head) ? ordinary_head :
-                    scheduler.peek_matching_for_processor(processor, eligible);
-                if (!hint)
-                    continue;
+                if (eligible(*ordinary_head)) {
+                    hint = ordinary_head;
+                } else {
+                    hint = scheduler.peek_matching_for_processor(
+                        processor, eligible, SIZE_MAX, !global_peer_exhausted);
+                    if (!hint) {
+                        // Only the local queue changes until the next admission.
+                        global_peer_exhausted = true;
+                        continue;
+                    }
+                }
             }
             const auto scheduled = reserve_guest_slice(processor, hint, ordinary_head);
             if (scheduled) {
                 scheduled_batch.push_back(*scheduled);
-                reserved_runtimes[processor] = runtime_index.find(scheduled->thread.process);
+                auto* admitted_runtime = runtime_index.find(scheduled->thread.process);
+                reserved_runtimes[processor] = admitted_runtime;
                 if (bounded_execution) {
                     reservable_ticks -=
                         std::min(reservable_ticks, scheduled->tick_budget);
@@ -6573,10 +6591,13 @@ void EmulatorSession::run()
                     (scheduled_batch.size() == 1U && primary_serial(*scheduled))) {
                     break;
                 }
+                selected_memories[scheduled_batch.size() - 1] =
+                    admitted_runtime ? admitted_runtime->memory.get() : nullptr;
+                global_peer_exhausted = false;
                 if (interactive_window) {
                     // The dispatch hint can belong to another UI client.
                     // Only the admitted primary can nominate a provider.
-                    reserved_runtimes[processor]->kernel->queued_mach_dependency_providers(providers);
+                    admitted_runtime->kernel->queued_mach_dependency_providers(providers);
                 }
             }
             // A debugger-selected thread is the only thread allowed to make
@@ -7053,7 +7074,7 @@ void EmulatorSession::run()
                 guest_execution_coordinator->run(execution_requests, service_host);
         } else if (!prepared_slices.empty()) {
             auto& prepared = prepared_slices.front();
-            const auto info = scheduler.dispatch_info(prepared.scheduled.thread);
+            const auto* info = scheduler.find_info(prepared.scheduled.thread);
             if (!info || info->state != XnuThreadState::Running ||
                 prepared.runtime->kernel->process().exited) {
                 prepared.execution.skipped_before_entry = true;
@@ -7103,7 +7124,6 @@ void EmulatorSession::run()
                 const auto nanoseconds = static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
                         dispatched_at - scheduled->runnable_since).count());
-                const auto info = scheduler.info(scheduled->thread);
                 performance_counters().record_diagnostic_scheduler_dispatch(
                     scheduled->thread.process, scheduled->thread.thread,
                     scheduled->runnable_generation,
@@ -7112,6 +7132,7 @@ void EmulatorSession::run()
                 // runnable starvation while CPU source diagnostics are
                 // explicitly active.
                 if (nanoseconds >= 50'000'000U) {
+                    const auto* info = scheduler.find_info(scheduled->thread);
                     const auto transition =
                         initial_runtime->kernel
                             ->foreground_transition_snapshot();
@@ -7601,7 +7622,7 @@ void EmulatorSession::run()
             }
 #endif
             jit_code_cache_governor.set_pressure_limited(memory_pressured);
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
             if (immutable_code_cache && immutable_code_cache->loaded.load())
                 jit_code_cache_governor.refresh_actual(*immutable_code_cache->reservation,
                     immutable_code_cache->slab->code_cache_used());
@@ -8281,7 +8302,7 @@ void EmulatorSession::run()
     }
     host_resources.wait_idle();
     report_tiered_statistics();
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
     if (immutable_code_cache) {
         const auto& slab = *immutable_code_cache->slab;
         std::fprintf(stderr,

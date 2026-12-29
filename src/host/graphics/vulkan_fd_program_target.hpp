@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #pragma once
 #include "fd_program_target.hpp"
-#include <functional>
 #include <optional>
 #include <vector>
 #include <vulkan/vulkan.h>
@@ -11,7 +10,7 @@ configure_fd_program_target(VkPhysicalDevice physical,
     std::uint32_t instance_version, std::vector<const char*>& extensions);
 class VulkanFdSemaphore final {
 public:
-    explicit VulkanFdSemaphore(VkDevice device);
+    VulkanFdSemaphore(VkDevice device, PFN_vkGetSemaphoreFdKHR get_fd);
     ~VulkanFdSemaphore();
     VulkanFdSemaphore(const VulkanFdSemaphore&) = delete;
     VulkanFdSemaphore& operator=(const VulkanFdSemaphore&) = delete;
@@ -20,19 +19,21 @@ public:
 
 private:
     VkDevice device_;
+    PFN_vkGetSemaphoreFdKHR get_fd_;
     VkSemaphore semaphore_ { };
 };
 class VulkanFdProgramAllocation final {
 public:
     VulkanFdProgramAllocation(VkPhysicalDevice physical, VkDevice device,
-        std::uint32_t width, std::uint32_t height);
+        std::uint32_t width, std::uint32_t height,
+        PFN_vkGetMemoryFdKHR get_memory_fd, PFN_vkGetSemaphoreFdKHR get_semaphore_fd);
     ~VulkanFdProgramAllocation();
     VulkanFdProgramAllocation(const VulkanFdProgramAllocation&) = delete;
     VulkanFdProgramAllocation& operator=(
         const VulkanFdProgramAllocation&) = delete;
-    [[nodiscard]] VkDevice device() const { return device_; }
     [[nodiscard]] std::uint64_t size() const { return size_; }
     [[nodiscard]] int export_fd() const;
+    void prepare_publication();
     std::shared_ptr<VulkanFdSemaphore> ready, written;
     std::optional<std::uint32_t> initial_color;
     bool released {};
@@ -43,6 +44,9 @@ public:
 private:
     void destroy();
     VkDevice device_;
+    PFN_vkGetMemoryFdKHR get_memory_fd_;
+    PFN_vkGetSemaphoreFdKHR get_semaphore_fd_;
+    std::vector<std::shared_ptr<VulkanFdSemaphore>> pending_waits_;
     VkImage image_ { };
     VkDeviceMemory memory_ { };
     VkDeviceSize size_ { };
@@ -52,11 +56,20 @@ struct VulkanFdProgramPublication {
     std::shared_ptr<VulkanFdSemaphore> ready;
     std::uint64_t incarnation {}, revision {}, generation {};
 };
+// The target retains the owning renderer. Resolve the destination at
+// publication time so a discarded GL allocation never pins the old surface.
+class VulkanFdProgramOwner {
+public:
+    virtual ~VulkanFdProgramOwner() = default;
+    virtual VulkanFdProgramPublication publish_program_target(HostSurface&,
+        std::shared_ptr<VulkanFdProgramAllocation>, std::shared_ptr<VulkanFdSemaphore>, bool) = 0;
+    virtual bool publication_current(const HostSurface&, const VulkanFdProgramPublication&) = 0;
+    virtual std::optional<std::uint32_t> program_clear_color(const HostSurface&) = 0;
+};
+
 [[nodiscard]] std::shared_ptr<GlesProgramTarget> make_fd_program_target(
     std::shared_ptr<GlesRenderer> owner, std::shared_ptr<HostSurface> surface,
     GlesProgramTarget::DeviceIdentity device,
     std::shared_ptr<VulkanFdProgramAllocation> allocation,
-    std::shared_ptr<VulkanFdSemaphore> ready,
-    std::function<VulkanFdProgramPublication(std::shared_ptr<VulkanFdSemaphore>)> publish,
-    std::function<bool(const VulkanFdProgramPublication&)> current);
+    VulkanFdProgramOwner& publisher, bool inverted);
 }

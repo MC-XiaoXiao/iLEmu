@@ -36,8 +36,9 @@ try {
     const auto identity = buffer.identity;
     const auto client_mapping = call.memory().observe_mapping(
         buffer.client + abi.reference_count_offset, sizeof(std::uint32_t));
-    const auto seed_mapping = call.memory().observe_mapping(
-        seed_output, seed_output ? sizeof(std::uint32_t) : 0U);
+    const auto seed_mapping = seed_output
+        ? call.memory().observe_mapping(seed_output, sizeof(std::uint32_t))
+        : AddressSpace::MappingObservation {};
     auto completion = [this, client, identity, client_mapping, seed_mapping,
                           seed_output, flushing](UserlandHleCall& resumed,
                           bool succeeded) {

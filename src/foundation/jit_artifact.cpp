@@ -3356,7 +3356,8 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::promote_retention_lock
 {
     const auto resident = artifacts_.find(resident_key);
     if (retention != JitArtifactRetention::BootWorkingSet ||
-        (resident != artifacts_.end() && resident->second.retention_ready()))
+        (resident != artifacts_.end() && resident->second.retention_ready()) ||
+        (resident == artifacts_.end() && disk_artifacts_.empty() && pending_writebacks_.empty()))
         return resident;
     bool changed = false;
     std::uint64_t membership_generation = 0U;
@@ -3620,6 +3621,18 @@ std::shared_ptr<const BlockArtifact> JitArtifactStore::publish(
         }
         auto artifact = std::make_shared<const BlockArtifact>(
             std::move(key), std::move(data));
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__ANDROID__)
+        // Publish before making a fallback template visible to shard readers.
+        // All publishers hold mutex_, so setting a new bit needs no atomic RMW.
+        if (artifact->data.native_template && !has_persistent_native_cache()) {
+            const auto region = artifact->key.guest_pc >> 20U;
+            auto& word = native_regions_[region / 64U];
+            const auto bits = word.load(std::memory_order_relaxed);
+            const auto bit = std::uint64_t { 1 } << (region % 64U);
+            if (!(bits & bit))
+                word.store(bits | bit, std::memory_order_release);
+        }
+#endif
         const ResidentKey published_key { &artifact->key, resident_key.hash() };
         const auto disk = disk_artifacts_.empty()
                               ? disk_artifacts_.end()

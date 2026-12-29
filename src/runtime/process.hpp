@@ -284,6 +284,8 @@ struct Runtime {
 
 class RuntimeIndex {
 public:
+    static constexpr std::size_t fast_pid_limit = 1024U;
+
     RuntimeIndex() = default;
     RuntimeIndex(const RuntimeIndex&) = delete;
     RuntimeIndex& operator=(const RuntimeIndex&) = delete;
@@ -311,7 +313,7 @@ public:
             runtimes_.erase(entry);
     }
 
-    [[nodiscard]] Runtime* find(std::uint32_t pid) const
+    [[nodiscard]] Runtime* find(std::uint32_t pid) const noexcept
     {
         if (pid < direct_.size())
             return direct_[pid];
@@ -322,7 +324,7 @@ public:
 private:
     // Session PIDs start at 1. Keep the boot cohort directly indexed and
     // bound storage for long sessions or sparse externally supplied IDs.
-    std::array<Runtime*, 256> direct_ {};
+    std::array<Runtime*, fast_pid_limit> direct_ {};
     std::unordered_map<std::uint32_t, Runtime*> runtimes_;
 };
 
