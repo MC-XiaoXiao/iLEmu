@@ -86,8 +86,10 @@
     ldr r8, [r4, #element_buffer]
     cmp r8, #0
     bne .Lebo
+#ifndef GLI_CONTEXT_FIRST
     cmp r6, #5
     beq .Ldraw_bad
+#endif
     b .Lclient
 .Lebo:
     cmp r5, #0                   /* EBO indices are opaque in the guest */
@@ -126,6 +128,10 @@
     blo .Ldraw_bad
     cmp r6, #3
     moveq r6, #2
+#ifdef GLI_CONTEXT_FIRST
+    cmp r6, #5
+    moveq r6, #4
+#endif
     sub r7, r6, #1
     tst r3, r7
     bne .Ldraw_bad
@@ -149,6 +155,25 @@
     mov r8, #0
     str r8, [sp, #12]            /* no guest address in the draw ABI */
     mvn r9, #0
+#ifdef GLI_CONTEXT_FIRST
+    cmp r6, #4
+    bne .Lindices
+.Lwide_indices:
+    ldr r7, [r3], #4
+    str r7, [r0], #4
+    cmp r7, r8
+    movhi r8, r7
+    cmp r7, r9
+    movlo r9, r7
+    subs r1, r1, #1
+    bne .Lwide_indices
+    /* Client vertex address arithmetic assumes a 16-bit index range. */
+    cmp r5, #0
+    beq .Lpad
+    cmp r8, #0x10000
+    bhs .Ldraw_bad
+    b .Lpad
+#endif
 .Lindices:
     cmp r6, #2
     ldrheq r7, [r3], #2
@@ -198,6 +223,10 @@
     bne .Ldraw_bad
     sub r6, r1, r0
     mul lr, r8, r2
+#ifdef GLI_CONTEXT_FIRST
+    cmp lr, #1024               /* GuestFrontend::max_payload per attribute */
+    bhi .Ldraw_bad
+#endif
     cmp lr, r6
     bhi .Ldraw_bad
     add r6, r3, r2

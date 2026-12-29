@@ -33,8 +33,8 @@
 .equ draw_elements, draw_arrays + 1
 .equ ring_size, 65536
 .equ page_size, 4096
-.equ max_vertices, 64
-.equ max_indices, 256
+.equ max_vertices, 128
+.equ max_indices, 512
 .equ max_snapshot, 3584
 
 /* Keep in sync with GuestFrontend::gli_commands. */
@@ -467,16 +467,14 @@ gles_enqueue_fog:
     cmp r6, #3
     bne .Lbyte
 .Lshort:
-    tst r0, #1                  /* two or four components */
-    bne .Luncertain
     lsl r0, r0, #1
     b .Lwidth
 .Lbyte:
-    cmp r6, #1                  /* four BYTE or UNSIGNED_BYTE components */
+    cmp r6, #1                  /* BYTE or UNSIGNED_BYTE */
     bhi .Luncertain
-    cmp r0, #4
-    bne .Luncertain
 .Lwidth:
+    /* Non-word formats are valid in VBOs and disabled slots. Only the
+       client copy loop needs word alignment, which it checks per draw. */
     mov r6, #1
     mov r6, r6, lsl r5
     ldr r7, [r4, #buffered]

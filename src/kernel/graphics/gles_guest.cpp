@@ -13,9 +13,9 @@
 
 namespace ilemu {
 namespace {
-    // Keep each attribute within GuestFrontend::max_payload (64 float4s).
-    constexpr unsigned max_vertices = 64;
-    constexpr unsigned max_indices = 256;
+    // GLI packs up to 128 float2s, still capped at 1024 bytes per attribute.
+    constexpr unsigned max_vertices = 128;
+    constexpr unsigned max_indices = 512;
     constexpr unsigned max_snapshot = 3584;
 
     // GLI uses all 16 slots for attributes. Legacy slots 0..15 are ES2, 16..18 vertex/normal/color and
@@ -326,12 +326,12 @@ void OpenGlesHle::GuestFrontend::observe(AddressSpace& memory)
 void OpenGlesHle::GuestFrontend::guard_producer(AddressSpace& memory) const
 {
     constexpr auto page = AddressSpace::page_size;
-    // Up to two code pages, then the ring excluding its header page.
-    std::array<std::uint32_t, 2 + ring_size / page - 1> pages;
+    // Up to two code pages plus the full ring (including its header page).
+    std::array<std::uint32_t, 2 + ring_size / page> pages;
     std::size_t count = 0;
     for (auto offset = code_size; offset; offset -= page)
         pages[count++] = data - offset;
-    for (auto offset = page; offset < ring_size; offset += page)
+    for (auto offset = 0U; offset < ring_size; offset += page)
         pages[count++] = data + offset;
     memory.guard_readable_pages(header_guard, data + offsetof(Prefix, enabled),
         std::span { pages }.first(count));
@@ -438,25 +438,43 @@ void OpenGlesHle::sync_guest_frontend(AddressSpace& memory)
     }
     if (!guest_->records.empty())
         return;
-    const AddressSpace::ExclusiveAccess access { memory };
     auto& guest = *guest_;
     Header live;
     const auto current = std::as_writable_bytes(std::span { &live, 1 }).first(guest.record_start());
-    if (!guest.mapping.valid() || !memory.copy_out(guest.data, current) || live.prefix.publication_busy)
-        return;
-    // Only overwrite the shadow when all published setters have been applied.
-    // A peer can enter the host while the owner is still in its ARM prologue.
-    if (live.prefix.write_offset != guest.host_read_offset) {
-        // A freshly mapped, disabled queue can have a zeroed prefix.
-        if (live.prefix.write_offset || guest.host_read_offset != guest.record_start() ||
-            live.prefix.enabled || !memory.write32(guest.data + offsetof(Prefix, write_offset), guest.host_read_offset))
+    // An unchanged shadow needs no VM mutation. On a miss, take the VM
+    // lock and sample the entire prefix again before changing any guards.
+    std::optional<AddressSpace::ExclusiveAccess> access;
+    const auto read_header = [&] {
+        return guest.mapping.valid() && memory.copy_out(guest.data, current) &&
+            !live.prefix.publication_busy;
+    };
+    const auto lock_header = [&] {
+        if (access)
+            return true;
+        access.emplace(memory);
+        if (!read_header())
+            return false;
+        if (live.prefix.write_offset == guest.host_read_offset)
+            return true;
+        // Only a freshly mapped, disabled queue can have a zeroed cursor.
+        return !live.prefix.write_offset && guest.host_read_offset == guest.record_start() &&
+            !live.prefix.enabled &&
+            memory.write32(guest.data + offsetof(Prefix, write_offset), guest.host_read_offset);
+    };
+    if (guest.gli && guest.last_header_valid_ && guest.last_enabled_) {
+        if (!read_header() || live.prefix.write_offset != guest.host_read_offset)
             return;
+    } else if (!lock_header()) {
+        return;
     }
     constexpr auto start = offsetof(Prefix, has_program);
     const auto cached = std::span { guest.last_header_ }.first(current.size() - start);
-    const bool same_owner = guest.last_header_valid_ && guest.last_header_size_ == cached.size() &&
-        guest.last_owner_tls_ == guest.owner_tls && guest.last_owner_context_ == guest.owner_context &&
-        (!guest.gli || (live.prefix.owner_tls == guest.owner_tls && live.prefix.owner_stack_page == guest.owner_context));
+    const auto same_owner = [&] {
+        return guest.last_header_valid_ && guest.last_header_size_ == cached.size() &&
+            guest.last_owner_tls_ == guest.owner_tls && guest.last_owner_context_ == guest.owner_context &&
+            (!guest.gli || (live.prefix.owner_tls == guest.owner_tls &&
+                live.prefix.owner_stack_page == guest.owner_context));
+    };
     const auto* context = guest_context();
     static_assert(sizeof(GliHeader) == GuestFrontend::gli_header_size);
     Header legacy {};
@@ -467,18 +485,6 @@ void OpenGlesHle::sync_guest_frontend(AddressSpace& memory)
     std::array<std::uint32_t, 1 + 6 * 16> pages;
     std::size_t count = 0;
     state.enabled = context ? (guest.extended ? 2U : 1U) : 0U;
-    // mprotect consumes the guard without revoking the mapping. Recheck
-    // permissions and rearm it before publishing a disabled producer again.
-    if (guest.extended && state.enabled && !live.prefix.enabled) {
-        if (!memory.accessible(guest.data - guest.code_size, guest.code_size,
-                MemoryPermission::Read | MemoryPermission::Execute) ||
-            !memory.accessible(guest.data, guest.capacity(),
-                MemoryPermission::Read | MemoryPermission::Write)) {
-            guest.disarm(memory);
-            return;
-        }
-        guest.guard_producer(memory);
-    }
     state.has_program = has_linked_program(context);
     const auto readable_page = [&](std::uint32_t address) -> std::uint32_t {
         constexpr auto page = AddressSpace::page_size;
@@ -536,6 +542,7 @@ void OpenGlesHle::sync_guest_frontend(AddressSpace& memory)
             state.texture_limit = open_gles_guest_capabilities(context->guest_capabilities).texture_units;
         }
         state.vertex_array = context->bound_vertex_array;
+        const auto slots = guest.gli ? std::span<Array> { gli.slots } : std::span<Array> { legacy.slots };
         visit_arrays(*context, guest.gli, [&](unsigned slot, const auto& array) {
             if (array.enabled)
                 state.arrays |= 1U << slot;
@@ -549,7 +556,7 @@ void OpenGlesHle::sync_guest_frontend(AddressSpace& memory)
                     std::rotate(cache.rbegin(), cache.rbegin() + 1, cache.rend());
                     cache.front() = page;
                 }
-                (guest.gli ? gli.slots[slot] : legacy.slots[slot]) =
+                slots[slot] =
                     Array { array.pointer, width, array.stride ? array.stride : width, 0 };
             }
         });
@@ -558,7 +565,7 @@ void OpenGlesHle::sync_guest_frontend(AddressSpace& memory)
                                  : std::as_bytes(std::span { &legacy, 1 });
     const auto shadow = bytes.first(guest.record_start()).subspan(start);
     const auto unchanged = [&] {
-        return same_owner && guest.last_enabled_ == state.enabled && live.prefix.enabled == state.enabled &&
+        return same_owner() && guest.last_enabled_ == state.enabled && live.prefix.enabled == state.enabled &&
             std::ranges::equal(shadow, cached) && std::ranges::equal(shadow, current.subspan(start));
     };
     if (state.draws) {
@@ -571,7 +578,7 @@ void OpenGlesHle::sync_guest_frontend(AddressSpace& memory)
         // Protection changes clear draws under this same VM lock. Try the
         // last host certificates only for a no-write hit. Never publish a
         // cached tag or trust a page number supplied by the guest.
-        if (same_owner && live.prefix.draws == 1) {
+        if (same_owner() && live.prefix.draws == 1) {
             const auto reuse = [&](std::uint32_t& tag, std::size_t offset, std::uint32_t page) {
                 std::memcpy(&tag, cached.data() + (offset - start), sizeof(tag));
                 return (tag & 0xfffffU) == page;
@@ -600,6 +607,8 @@ void OpenGlesHle::sync_guest_frontend(AddressSpace& memory)
             if (match && unchanged())
                 return;
         }
+        if (!lock_header())
+            return;
         scratch = 0;
         if (stack > 16 && memory.accessible((stack - 1) << 12, AddressSpace::page_size,
                 MemoryPermission::Read | MemoryPermission::Write)) {
@@ -615,11 +624,26 @@ void OpenGlesHle::sync_guest_frontend(AddressSpace& memory)
         for (std::size_t i = 0; i < tags.size(); ++i)
             tags[i] = readable_page(guest.vertex_pages[i] << 12);
     }
+    if (!lock_header())
+        return;
+    // mprotect consumes the guard without revoking the mapping. Recheck
+    // permissions and rearm it before publishing a disabled producer again.
+    if (guest.extended && state.enabled && !live.prefix.enabled) {
+        if (!memory.accessible(guest.data - guest.code_size, guest.code_size,
+                MemoryPermission::Read | MemoryPermission::Execute) ||
+            !memory.accessible(guest.data, guest.capacity(),
+                MemoryPermission::Read | MemoryPermission::Write)) {
+            guest.disarm(memory);
+            return;
+        }
+        guest.guard_producer(memory);
+    }
     const auto guarded = std::span { pages }.first(count);
     if (unchanged() && std::ranges::equal(guarded, guest.last_guarded_pages_))
         return;
+    const bool update_owner = guest.gli && !same_owner();
     guest.last_header_valid_ = false;
-    if (guest.gli && !same_owner && (!memory.write32(guest.data, guest.owner_tls) ||
+    if (update_owner && (!memory.write32(guest.data, guest.owner_tls) ||
             !memory.write32(guest.data + 4, guest.owner_context)))
         return;
     state.generation = ++guest.generation;
@@ -654,8 +678,9 @@ bool OpenGlesHle::GuestDraw::decode(const ContextState& context, bool indexed,
     first = indexed ? 0 : words[1];
     auto vertices = indexed ? 0U : words[2];
     if (indexed && !context.vertex_arrays().bound_element_array_buffer) {
-        const auto size = words[2] == gles_abi::unsigned_short ? 2U : 1U;
-        if (!words[1] || words[1] > max_indices || words[3] ||
+        const auto size = gli && words[2] == gles_abi::unsigned_int ? 4U :
+            words[2] == gles_abi::unsigned_short ? 2U : 1U;
+        if (!words[1] || words[1] > (gli ? max_indices : 256U) || words[3] ||
             (size == 1 && words[2] != gles_abi::unsigned_byte))
             return false;
         const auto bytes = words[1] * size;
@@ -672,16 +697,23 @@ bool OpenGlesHle::GuestDraw::decode(const ContextState& context, bool indexed,
             const auto scan = [&]<unsigned step>() {
                 for (unsigned i = 0; i < bytes; i += step) {
                     auto index = std::to_integer<unsigned>(indices[i]);
-                    if constexpr (step == 2)
+                    if constexpr (step >= 2)
                         index |= std::to_integer<unsigned>(indices[i + 1]) << 8;
+                    if constexpr (step == 4)
+                        index |= std::to_integer<unsigned>(indices[i + 2]) << 16 |
+                                 std::to_integer<unsigned>(indices[i + 3]) << 24;
                     first = std::min(first, index);
                     last = std::max(last, index);
                 }
             };
-            if (size == 2)
+            if (size == 4)
+                scan.template operator()<4>();
+            else if (size == 2)
                 scan.template operator()<2>();
             else
                 scan.template operator()<1>();
+            if (last > UINT16_MAX)
+                return false;
             vertices = last - first + 1;
         }
     }
@@ -695,7 +727,7 @@ bool OpenGlesHle::GuestDraw::decode(const ContextState& context, bool indexed,
         }
         const auto width = snapshot_width(array);
         const auto stride = array.stride ? array.stride : width;
-        if (!width || !vertices || vertices > max_vertices || first > UINT16_MAX ||
+        if (!width || !vertices || vertices > (gli ? max_vertices : 64U) || first > UINT16_MAX ||
             stride < width || stride > 256 || (stride & 3) || (array.pointer & 3) ||
             array.pointer < 0x10000 || width * vertices > GuestFrontend::max_payload ||
             width * vertices > payload.size() ||
@@ -805,32 +837,29 @@ bool OpenGlesHle::drain_guest_records(AddressSpace& memory,
         set_gl_error(guest.owner_processor, gles_abi::invalid_operation);
         return false;
     }
-    if (end != begin) {
-        const AddressSpace::ExclusiveAccess access { memory };
-        if (!guest.mapping.valid())
-            return true;
-        guest.records.resize((end - begin) / 4);
-        if (!memory.copy_out(guest.data + begin,
-                std::as_writable_bytes(std::span { guest.records }))) {
-            guest.records.clear();
-            return false;
-        }
-        guest.host_read_offset = end;
-    }
-    // A peer can publish after the prefix copy. Recheck both the lock and
-    // cursor under exclusive access before recycling any consumed bytes.
-    // A second drain with no new records is an idle GLI producer. Recycle
-    // even short prefixes then, without dirtying its header on every draw.
-    const bool idle = guest.gli && end == begin;
-    if (!header.publication_busy && end != guest.record_start() &&
-        (idle || end >= guest.capacity() / 2 ||
+    const bool recycle = !header.publication_busy && end != guest.record_start() &&
+        (end >= guest.capacity() / 2 ||
             (call && (call->symbol() == "_IOMobileFramebufferSwapEnd" ||
                 call->symbol() == "_glFlush" || call->symbol() == "_glFinish" ||
                 call->symbol() == "-[EAGLContext presentRenderbuffer:]" ||
-                call->symbol() == "-[EAGLContext presentRenderbuffer:atTime:]")))) {
+                call->symbol() == "-[EAGLContext presentRenderbuffer:atTime:]")));
+    if (end != begin || recycle) {
         const AddressSpace::ExclusiveAccess access { memory };
+        if (!guest.mapping.valid())
+            return true;
+        if (end != begin) {
+            guest.records.resize((end - begin) / 4);
+            if (!memory.copy_out(guest.data + begin,
+                    std::as_writable_bytes(std::span { guest.records }))) {
+                guest.records.clear();
+                return false;
+            }
+            guest.host_read_offset = end;
+        }
+        // A peer can publish after the prefix copy. Recheck both fields
+        // under the same lock as the snapshot before recycling its bytes.
         const auto cursor = guest.data + static_cast<std::uint32_t>(offsetof(Prefix, write_offset));
-        if (guest.mapping.valid() && memory.read32(guest.data + offsetof(Prefix, publication_busy)) == 0 &&
+        if (recycle && memory.read32(guest.data + offsetof(Prefix, publication_busy)) == 0 &&
             memory.read32(cursor) == end && memory.write32(cursor, guest.record_start()))
             guest.host_read_offset = guest.record_start();
     }
@@ -911,6 +940,7 @@ bool OpenGlesHle::replay_guest_records(AddressSpace& memory,
     const auto directory = guest.gli ? std::span<const Record> { gli }
         : std::span<const Record> { legacy }.first(
             guest.extended ? legacy.size() : std::size(GuestFrontend::commands));
+    GuestDraw snapshot;
     while (guest.pending_offset < guest.records.size()) {
         const auto records = std::span<const std::uint32_t> { guest.records }.subspan(guest.pending_offset);
         const auto opcode = records.front() >> 16;
@@ -953,7 +983,8 @@ bool OpenGlesHle::replay_guest_records(AddressSpace& memory,
             // Thread teardown cancels unsubmitted work. Every live boundary,
             // including GLI retirement, uses the normal graphics store gate.
             const bool indexed = words == 4;
-            GuestDraw snapshot;
+            snapshot.count = 0;
+            snapshot.indices = {};
             if (draw_command && !snapshot.decode(*context, indexed, data, guest.gli)) {
                 set_gl_error(guest.owner_processor, gles_abi::invalid_operation);
             } else {

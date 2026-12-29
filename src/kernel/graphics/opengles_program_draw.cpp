@@ -238,11 +238,11 @@ bool OpenGlesHle::direct_sample(const ResidentProgramTarget& entry,
                         texture->target != gles_abi::texture_rectangle_apple))
         return reject(PublishSource::Target);
     if (src.framebuffer_level || texture->levels.size() != 1 ||
-        !texture->levels.contains(0) || texture->base_level)
+        texture->levels.begin()->first || texture->base_level)
         return reject(PublishSource::Level);
     if (texture->swizzle != GlesResourceStore::TextureParameters{}.swizzle)
         return reject(PublishSource::Swizzle);
-    const auto& image = texture->levels.at(0);
+    const auto& image = texture->levels.begin()->second;
     if (image.texels || image.width != entry.size.width || image.height != entry.size.height ||
         (image.internal_format != gles_abi::rgba && image.internal_format != gles_abi::bgra_apple &&
             image.internal_format != 0x8058U))
@@ -274,15 +274,18 @@ bool OpenGlesHle::prefer_program_draw(UserlandHleCall& call,
             break;
         }
     }
-    const auto sampled = program.sampled_units();
+    const auto& sampled = program.sampled_units();
     for (std::size_t unit = 0; unit < sampled.size(); ++unit) {
         if (!sampled[unit])
             continue;
         const auto& bindings = context.texture_units[unit];
-        for (const auto name : { context.texture_2d(bindings), bindings.bound_texture_rectangle })
+        for (const auto name : { context.texture_2d(bindings), bindings.bound_texture_rectangle }) {
+            if (!name)
+                continue;
             for (const auto& [key, entry] : pending_program_targets_)
                 if (samples_target(entry.binding, name))
                     return true;
+        }
     }
     return false;
 }
@@ -305,19 +308,24 @@ std::optional<GlesRenderTargetKey> OpenGlesHle::program_draw_flush(
     }
     // Skip empty units once. An IOSurface alias needs just one texture
     // lookup, independent of how many intermediate FBOs are resident.
-    for (std::size_t unit = 0; unit < draw.textures.size(); ++unit) {
-        const auto name = draw.textures[unit];
+    const auto bindings = draw.texture_bindings();
+    for (std::size_t unit = 0; unit < bindings.size(); ++unit) {
+        const auto name = bindings[unit];
         if (!name)
             continue;
-        const auto* texture = resources_.texture(name);
+        const GlesResourceStore::Texture* texture = nullptr;
         for (const auto& [key, entry] : pending_program_targets_) {
             const auto& src = entry.binding;
-            if (name != src.framebuffer_texture &&
-                (!src.backing_identifier || !texture ||
-                    std::ranges::none_of(texture->levels, [&](const auto& level) {
+            if (name != src.framebuffer_texture) {
+                if (!src.backing_identifier)
+                    continue;
+                if (!texture)
+                    texture = resources_.texture(name);
+                if (!texture || std::ranges::none_of(texture->levels, [&](const auto& level) {
                         return level.second.surface_id == src.backing_identifier;
-                    })))
-                continue;
+                    }))
+                    continue;
+            }
             if (key == binding.key || unit >= draw.resident_sample_targets.size()) {
                 if (reason)
                     *reason = key == binding.key ? PublishSource::Self : PublishSource::Target;

@@ -26,6 +26,18 @@ namespace {
                symbol == "_glScissor" || symbol == "_glViewport" || symbol.starts_with("_glUniform");
     }
 
+    bool generates_names(std::string_view symbol)
+    {
+        return symbol == "_glGenTextures" || symbol == "_glGenFramebuffers" ||
+               symbol == "_glGenFramebuffersOES" || symbol == "_glGenBuffers";
+    }
+
+    bool sync_object_call(std::string_view symbol)
+    {
+        return symbol == "_glFenceSyncAPPLE" || symbol == "_glDeleteSyncAPPLE" ||
+               symbol == "_glFenceSync" || symbol == "_glDeleteSync";
+    }
+
     // These setters only change CPU state. Every accepted draw owns its
     // inputs, so they need the store gate, but no framebuffer preparation.
     bool state_setter(std::string_view symbol)
@@ -268,20 +280,42 @@ void OpenGlesHle::enter_graphics_call(
     // The same producer can query errors or change unrelated CPU state
     // without rebuilding the array guards. Never bypass a queued prefix,
     // a busy GLI producer or a setter that could suspend at the store gate.
+    const auto name_overlaps_ring = [&] {
+        if (!guest_ || !generates_names(symbol))
+            return false;
+        const auto address = call.argument(1);
+        const auto end = address + 4ULL * call.argument(0);
+        return end > (1ULL << 32) ||
+            (end > guest_->data && address < std::uint64_t { guest_->data } + guest_->capacity());
+    };
+    const auto idle_producer = [&] {
+        const auto& guest = *guest_;
+        if (!guest.gli)
+            return call.memory().read32(guest.data + 16) == guest.host_read_offset;
+        if (call.prefix_argument(0) != guest.owner_context ||
+            guest.owner_tls != call.cpu().cthread_self().value_or(0) ||
+            name_overlaps_ring())
+            return false;
+        // Check both VM guard words along with the producer lock and cursor.
+        std::array<std::uint32_t, 5> prefix;
+        return call.memory().copy_out(guest.data + 8, std::as_writable_bytes(std::span { prefix })) &&
+            prefix[0] == 2 && !prefix[1] && prefix[2] == guest.host_read_offset && prefix[4] == 1;
+    };
     if (guest_ && guest_->mapping.valid() &&
         (symbol == "_glGetError" || (guest_->gli && jit_draws_ && !sync_lease_ &&
             retired_guest_programs_.empty() && renderer_lifetime_->active() &&
-            shadow_neutral_setter(symbol))) &&
+            (shadow_neutral_setter(symbol) || generates_names(symbol) || sync_object_call(symbol)))) &&
         guest_->last_header_valid_ && guest_->records.empty() && guest_->waiting.expired() &&
         guest_->owner_processor == call.cpu().processor_id() && !guest_->owner_retired &&
         guest_->owner_stack_page == call.cpu().registers()[13] / AddressSpace::page_size &&
-        (!guest_->gli || (call.prefix_argument(0) == guest_->owner_context &&
-            guest_->owner_tls == call.cpu().cthread_self().value_or(0) &&
-            call.memory().read32(guest_->data + 12) == 0U)) &&
-        call.memory().read32(guest_->data + 16) == guest_->host_read_offset) {
+        idle_producer()) {
         await_graphics_call(call, handler);
+        if (call.has_pending_completion())
+            finish_guest_call(call);
         return;
     }
+    if (name_overlaps_ring())
+        guest_->last_header_valid_ = false;
     if (guest_frontend_active() && !drain_guest_records(call.memory(), &call, { &handler, true })) {
         if (!call.has_pending_completion())
             set_gl_error(call, gles_abi::invalid_operation);
@@ -451,10 +485,10 @@ bool OpenGlesHle::graphics_call_ready(
             pending_frame_draws_.empty() && (!program_renderer_ || !program_renderer_->errors_ready()) &&
             !should_wait_for_target_allocation(call))
             return !prepare_pixmap_surface(call, handler) && !prepare_texture_target(call, handler);
-        // A queued BindTexture can implicitly claim the next name. Only
-        // take this CPU-only path after replay, retaining normal post-call
-        // sync because GenTextures writes an arbitrary guest destination.
-        if ((call.symbol() == "_glGenTextures" && !needs_completion_poll()) ||
+        // Replay precedes name allocation (BindTexture can claim a name).
+        // Successful program draws do not affect these CPU-only stores.
+        if (((generates_names(call.symbol()) || sync_object_call(call.symbol())) &&
+                pending_frame_draws_.empty() && (!program_renderer_ || !program_renderer_->errors_ready())) ||
             state_setter(call.symbol()) || (call.symbol() == "_gliSetInteger" && !flush_boundary(call)))
             return true;
         if (call.symbol() == "_glUseProgram") {
@@ -634,6 +668,8 @@ std::optional<GlesRenderTargetKey> OpenGlesHle::boundary_target(UserlandHleCall&
         return {};
     }
     const auto texture = [&](std::uint32_t name, bool replacing = false) -> std::optional<TargetKey> {
+        if (!name)
+            return {};
         for (const auto& [key, target] : pending_program_targets_)
             if ((!replacing || target.binding.backing_identifier) && samples_target(target.binding, name))
                 return key;
