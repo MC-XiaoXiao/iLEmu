@@ -18,6 +18,11 @@ public:
     [[nodiscard]] virtual std::optional<std::uint32_t> initial_color() const = 0;
     // Only a successful final GL release permits a new Vulkan acquisition.
     virtual void released() = 0;
+    // Only the exclusive GL owner can detach and reassign an acquisition.
+    // Neither operation signals the external semaphore.
+    void detach() { surface_.reset(); }
+    virtual bool recycle(const GlesRenderer&, const std::shared_ptr<HostSurface>&,
+        bool inverted, bool overwrite) = 0;
     [[nodiscard]] virtual ImportKey begin_publication() = 0;
     [[nodiscard]] virtual int export_publication_fd() const = 0;
     virtual void publish() = 0;

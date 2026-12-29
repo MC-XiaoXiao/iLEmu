@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "vulkan_fd_program_target.hpp"
 #include "vulkan_program_transfer.hpp"
+#include "graphics/host_graphics.hpp"
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -21,14 +22,13 @@ namespace {
         SharedTarget(std::shared_ptr<GlesRenderer> owner,
             std::shared_ptr<HostSurface> surface, DeviceIdentity device,
             std::shared_ptr<VulkanFdProgramAllocation> allocation,
-            std::shared_ptr<VulkanFdSemaphore> ready,
-            std::function<VulkanFdProgramPublication(std::shared_ptr<VulkanFdSemaphore>)> publish,
-            std::function<bool(const VulkanFdProgramPublication&)> current)
+            VulkanFdProgramOwner& publisher, bool inverted)
             : FdProgramTarget { std::move(owner), std::move(surface), device }
             , allocation_ { std::move(allocation) }
-            , ready_ { std::move(ready) }
-            , publish_ { std::move(publish) }
-            , current_ { std::move(current) }
+            , publisher_ { publisher }
+            , inverted_ { inverted }
+            , width_ { surface_->descriptor().width }
+            , height_ { surface_->descriptor().height }
         {
         }
         ImportKey allocation_key() const override { return allocation_; }
@@ -40,7 +40,7 @@ namespace {
         {
             return allocation_->export_fd();
         }
-        int export_ready_fd() const override { return ready_->export_fd(); }
+        int export_ready_fd() const override { return allocation_->ready->export_fd(); }
         std::optional<std::uint32_t> initial_color() const override
         {
             return allocation_->initial_color;
@@ -54,22 +54,41 @@ namespace {
         void released() override { allocation_->released = true; }
         void publish() override
         {
-            published_ = publish_(allocation_->written);
-            if (published_.ready != ready_)
+            published_ = publisher_.publish_program_target(*surface_, allocation_, allocation_->written, inverted_);
+            if (published_.ready != allocation_->ready)
                 throw std::runtime_error { "external program ready semaphore changed" };
             published_.ready.reset();
         }
         bool publication_current(const GlesRenderer& renderer, const HostSurface& surface) const override
         {
             return owner_.get() == &renderer && surface_.get() == &surface &&
-                published_.generation != 0 && current_(published_);
+                published_.generation != 0 && publisher_.publication_current(surface, published_);
+        }
+        bool recycle(const GlesRenderer& renderer, const std::shared_ptr<HostSurface>& surface,
+            bool inverted, bool overwrite) override
+        {
+            if (surface_ || owner_.get() != &renderer || allocation_->released || !surface)
+                return false;
+            const auto descriptor = surface->descriptor();
+            if (descriptor.kind != PerfSurfaceKind::GlesRenderTarget ||
+                descriptor.width != width_ || descriptor.height != height_)
+                return false;
+            const auto color = overwrite ? std::optional<std::uint32_t> { 0U }
+                                         : publisher_.program_clear_color(*surface);
+            if (!color)
+                return false;
+            published_ = {};
+            allocation_->initial_color = color;
+            surface_ = surface;
+            inverted_ = inverted;
+            return true;
         }
 
     private:
         std::shared_ptr<VulkanFdProgramAllocation> allocation_;
-        std::shared_ptr<VulkanFdSemaphore> ready_;
-        std::function<VulkanFdProgramPublication(std::shared_ptr<VulkanFdSemaphore>)> publish_;
-        std::function<bool(const VulkanFdProgramPublication&)> current_;
+        VulkanFdProgramOwner& publisher_;
+        bool inverted_;
+        const std::uint32_t width_, height_;
         VulkanFdProgramPublication published_;
     };
 }
@@ -307,11 +326,9 @@ std::shared_ptr<GlesProgramTarget> make_fd_program_target(
     std::shared_ptr<GlesRenderer> owner, std::shared_ptr<HostSurface> surface,
     GlesProgramTarget::DeviceIdentity device,
     std::shared_ptr<VulkanFdProgramAllocation> allocation,
-    std::shared_ptr<VulkanFdSemaphore> ready,
-    std::function<VulkanFdProgramPublication(std::shared_ptr<VulkanFdSemaphore>)> publish,
-    std::function<bool(const VulkanFdProgramPublication&)> current)
+    VulkanFdProgramOwner& publisher, bool inverted)
 {
     return std::make_shared<SharedTarget>(std::move(owner), std::move(surface),
-        device, std::move(allocation), std::move(ready), std::move(publish), std::move(current));
+        device, std::move(allocation), publisher, inverted);
 }
 }

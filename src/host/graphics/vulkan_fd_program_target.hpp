@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #pragma once
 #include "fd_program_target.hpp"
-#include <functional>
 #include <optional>
 #include <vector>
 #include <vulkan/vulkan.h>
@@ -57,11 +56,20 @@ struct VulkanFdProgramPublication {
     std::shared_ptr<VulkanFdSemaphore> ready;
     std::uint64_t incarnation {}, revision {}, generation {};
 };
+// The target retains the owning renderer. Resolve the destination at
+// publication time so a discarded GL allocation never pins the old surface.
+class VulkanFdProgramOwner {
+public:
+    virtual ~VulkanFdProgramOwner() = default;
+    virtual VulkanFdProgramPublication publish_program_target(HostSurface&,
+        std::shared_ptr<VulkanFdProgramAllocation>, std::shared_ptr<VulkanFdSemaphore>, bool) = 0;
+    virtual bool publication_current(const HostSurface&, const VulkanFdProgramPublication&) = 0;
+    virtual std::optional<std::uint32_t> program_clear_color(const HostSurface&) = 0;
+};
+
 [[nodiscard]] std::shared_ptr<GlesProgramTarget> make_fd_program_target(
     std::shared_ptr<GlesRenderer> owner, std::shared_ptr<HostSurface> surface,
     GlesProgramTarget::DeviceIdentity device,
     std::shared_ptr<VulkanFdProgramAllocation> allocation,
-    std::shared_ptr<VulkanFdSemaphore> ready,
-    std::function<VulkanFdProgramPublication(std::shared_ptr<VulkanFdSemaphore>)> publish,
-    std::function<bool(const VulkanFdProgramPublication&)> current);
+    VulkanFdProgramOwner& publisher, bool inverted);
 }

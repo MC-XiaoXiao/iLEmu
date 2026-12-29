@@ -642,7 +642,11 @@ HostSurface::HostSurface(HostSurfaceKey key, HostSurfaceDescriptor descriptor,
     , cpu_damage_ { HostRectangle {
           0, 0, descriptor.width, descriptor.height } }
 {
-    if (initial_pixels.size() == pixel_count())
+    // Null TexImage storage is zero-filled by the guest decoder. Empty
+    // host storage has exactly that value and materializes on first CPU use.
+    if (initial_pixels.size() == pixel_count() &&
+        (descriptor.kind != PerfSurfaceKind::GlesRenderTarget ||
+            !std::ranges::all_of(initial_pixels, [](auto pixel) { return pixel == 0; })))
         cpu_frame_.pixels.assign(initial_pixels.begin(), initial_pixels.end());
     record_damage_locked(cpu_generation_, cpu_damage_);
 }
@@ -704,6 +708,14 @@ bool HostSurface::work_succeeded(std::uint64_t through) const
     std::lock_guard lock { mutex_ };
     return !writer_ || (through && writer_->sequence() > through) ||
            writer_->succeeded();
+}
+
+bool HostSurface::initial_zero_fill() const
+{
+    std::lock_guard lock { mutex_ };
+    return descriptor_.kind == PerfSurfaceKind::GlesRenderTarget &&
+        !gpu_generation_ && cpu_generation_ == 1 && !retained_cpu_frame_ &&
+        !cpu_shadow_released_ && cpu_frame_.pixels.empty();
 }
 
 HostSurface::Generations HostSurface::generations() const

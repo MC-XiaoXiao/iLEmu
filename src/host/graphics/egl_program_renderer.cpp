@@ -1095,6 +1095,7 @@ namespace {
                     destroy(target);
                 }
 #if defined(__linux__) && !defined(__ANDROID__)
+                spare_fd_.reset();
                 retire_fd_imports(true);
 #endif
                 collect_exports();
@@ -1458,6 +1459,12 @@ namespace {
             auto* fd = dynamic_cast<EglFdProgramTarget*>(found->second.shared_target.get());
             return fd ? fd->reusable_input(renderer, surface) : nullptr;
         }
+        std::shared_ptr<GlesProgramTarget> recycle_private_target(const GlesRenderer& renderer,
+            const std::shared_ptr<HostSurface>& surface, bool inverted, bool overwrite) override
+        {
+            const std::lock_guard lock { mutex_ };
+            return spare_fd_ ? spare_fd_->recycle(renderer, surface, inverted, overwrite) : nullptr;
+        }
 #endif
         bool supports_feedback_samples(bool multiple) const noexcept override
         {
@@ -1538,6 +1545,13 @@ namespace {
             GlesDeferredDrawStatus* deferred = nullptr)
         {
             std::lock_guard lock { mutex_ };
+#if defined(__linux__) && !defined(__ANDROID__)
+            struct RecycleGuard {
+                std::unique_ptr<EglFdProgramTarget>& spare;
+                bool active;
+                ~RecycleGuard() { if (active && spare) spare->cancel_recycle(); }
+            } recycle_guard { spare_fd_, input && spare_fd_ && spare_fd_->matches(*input) };
+#endif
             // Independent private passes do not consume or replace the
             // pending CPU batch. Only its own key requires deferred ordering.
             const bool was_clean = std::exchange(gl_error_clean_, false);
@@ -1686,7 +1700,8 @@ namespace {
             bool reuse_input = false;
 #if defined(__linux__) && !defined(__ANDROID__)
             auto* existing_fd = dynamic_cast<EglFdProgramTarget*>(target.shared_target.get());
-            if (input && input->api() == GlesProgramTarget::Api::ExternalMemoryFd &&
+            const bool recycled = input && spare_fd_ && spare_fd_->matches(*input);
+            if (input && !recycled && input->api() == GlesProgramTarget::Api::ExternalMemoryFd &&
                 static_cast<const FdProgramTarget&>(*input).imported()) {
                 // The capture kept this exact attachment pinned. Never import
                 // a second wait on its already consumed capture semaphore.
@@ -1797,7 +1812,9 @@ namespace {
                         display_, display_owner_, std::move(input));
                 }
 #elif defined(__linux__)
-                auto imported = import_fd(0, std::move(input));
+                // Recycled storage never left this context. Its original
+                // ready semaphore has already been consumed exactly once.
+                auto imported = recycled ? std::move(spare_fd_) : import_fd(0, std::move(input));
                 if (!target.shared_target)
                     delete_texture(target.color);
                 target.shared_target = std::move(imported);
@@ -2722,6 +2739,23 @@ namespace {
                 if (!current)
                     return;
                 auto& target = it->second;
+#if defined(__linux__) && !defined(__ANDROID__)
+                // FIFO discard follows every admitted sampler. Keep one
+                // bounded, unaliased GL acquisition, with no guest lifetime,
+                // for another private target of the same dimensions.
+                if (dedicated_thread_ && key.owner && target.dirty && target.complete &&
+                    !target.exported && std::uint64_t { target.width } * target.height <= 1024U * 1024U) {
+                    auto* fd = dynamic_cast<EglFdProgramTarget*>(target.shared_target.get());
+                    if (fd && fd->detach()) {
+                        target.color = 0;
+                        target.shared_target.release();
+                        spare_fd_.reset(fd);
+                        destroy(target);
+                        targets_.erase(it);
+                        return;
+                    }
+                }
+#endif
                 target.flipped.generation = 0;
                 target.dirty = false;
                 target.published = true;
@@ -3153,6 +3187,7 @@ namespace {
 
 #if defined(__linux__) && !defined(__ANDROID__)
         EglFdImportCache fd_imports_;
+        std::unique_ptr<EglFdProgramTarget> spare_fd_;
         struct FdSample {
             std::unique_ptr<EglFdProgramTarget> target;
             std::optional<Parameters> parameters;
@@ -3311,8 +3346,9 @@ namespace {
                 }
             }
             std::uint64_t new_mask { };
-            for (std::size_t unit = 0; unit < draw.textures.size(); ++unit) {
-                if ((unit < units && (sampled & (1U << unit))) || !draw.textures[unit])
+            const auto textures = draw.texture_bindings();
+            for (std::size_t unit = 0; unit < textures.size(); ++unit) {
+                if ((unit < units && (sampled & (1U << unit))) || !textures[unit])
                     continue;
                 const auto target = texture_targets[unit / units];
                 const bool layered = unit >= 2 * units;
@@ -3320,7 +3356,7 @@ namespace {
                     return false;
                 const auto* texture =
                     state.resources
-                        ? state.resources->texture(draw.textures[unit])
+                        ? state.resources->texture(textures[unit])
                         : nullptr;
                 if (!texture)
                     continue;

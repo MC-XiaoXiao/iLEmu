@@ -164,6 +164,15 @@ struct GlesProgramDraw : GlesFragmentState {
     // One bank each for 2D, cube, 3D and 2D array bindings.
     std::array<std::uint32_t, 4 * gles_abi::programmable_texture_unit_count>
         textures { };
+    // Most packets have only the 2D bank. Test the tail as a contiguous
+    // block, including for host-built packets without program reflection.
+    [[nodiscard]] std::span<const std::uint32_t> texture_bindings() const
+    {
+        constexpr auto bank = gles_abi::programmable_texture_unit_count;
+        static constexpr std::array<std::uint32_t, 3 * bank> empty {};
+        const std::span<const std::uint32_t> all { textures };
+        return std::ranges::equal(all.subspan(bank), empty) ? all.first(bank) : all;
+    }
     // Captures for the 2D bank. A fused resident sample pins the exact
     // attachment for this draw only. Other captures are immutable copies.
     std::array<std::shared_ptr<GlesProgramTarget>,
@@ -320,6 +329,10 @@ public:
     // Destinations require matching row order. Resident samplers can flip it.
     [[nodiscard]] virtual std::shared_ptr<GlesProgramTarget> reusable_private_target(
         const GlesRenderer&, const HostSurface&, std::optional<bool> inverted_vertical) = 0;
+    // Fused FIFO draws only. A discarded allocation may be reused when
+    // the entire initial image can be reconstructed without a transfer.
+    [[nodiscard]] virtual std::shared_ptr<GlesProgramTarget> recycle_private_target(
+        const GlesRenderer&, const std::shared_ptr<HostSurface>&, bool, bool) { return {}; }
 };
 
 // A retained host-owned result is also a queue credit: completed readbacks

@@ -39,6 +39,26 @@ public:
         return input_.get() == &input;
     }
     [[nodiscard]] bool pinned() const { return pin_selected_ && input_.use_count() != 1; }
+    bool detach()
+    {
+        if (failed_ || release_queued_ || !unused_sample() || eglGetCurrentContext() != context_)
+            return false;
+        begin_draw();
+        input_->detach();
+        return true;
+    }
+    std::shared_ptr<GlesProgramTarget> recycle(const GlesRenderer& renderer,
+        const std::shared_ptr<HostSurface>& surface, bool inverted, bool overwrite)
+    {
+        if (!unused_sample() || !input_->recycle(renderer, surface, inverted, overwrite))
+            return {};
+        return input_;
+    }
+    void cancel_recycle()
+    {
+        begin_draw();
+        input_->detach();
+    }
     void begin_draw()
     {
         reusable_ = false;

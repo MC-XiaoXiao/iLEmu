@@ -475,7 +475,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
     }
 
-    class VulkanGlesRenderer final : public GlesRenderer, public PanelPresenter {
+    class VulkanGlesRenderer final : public GlesRenderer, public PanelPresenter
+#if defined(__linux__) && !defined(__ANDROID__)
+        , public VulkanFdProgramOwner
+#endif
+    {
     public:
         VulkanGlesRenderer(std::filesystem::path pipeline_cache,
             const VulkanPresenterConfiguration* presenter,
@@ -514,7 +518,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         VulkanFdProgramPublication publish_program_target(
             HostSurface& surface,
             std::shared_ptr<VulkanFdProgramAllocation> allocation,
-            std::shared_ptr<VulkanFdSemaphore> written, bool inverted_vertical);
+            std::shared_ptr<VulkanFdSemaphore> written, bool inverted_vertical) override;
+        bool publication_current(const HostSurface&, const VulkanFdProgramPublication&) override;
+        std::optional<std::uint32_t> program_clear_color(const HostSurface&) override;
 #endif
 
         VulkanGlesRenderer(const VulkanGlesRenderer&) = delete;
@@ -5492,7 +5498,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         ++frame_work.captures;
         // Overwrite transfers ownership of the external image only. Leave
         // canonical storage and its CPU generation untouched until publication.
-        const bool overwrite = load == ProgramTargetLoad::Overwrite;
+        const bool overwrite = load == ProgramTargetLoad::Overwrite ||
+            (load == ProgramTargetLoad::Preserve && surface->initial_zero_fill());
         auto preparation = overwrite ? SurfacePreparation {} : capture_surface_preparation(*surface);
         std::lock_guard lock { mutex_ };
         auto& target = overwrite
@@ -5565,19 +5572,37 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ready->handle(), PerfGlesSync::TargetExport);
         pool.retain(allocation, descriptor.width, descriptor.height);
         return make_fd_program_target(shared_from_this(), surface,
-            program_device_, allocation, std::move(ready),
-            [this, surface, allocation, inverted_vertical](auto written) {
-                return publish_program_target(*surface, allocation,
-                    std::move(written), inverted_vertical);
-            }, [this, surface](const auto& published) {
-                const std::lock_guard publication_lock { mutex_ };
-                const auto found = targets_.find(surface->key());
-                return found != targets_.end() && found->second.valid &&
-                    found->second.incarnation == published.incarnation &&
-                    found->second.revision == published.revision &&
-                    surface->pixel_generation() == published.generation;
-            });
+            program_device_, allocation, *this, inverted_vertical);
     }
+
+    bool VulkanGlesRenderer::publication_current(const HostSurface& surface,
+        const VulkanFdProgramPublication& published)
+    {
+        const std::lock_guard lock { mutex_ };
+        const auto found = targets_.find(surface.key());
+        return found != targets_.end() && found->second.valid &&
+            found->second.incarnation == published.incarnation &&
+            found->second.revision == published.revision &&
+            surface.pixel_generation() == published.generation;
+    }
+
+    std::optional<std::uint32_t> VulkanGlesRenderer::program_clear_color(const HostSurface& surface)
+    {
+        // A full native clear is reproducible in GL. Never elide a CPU
+        // upload, a partial update or a capture of an unknown incarnation.
+        if (surface.initial_zero_fill())
+            return 0U;
+        if (!surface.generations().gpu_newer())
+            return {};
+        const auto descriptor = surface.descriptor();
+        const std::lock_guard lock { mutex_ };
+        const auto found = targets_.find(surface.key());
+        if (found == targets_.end() || !found->second.valid ||
+            found->second.image.width != descriptor.width || found->second.image.height != descriptor.height)
+            return {};
+        return found->second.solid_color;
+    }
+
     VulkanFdProgramPublication VulkanGlesRenderer::publish_program_target(HostSurface& surface,
         std::shared_ptr<VulkanFdProgramAllocation> allocation,
         std::shared_ptr<VulkanFdSemaphore> written, bool inverted_vertical)
@@ -6806,8 +6831,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             prepared.emplace(*frame.host_surface,
                 capture_surface_preparation(*frame.host_surface));
         }
-        std::array<std::shared_ptr<HostSurface>, gles_abi::texture_unit_count>
-            gpu_newer_host_surfaces { };
+        // The raster packet owns immutable textures throughout draw_batch.
+        // Resolve each name and base level once, before taking the GPU lock.
+        std::array<const GlesResourceStore::Texture*, gles_abi::texture_unit_count> textures {};
+        std::array<const GlesResourceStore::TextureLevel*, gles_abi::texture_unit_count> base_levels {};
+        std::array<bool, gles_abi::texture_unit_count> gpu_newer_host_surfaces {};
         for (std::size_t index = 0; index < gpu_newer_host_surfaces.size();
             ++index) {
             const auto& unit = state.texture_units[index];
@@ -6818,17 +6846,23 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             if (!texture)
                 continue;
             const auto level = texture->levels.find(0);
-            if (level == texture->levels.end() || !level->second.host_surface ||
-                level->second.host_surface->key() == target) {
+            if (level == texture->levels.end())
                 continue;
+            const auto& image = level->second;
+            if (image.width && image.height && (image.host_surface || image.surface_id ||
+                    image.pixel_count() == static_cast<std::size_t>(image.width) * image.height)) {
+                textures[index] = texture;
+                base_levels[index] = &image;
             }
-            const auto& surface = *level->second.host_surface;
+            if (!image.host_surface || image.host_surface->key() == target)
+                continue;
+            const auto& surface = *image.host_surface;
             // An owned native input has no CPU pixels. An earlier readback
             // may publish the surface cache after that input was prepared;
             // it does not change which image this draw must sample.
             if (level->second.pixels().empty() ||
                 surface.generations().gpu_newer())
-                gpu_newer_host_surfaces[index] = level->second.host_surface;
+                gpu_newer_host_surfaces[index] = true;
         }
         std::lock_guard lock { mutex_ };
         last_failure_reason_.store(
@@ -7074,24 +7108,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 const auto& unit = state.texture_units[index];
                 if (!unit.enabled)
                     continue;
-                const GlesResourceStore::TextureLevel* level { };
-                if (unit.texture != 0 &&
-                    state.resources != nullptr) {
-                    if (const auto* texture =
-                            state.resources->texture(unit.texture)) {
-                        const auto found = texture->levels.find(0);
-                        if (found != texture->levels.end() &&
-                            found->second.width != 0 &&
-                            found->second.height != 0 &&
-                            (found->second.host_surface != nullptr || found->second.surface_id ||
-                                found->second.pixel_count() ==
-                                    static_cast<std::size_t>(
-                                        found->second.width) *
-                                        found->second.height)) {
-                            level = &found->second;
-                        }
-                    }
-                }
+                const auto* level = base_levels[index];
                 const auto width = level ? level->width : 1U;
                 const auto height = level ? level->height : 1U;
                 if (unit.samples_render_target && !pipeline_key.input_attachment) {
@@ -7100,7 +7117,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 }
                 if (level && level->host_surface &&
                     level->host_surface->key() != target &&
-                    gpu_newer_host_surfaces[index] == level->host_surface) {
+                    gpu_newer_host_surfaces[index]) {
                     const auto native =
                         targets_.find(level->host_surface->key());
                     if (native != targets_.end() && native->second.valid &&
@@ -7121,7 +7138,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 auto revision = level ? level->revision : 1U;
                 if (level) {
                     selected_mips[index].emplace(
-                        *state.resources->texture(unit.texture), unit.rectangle);
+                        *textures[index], unit.rectangle);
                     const auto levels = selected_mips[index]->levels();
                     for (std::size_t mip = 1; mip < levels.size(); ++mip) {
                         byte_count +=
