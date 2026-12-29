@@ -92,7 +92,8 @@ public:
         AddressSpace& memory, KernelSharedState& state,
         const ProcessContext& process, std::uint32_t clock,
         std::span<const std::uint32_t> registers, std::uint32_t bits,
-        std::uint32_t reply_name, std::uint32_t receive_address)
+        std::uint32_t reply_name, std::uint32_t receive_address,
+        std::span<const std::byte> captured = {})
     {
         using namespace mach_support;
         // COPY_SEND has no net right mutation; MAKE_SEND_ONCE is consumed by
@@ -115,11 +116,11 @@ public:
             state.mach_port_set_links_by_member.contains(*reply))
             return std::nullopt;
         const auto queue = state.mach_queues.find(*reply);
-        if (queue == state.mach_queues.end() || !queue->second.empty())
+        if (queue == state.mach_queues.end() ? captured.empty() : !queue->second.empty())
             return std::nullopt;
         std::array<std::byte, 40> request;
-        const auto bytes = std::span { request }.first(registers[2]);
-        if (!memory.copy_out(registers[0], bytes))
+        const auto bytes = mach_ipc::task_rpc_bytes(memory, registers, request, captured);
+        if (bytes.empty())
             return darwin::mach_message::send_invalid_data;
         state.mach_port_objects.make_send_once(*reply);
         const auto payload = evaluate(state, clock, bytes);

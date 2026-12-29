@@ -104,6 +104,7 @@ private:
         std::uint64_t publication_sequence) const;
     [[nodiscard]] SubmissionResult submit_host_layers(UserlandHleCall& call);
     void reset_composition_targets();
+    bool activate_composition_owner();
     [[nodiscard]] bool ensure_scanout_surface();
     [[nodiscard]] std::shared_ptr<HostSurface> acquire_composition_surface();
 

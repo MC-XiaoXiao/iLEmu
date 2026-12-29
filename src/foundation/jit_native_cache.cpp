@@ -291,6 +291,9 @@ struct JitNativeCache::Impl {
     std::vector<IndexedRecord> new_records;
     std::vector<Group> groups;
     std::unordered_map<std::size_t, CachedGroup> expanded_groups;
+    // Guarded by mutex. Rehash preserves pointers and eviction clears this
+    // non-owning hint, so adjacent records never pin an extra group.
+    CachedGroup* last_group{};
     std::unordered_map<std::size_t, std::shared_ptr<Inflation>> inflating;
     std::list<std::size_t> probation, protected_groups;
     std::size_t protected_bytes{}, reserved_bytes{};
@@ -875,6 +878,7 @@ struct JitNativeCache::Impl {
                     remaining -= entry.bytes->size();
                     if (!evict) { ++it; continue; }
                     if (entry.protected_group) protected_bytes -= entry.bytes->size();
+                    if (last_group == &entry) last_group = nullptr;
                     expanded_groups.erase(oldest);
                     it = segment.erase(it);
                 }
@@ -926,7 +930,13 @@ struct JitNativeCache::Impl {
             std::unique_lock lock{mutex};
             // Only the rejection flag is mutable in the startup index.
             if (record.rejected) return {};
+            if (last_group && *last_group->position == group) {
+                // Second use still earns protection, even on a hint hit.
+                if (!interactive && !last_group->protected_group) touch_group(*last_group);
+                return last_group->bytes;
+            }
             if (const auto found = expanded_groups.find(group); found != expanded_groups.end()) {
+                last_group = &found->second;
                 touch_group(found->second);
                 return found->second.bytes;
             }
@@ -964,7 +974,8 @@ struct JitNativeCache::Impl {
                 try {
                     probation.push_back(group);
                     try {
-                        expanded_groups.emplace(group, CachedGroup{bytes, std::prev(probation.end())});
+                        last_group = &expanded_groups.emplace(group,
+                            CachedGroup{bytes, std::prev(probation.end())}).first->second;
                     } catch (...) {
                         probation.pop_back();
                         throw;
@@ -1262,6 +1273,7 @@ std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey
             if (auto hit = interactive_->lookup(key, hash)) return hit;
         }
         const auto bucket = Impl::hash_bucket(hash);
+        if (impl_->bucket_offsets[bucket] == impl_->bucket_offsets[bucket + 1]) return {};
         const auto begin = impl_->records.begin() + impl_->bucket_offsets[bucket];
         const auto end = impl_->records.begin() + impl_->bucket_offsets[bucket + 1];
         auto candidate = std::lower_bound(begin, end, hash,

@@ -38,7 +38,8 @@ public:
         AddressSpace& memory, KernelSharedState& state, const ProcessContext& process,
         std::uint32_t processor_count, std::uint64_t usable_ram,
         std::span<const std::uint32_t> registers, std::uint32_t bits,
-        std::uint32_t reply_name, std::uint32_t receive_address)
+        std::uint32_t reply_name, std::uint32_t receive_address,
+        std::span<const std::byte> captured = {})
     {
         using namespace mach_support;
         constexpr auto send_receive = darwin::mach_message::option_send |
@@ -52,7 +53,8 @@ public:
             (registers[1] & ~options) != 0U || registers[4] != reply_name ||
             (registers[2] != 24U && registers[2] != 40U))
             return std::nullopt;
-        const auto target = memory.read32(registers[0] + 8U);
+        const auto target = captured.empty() ? memory.read32(registers[0] + 8U)
+                                             : std::optional { read_little_word(captured, 8U) };
         const auto host = target ? resolve_name_with_right(
             state, process.pid, *target, xnu::ipc::Right::Send) : std::nullopt;
         const auto reply = resolve_name_with_right(
@@ -63,11 +65,11 @@ public:
             state.mach_port_set_links_by_member.contains(*reply))
             return std::nullopt;
         const auto queue = state.mach_queues.find(*reply);
-        if (queue == state.mach_queues.end() || !queue->second.empty())
+        if (queue == state.mach_queues.end() ? captured.empty() : !queue->second.empty())
             return std::nullopt;
         std::array<std::byte, 40> request;
-        const auto bytes = std::span { request }.first(registers[2]);
-        if (!memory.copy_out(registers[0], bytes))
+        const auto bytes = mach_ipc::task_rpc_bytes(memory, registers, request, captured);
+        if (bytes.empty())
             return darwin::mach_message::send_invalid_data;
         const auto result = evaluate(memory, state, processor_count, usable_ram, *host, bytes);
         const auto reply_size = 32U + static_cast<std::uint32_t>(result.payload().size_bytes());

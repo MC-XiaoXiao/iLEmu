@@ -225,8 +225,7 @@ void OpenGlesHle::program_binary(UserlandHleCall& call)
 void OpenGlesHle::register_es3_textures_uniforms(UserlandHleRegistry& registry)
 {
     const auto add = [this, &registry](
-                         std::initializer_list<const char*> symbols,
-                         UserlandHleRegistry::Handler handler) {
+                         std::initializer_list<const char*> symbols, auto handler) {
         for (auto symbol : symbols)
             registry.register_state_function("/OpenGLES.framework/OpenGLES", symbol,
                 [this, handler](UserlandHleCall& call) {

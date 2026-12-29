@@ -769,6 +769,9 @@ public:
     void set_compilation_mode(JitCompilationMode mode) noexcept
     {
         compilation_mode_ = mode;
+        artifact_key_base_.codegen_options = jit_artifact_codegen_options |
+            (mode == JitCompilationMode::Baseline ? 2U << 8U : 0U) |
+            (static_cast<std::uint64_t>(jit_compilation_block_limit(mode)) << 32U);
     }
     [[nodiscard]] JitCompilationMode compilation_mode() const noexcept
     {
@@ -803,6 +806,19 @@ public:
         , artifact_store_ { std::move(artifact_store) }
         , native_preimport_tracker_ { std::move(native_preimport_tracker) }
     {
+        fixed_artifact_model_ = artifact_store_ && cpu_model_.compilation_identity();
+        if (fixed_artifact_model_) {
+            artifact_key_base_.architecture = cpu_model_.architecture_version();
+            artifact_key_base_.cpu_model = jit_artifact_cpu_model(cpu_model_);
+            artifact_key_base_.guest_ticks_per_second = cpu_model_.ticks_per_second();
+        }
+        artifact_key_base_.timing_model_version = 1U;
+        artifact_key_base_.hle_abi_version = jit_artifact_hle_abi_version;
+        artifact_key_base_.backend_abi_version = jit_artifact_backend_abi_version;
+        artifact_key_base_.dynarmic_build_fingerprint = jit_artifact_dynarmic_build_fingerprint;
+        artifact_key_base_.host_isa = jit_artifact_host_isa();
+        artifact_key_base_.host_feature_mask = jit_artifact_host_feature_mask();
+        artifact_key_base_.artifact_format_version = jit_artifact_format_version;
     }
 
     // Established after lease activation and unwound before lease teardown,
@@ -932,9 +948,6 @@ public:
             const auto key = make_artifact_key(location_descriptor, ArtifactKeyUse::NativeLookup);
             if (!key)
                 return miss();
-            if (!native_template_lookup_receipt_)
-                native_template_lookup_receipt_ =
-                    std::make_shared<JitArtifactLookupToken>();
             bool admit_native_pack = true;
 #if defined(__aarch64__) || defined(_M_ARM64)
             if (bound_immutable_cache && DescriptorEligible(location_descriptor) &&
@@ -1529,11 +1542,19 @@ private:
             const auto page = artifact.key.guest_pc & ~(AddressSpace::page_size - 1U);
             // Revalidate the entire live page; a key lookup is not proof of
             // current residency, permissions, COW state or mapping identity.
-            const auto current = executable_backing_identity(
-                page, AddressSpace::page_size, ExecutableBackingResidency::Resident);
-            if (!current || current->content != artifact.key.content_identity ||
-                current->layout != artifact.key.layout_identity)
-                return false;
+            if (immutable_code_page_ && immutable_code_page_->identity &&
+                immutable_code_page_->covers_identity(memory_, page, AddressSpace::page_size)) {
+                const auto& current = *immutable_code_page_->identity;
+                if (current.content != artifact.key.content_identity ||
+                    current.layout != artifact.key.layout_identity)
+                    return false;
+            } else {
+                const auto current = executable_backing_identity(
+                    page, AddressSpace::page_size, ExecutableBackingResidency::Resident);
+                if (!current || current->content != artifact.key.content_identity ||
+                    current->layout != artifact.key.layout_identity)
+                    return false;
+            }
         } else if (artifact.data.code_dependencies.empty()) {
             return false;
         }
@@ -2348,31 +2369,19 @@ private:
             if (!backing)
                 return std::nullopt;
 
-            JitArtifactKey key;
+            // The effective mapping (including slide) is in layout_identity.
+            auto key = artifact_key_base_;
+            if (!fixed_artifact_model_) {
+                // Custom models may change their timing between translations.
+                key.architecture = cpu_model_.architecture_version();
+                key.cpu_model = jit_artifact_cpu_model(cpu_model_);
+                key.guest_ticks_per_second = cpu_model_.ticks_per_second();
+            }
             key.content_identity = backing->content;
             key.layout_identity = backing->layout;
             key.guest_pc = pc;
             key.thumb = ((location_descriptor >> 32U) & 1U) != 0;
             key.location_descriptor = location_descriptor;
-            key.architecture = cpu_model_.architecture_version();
-            key.cpu_model = jit_artifact_cpu_model(cpu_model_);
-            key.timing_model_version = 1U;
-            key.guest_ticks_per_second = cpu_model_.ticks_per_second();
-            // The effective Guest mapping is already part of layout_identity;
-            // no Mach-O slide is available at this generic CPU boundary.
-            key.image_slide = 0U;
-            key.hle_abi_version = jit_artifact_hle_abi_version;
-            key.backend_abi_version = jit_artifact_backend_abi_version;
-            key.dynarmic_build_fingerprint =
-                jit_artifact_dynarmic_build_fingerprint;
-            // Block boundaries are part of the code-generation identity.
-            key.codegen_options = jit_artifact_codegen_options |
-                (compilation_mode_ == JitCompilationMode::Baseline ? 2U << 8U : 0U) |
-                (static_cast<std::uint64_t>(
-                     jit_compilation_block_limit(compilation_mode_)) << 32U);
-            key.host_isa = jit_artifact_host_isa();
-            key.host_feature_mask = jit_artifact_host_feature_mask();
-            key.artifact_format_version = jit_artifact_format_version;
             return key;
         } catch (...) {
             return std::nullopt;
@@ -2570,6 +2579,8 @@ private:
     }
 
     JitCompilationMode compilation_mode_ { JitCompilationMode::Optimized };
+    JitArtifactKey artifact_key_base_;
+    bool fixed_artifact_model_ {};
     AddressSpace& memory_;
     ExecutionContext* const execution_context_;
     const AddressSpace::ExecutionMemoryContext* memory_context_ { };
@@ -2596,7 +2607,12 @@ private:
 #if defined(__aarch64__) || defined(_M_ARM64)
     std::uint64_t native_template_vm_generation_{};
 #endif
-    std::shared_ptr<JitArtifactLookupToken> native_template_lookup_receipt_;
+    // Only this executor consumes the synchronous lookup/completion pair.
+    // An alias with no owning control block keeps the public receipt API
+    // without a heap allocation or shared reference traffic on each hit.
+    JitArtifactLookupToken native_receipt_storage_;
+    const std::shared_ptr<JitArtifactLookupToken> native_template_lookup_receipt_ {
+        std::shared_ptr<void> {}, &native_receipt_storage_ };
     std::chrono::steady_clock::time_point native_template_import_started_;
     std::optional<std::uint64_t> portable_generation_location_;
     bool portable_generation_published_ { };
@@ -4139,9 +4155,13 @@ private:
     }
 
 public:
-    void prepare()
+    void prepare(const std::function<bool()>& cancelled)
     {
         const std::lock_guard lock { execution_mutex_ };
+        // A queued warmup may outlive the image it was scheduled for. Avoid
+        // building a slab and its backend prelude for a retired image.
+        if (cancelled && cancelled())
+            return;
         memory_.synchronize_shared_write_tracking();
         ensure_jit();
     }
@@ -4352,7 +4372,7 @@ public:
             return;
         }
         if (!executors_.empty())
-            executors_.front()->prepare();
+            executors_.front()->prepare(cancelled);
     }
 
     [[nodiscard]] std::size_t precompile_lane_count() const noexcept

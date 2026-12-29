@@ -2517,11 +2517,6 @@ JitArtifactStore::JitArtifactStore(
 #if defined(__ANDROID__)
     const auto native_session_container = persistence_path_;
 #endif
-    // Runtime template misses probe this table while holding the store mutex.
-    // Shorter chains reduce random key/record loads across the shared hot set.
-    artifacts_.max_load_factor(0.5F);
-    artifacts_.reserve(4096U);
-    boot_lru_begin_ = lru_.end();
     bool persistence_ready = false;
     if (!persistence_path_.empty() && limits_.persistence_enabled) {
         persistence_path_ = current_snapshot_path(persistence_path_);
@@ -2604,8 +2599,8 @@ JitArtifactStore::~JitArtifactStore()
     if (native_session_pool_) {
         const std::lock_guard lock { mutex_ };
         if (native_session_pool_->capturing()) {
-            for (const auto& [key, record] : artifacts_)
-                native_session_pool_->offer(record.artifact, key.hash());
+            for (auto* slot = artifacts_.front(); slot; slot = artifacts_.next(slot))
+                native_session_pool_->offer(slot->second.artifact, slot->first.hash());
         }
         native_session_pool_->finish();
     }
@@ -2644,7 +2639,13 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
     };
     constexpr unsigned maximum_record_attempts = 3U;
     using Provenance = JitArtifactLookupProvenance;
-    const auto make_lookup = [this, &receipt](
+    const auto lookup_token = [&receipt] {
+        if (!receipt)
+            return std::make_shared<JitArtifactLookupToken>();
+        receipt->state.store(0U, std::memory_order_relaxed);
+        return receipt;
+    };
+    const auto make_lookup = [this, &lookup_token](
                                  std::shared_ptr<const BlockArtifact> artifact,
                                  Provenance source,
                                  bool transient_failure = false) {
@@ -2656,7 +2657,7 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
         result.provenance = source;
         switch (result.provenance) {
         case Provenance::MemoryPublished:
-            memory_published_lookups_.fetch_add(1, std::memory_order_release);
+            other_memory_hits_.fetch_add(1, std::memory_order_release);
             break;
         case Provenance::NativePack:
             native_pack_lookups_.fetch_add(1, std::memory_order_release);
@@ -2668,18 +2669,48 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
             ++stats_.disk_prefetched_lookups;
             break;
         }
-        if (receipt) {
-            receipt->state.store(0U, std::memory_order_relaxed);
-            result.token = receipt;
-        } else {
-            result.token = std::make_shared<JitArtifactLookupToken>();
-        }
+        result.token = lookup_token();
         return result;
     };
     const auto provenance = [](bool disk_hit, bool prefetched) {
         if (!disk_hit)
             return Provenance::MemoryPublished;
         return prefetched ? Provenance::DiskPrefetched : Provenance::DiskDemand;
+    };
+    // A RAM miss needs no exclusive store access unless we must promote
+    // retention or actually admit a decoded template. Both cache owners are
+    // fixed for the store lifetime. Never hold the store lock across pack I/O.
+    const auto lookup_native = [&](auto& lock) -> JitArtifactLookup {
+#if defined(__ANDROID__)
+        if (native_session_pool_) {
+            if (auto artifact = native_session_pool_->lookup(key, resident_key.hash())) {
+                return make_lookup(std::move(artifact), Provenance::MemoryPublished);
+            }
+        }
+#endif
+        if (native_persistent_cache_) {
+            lock.unlock();
+            auto artifact = native_persistent_cache_->lookup(key, resident_key.hash());
+            if (artifact) {
+                const std::unique_lock admission { mutex_ };
+                if (const auto resident = promote_retention_locked(resident_key, retention);
+                    resident != artifacts_.end()) {
+                    touch_locked(resident);
+                    return make_lookup(resident->second.artifact, Provenance::MemoryPublished);
+                }
+                if (!admit_native_pack_to_resident) {
+                    auto result = make_lookup(std::move(artifact), Provenance::NativePack);
+                    result.transient_native_pack = true;
+                    return result;
+                }
+                if (const auto bytes = serialized_artifact_bytes(artifact->data))
+                    insert_absent_locked(artifact, resident_key.hash(), *bytes,
+                        disk_artifacts_.end(), false, false, retention);
+                return make_lookup(std::move(artifact), Provenance::NativePack);
+            }
+        }
+        misses_.fetch_add(1, std::memory_order_relaxed);
+        return {};
     };
     {
         std::shared_lock lock { mutex_ };
@@ -2690,22 +2721,21 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
                 const std::atomic_ref recent { entry.recently_used };
                 if (!recent.load(std::memory_order_relaxed))
                     recent.store(true, std::memory_order_relaxed);
-                lookups_.fetch_add(1, std::memory_order_release);
-                memory_hits_.fetch_add(1, std::memory_order_release);
-                return make_lookup(entry.artifact, Provenance::MemoryPublished);
+                resident_hits_.fetch_add(1, std::memory_order_release);
+                return { entry.artifact, Provenance::MemoryPublished, lookup_token() };
             }
         } else if (resident == artifacts_.end() && !allow_disk_payload &&
-            !native_persistent_cache_ &&
-#if defined(__ANDROID__)
-            !native_session_pool_ &&
-#endif
-            (pending_writebacks_.empty() || !pending_writebacks_.contains(resident_key)) &&
-            // A memory-only boot lookup can still promote an on-disk record.
-            (retention != JitArtifactRetention::BootWorkingSet || disk_artifacts_.empty() ||
-                !disk_artifacts_.contains(resident_key))) {
-            lookups_.fetch_add(1, std::memory_order_release);
-            misses_.fetch_add(1, std::memory_order_relaxed);
-            return {};
+            (retention != JitArtifactRetention::BootWorkingSet ||
+                ((disk_artifacts_.empty() || !disk_artifacts_.contains(resident_key)) &&
+                 (pending_writebacks_.empty() || !pending_writebacks_.contains(resident_key))))) {
+            other_lookups_.fetch_add(1, std::memory_order_release);
+            if (retention != JitArtifactRetention::BootWorkingSet && !pending_writebacks_.empty()) {
+                if (const auto pending = pending_writebacks_.find(resident_key);
+                    pending != pending_writebacks_.end()) {
+                    return make_lookup(pending->second.artifact, Provenance::MemoryPublished);
+                }
+            }
+            return lookup_native(lock);
         }
     }
     DiskArtifactRecord record;
@@ -2713,14 +2743,12 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
     std::shared_ptr<DiskReadFlight> flight;
     {
         std::unique_lock lock { mutex_ };
-        lookups_.fetch_add(1, std::memory_order_release);
+        other_lookups_.fetch_add(1, std::memory_order_release);
         if (auto artifact = promote_retention_locked(resident_key, retention);
             artifact != artifacts_.end()) {
             const auto disk_hit = artifact->second.loaded_from_disk;
             if (disk_hit) {
                 record_disk_hit();
-            } else {
-                memory_hits_.fetch_add(1, std::memory_order_release);
             }
             touch_locked(artifact);
             return make_lookup(artifact->second.artifact,
@@ -2728,55 +2756,10 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
         }
         if (const auto pending = pending_writebacks_.find(resident_key);
             pending != pending_writebacks_.end()) {
-            memory_hits_.fetch_add(1, std::memory_order_release);
             return make_lookup(pending->second.artifact, Provenance::MemoryPublished);
         }
-#if defined(__ANDROID__)
-        if (!allow_disk_payload && native_session_pool_) {
-            if (auto artifact = native_session_pool_->lookup(key, resident_key.hash())) {
-                memory_hits_.fetch_add(1, std::memory_order_release);
-                return make_lookup(std::move(artifact), Provenance::MemoryPublished);
-            }
-        }
-#endif
-        if (!allow_disk_payload && native_persistent_cache_) {
-            // Read, authenticate and decode cold groups outside the store
-            // lock. The caller still validates every live
-            // Guest dependency before importing the returned native template.
-            const auto cache = native_persistent_cache_;
-            lock.unlock();
-            auto artifact = cache->lookup(key, resident_key.hash());
-            if (artifact) {
-                lock.lock();
-                if (const auto resident = promote_retention_locked(resident_key, retention);
-                    resident != artifacts_.end()) {
-                    memory_hits_.fetch_add(1, std::memory_order_release);
-                    touch_locked(resident);
-                    return make_lookup(resident->second.artifact, Provenance::MemoryPublished);
-                }
-                if (!admit_native_pack_to_resident) {
-                    auto result = make_lookup(std::move(artifact), Provenance::NativePack);
-                    result.transient_native_pack = true;
-                    return result;
-                }
-                const auto bytes = serialized_artifact_bytes(artifact->data);
-                if (bytes) {
-                    const auto resident = insert_absent_locked(artifact,
-                        resident_key.hash(), *bytes, disk_artifacts_.end(),
-                        false, false, retention);
-                    if (resident != artifacts_.end())
-                        artifact = resident->second.artifact;
-                }
-                return make_lookup(std::move(artifact), Provenance::NativePack);
-            }
-        }
-        // Guest execution may opt into memory/hotset-only admission. Do not
-        // probe the disk index or wait on a disk flight on that path; a later
-        // background pass can perform the full lookup outside the CPU slice.
-        if (!allow_disk_payload) {
-            misses_.fetch_add(1, std::memory_order_relaxed);
-            return { };
-        }
+        if (!allow_disk_payload)
+            return lookup_native(lock);
         const auto disk_artifact = disk_artifacts_.find(resident_key);
         if (disk_artifact == disk_artifacts_.end() ||
             disk_artifact->second.serialized_bytes >
@@ -2799,8 +2782,6 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
             }
             if (flight->disk_hit) {
                 record_disk_hit();
-            } else {
-                memory_hits_.fetch_add(1, std::memory_order_release);
             }
             bool prefetched = false;
             if (auto resident = promote_retention_locked(resident_key, retention);
@@ -2865,8 +2846,6 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
                 const auto disk_hit = artifact->second.loaded_from_disk;
                 if (disk_hit) {
                     record_disk_hit();
-                } else {
-                    memory_hits_.fetch_add(1, std::memory_order_release);
                 }
                 touch_locked(artifact);
                 return finish_locked(lock, artifact->second.artifact, disk_hit,
@@ -2874,7 +2853,6 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
             }
             if (const auto pending = pending_writebacks_.find(resident_key);
                 pending != pending_writebacks_.end()) {
-                memory_hits_.fetch_add(1, std::memory_order_release);
                 return finish_locked(lock, pending->second.artifact, false);
             }
             const auto current = disk_artifacts_.find(resident_key);
@@ -3031,31 +3009,120 @@ std::shared_ptr<const BlockArtifact> JitArtifactStore::find(
     return lookup(key, retention).artifact;
 }
 
-bool JitArtifactStore::lru_entry_already_hot(const ArtifactRecord& record) const
+JitArtifactStore::ArtifactMap::ArtifactMap()
+    : buckets_(8192U, none)
+{
+    slots_.reserve(buckets_.size() / 2U);
+}
+
+void JitArtifactStore::ArtifactMap::unlink(iterator entry) noexcept
+{
+    const auto older = entry->older;
+    const auto newer = entry->newer;
+    if (older == none)
+        oldest_ = newer;
+    else
+        slots_[older].newer = newer;
+    if (newer == none)
+        newest_ = older;
+    else
+        slots_[newer].older = older;
+    if (first_boot_ == index(entry))
+        first_boot_ = newer;
+}
+
+void JitArtifactStore::ArtifactMap::append(iterator entry) noexcept
+{
+    const auto id = index(entry);
+    const auto after = entry->second.boot_working_set ? none : first_boot_;
+    const auto before = after == none ? newest_ : slots_[after].older;
+    entry->older = before;
+    entry->newer = after;
+    if (before == none)
+        oldest_ = id;
+    else
+        slots_[before].newer = id;
+    if (after == none)
+        newest_ = id;
+    else
+        slots_[after].older = id;
+    if (entry->second.boot_working_set && first_boot_ == none)
+        first_boot_ = id;
+}
+
+JitArtifactStore::ArtifactMap::iterator
+JitArtifactStore::ArtifactMap::insert_absent(ResidentKey key, ArtifactRecord record)
+{
+    if (size_ == buckets_.size() / 2U) {
+        // At growth there are no free slots. Rebuild only the hash chains,
+        // retaining recency, credits and the normal/boot boundary verbatim.
+        if (size_ >= none / 2U)
+            throw std::bad_alloc {};
+        std::vector<Index> expanded(buckets_.size() * 2U, none);
+        slots_.reserve(buckets_.size());
+        buckets_.swap(expanded);
+        for (Index id = 0; id < size_; ++id) {
+            auto& slot = slots_[id];
+            slot.chain = std::exchange(bucket(slot.first.hash()), id);
+        }
+    }
+    Index id;
+    if (free_ == none) {
+        id = static_cast<Index>(slots_.size());
+        slots_.push_back(Entry { key, std::move(record) });
+    } else {
+        id = free_;
+        free_ = slots_[id].chain;
+        slots_[id] = Entry { key, std::move(record) };
+    }
+    auto& slot = slots_[id];
+    slot.chain = std::exchange(bucket(key.hash()), id);
+    append(&slot);
+    ++size_;
+    return &slot;
+}
+
+void JitArtifactStore::ArtifactMap::erase(iterator entry) noexcept
+{
+    // Unlink by slot identity. No key hash or equality probe on eviction.
+    const auto id = index(entry);
+    auto* link = &bucket(entry->first.hash());
+    while (*link != id)
+        link = &slots_[*link].chain;
+    *link = entry->chain;
+    unlink(entry);
+    entry->second.artifact.reset();
+    entry->chain = std::exchange(free_, id);
+    --size_;
+}
+
+void JitArtifactStore::ArtifactMap::touch(iterator entry) noexcept
 {
     // The two newest entries in each partition are already hot.
-    const auto end = record.boot_working_set ? lru_.end() : boot_lru_begin_;
-    const auto successor = std::next(record.lru_position);
-    return successor == end || std::next(successor) == end;
+    const auto end = entry->second.boot_working_set ? none : first_boot_;
+    if (entry->newer != end && slots_[entry->newer].newer != end)
+        rotate(entry);
+}
+
+bool JitArtifactStore::ArtifactMap::rotate(iterator entry) noexcept
+{
+    if (entry->newer == (entry->second.boot_working_set ? none : first_boot_))
+        return false;
+    unlink(entry);
+    append(entry);
+    return true;
+}
+
+void JitArtifactStore::ArtifactMap::promote(iterator entry) noexcept
+{
+    unlink(entry);
+    entry->second.boot_working_set = true;
+    append(entry);
 }
 
 void JitArtifactStore::touch_locked(ArtifactMap::iterator iterator) const
 {
-    if (lru_entry_already_hot(iterator->second))
-        return;
-    const auto position = iterator->second.lru_position;
-    if (iterator->second.boot_working_set) {
-        const bool was_first_boot = position == boot_lru_begin_;
-        const auto next = std::next(position);
-        lru_.splice(lru_.end(), lru_, position);
-        iterator.value().lru_position = std::prev(lru_.end());
-        if (was_first_boot) {
-            boot_lru_begin_ =
-                next == lru_.end() ? iterator->second.lru_position : next;
-        }
-    } else {
-        lru_.splice(boot_lru_begin_, lru_, position);
-    }
+    artifacts_.touch(iterator);
 }
 
 std::uint64_t JitArtifactStore::next_disk_generation_locked() const noexcept
@@ -3094,7 +3161,7 @@ void JitArtifactStore::note_artifact_consumed_locked(
                 lookup.artifact->data.translation_nanoseconds);
     }
     if (resident != artifacts_.end()) {
-        increment_benefit(resident.value());
+        increment_benefit(resident->second);
     }
     if (pending != pending_writebacks_.end()) {
         increment_benefit(pending->second);
@@ -3124,13 +3191,13 @@ void JitArtifactStore::note_artifact_consumed_locked(
                 std::numeric_limits<std::uint64_t>::max()) {
                 ++stats_.prefetched_useful;
             }
-            resident.value().startup_prefetch_used = true;
-            resident.value().loaded_from_disk = false;
+            resident->second.startup_prefetch_used = true;
+            resident->second.loaded_from_disk = false;
         }
     }
     if (resident != artifacts_.end() &&
         resident->second.artifact == lookup.artifact) {
-        resident.value().loaded_from_disk = false;
+        resident->second.loaded_from_disk = false;
     }
 }
 
@@ -3210,7 +3277,7 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::promote_retention_lock
         if (!resident->second.boot_working_set &&
             !resident->second.artifact->data.native_only()) {
             promote_resident_retention_locked(resident);
-            resident.value().benefit_generation = generation();
+            resident->second.benefit_generation = generation();
             changed = true;
         }
     }
@@ -3224,7 +3291,7 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::promote_retention_lock
         }
     }
     if (resident != artifacts_.end())
-        resident.value().retention_checked = true;
+        resident->second.retention_checked = true;
     if (changed)
         mark_hotset_dirty_locked();
     return resident;
@@ -3236,21 +3303,11 @@ void JitArtifactStore::promote_resident_retention_locked(
     if (iterator->second.boot_working_set ||
         iterator->second.artifact->data.native_only())
         return;
-    const bool had_boot_records = boot_lru_begin_ != lru_.end();
-    lru_.splice(lru_.end(), lru_, iterator->second.lru_position);
-    iterator.value().lru_position = std::prev(lru_.end());
-    iterator.value().boot_working_set = true;
-    if (!had_boot_records) {
-        boot_lru_begin_ = iterator->second.lru_position;
-    }
+    artifacts_.promote(iterator);
 }
 
 void JitArtifactStore::erase_resident_locked(ArtifactMap::iterator iterator) const
 {
-    const auto position = iterator->second.lru_position;
-    if (position == boot_lru_begin_)
-        boot_lru_begin_ = std::next(position);
-    lru_.erase(position);
     resident_bytes_ -= iterator->second.resident_bytes;
     artifacts_.erase(iterator);
 }
@@ -3261,47 +3318,26 @@ void JitArtifactStore::evict_until_fit_locked(std::size_t required_bytes) const
         return;
     // A successful native import earns one extra turn after the lookup
     // credit. Bound each admission even when imports keep renewing credits.
-    auto rotations = std::min<std::size_t>(lru_.size(), 16U);
-    while (resident_bytes_ >
-               limits_.resident_bytes -
-                   std::min(limits_.resident_bytes, required_bytes) &&
-           !lru_.empty()) {
-        const auto victim = lru_.begin();
-        const auto iterator = artifacts_.find(*victim);
-        if (rotations && iterator != artifacts_.end()) {
-            if (std::atomic_ref { iterator.value().recently_used }.exchange(
-                    false, std::memory_order_relaxed) ||
-                iterator->second.artifact->native_reused.exchange(false, std::memory_order_relaxed)) {
-                --rotations;
-                // Rotate only within the victim's retention partition.
-                if (victim == boot_lru_begin_) {
-                    if (std::next(victim) != lru_.end()) {
-                        boot_lru_begin_ = std::next(victim);
-                        lru_.splice(lru_.end(), lru_, victim);
-                        continue;
-                    }
-                } else if (std::next(victim) != boot_lru_begin_) {
-                    lru_.splice(boot_lru_begin_, lru_, victim);
-                    continue;
-                }
-            }
+    auto rotations = std::min<std::size_t>(artifacts_.size(), 16U);
+    const auto target = limits_.resident_bytes - std::min(limits_.resident_bytes, required_bytes);
+    while (resident_bytes_ > target) {
+        auto* victim = artifacts_.front();
+        auto& record = victim->second;
+        // The exclusive lock excludes shared lookup's atomic_ref users.
+        // Short-circuit so the native credit survives a lookup rotation.
+        if (rotations && (std::exchange(record.recently_used, false) ||
+                record.artifact->native_reused.exchange(false, std::memory_order_relaxed))) {
+            --rotations;
+            if (artifacts_.rotate(victim))
+                continue;
         }
-        if (victim == boot_lru_begin_) {
-            boot_lru_begin_ = std::next(victim);
-        }
-        lru_.erase(victim);
-        if (lru_.empty())
-            boot_lru_begin_ = lru_.end();
-        if (iterator == artifacts_.end())
-            continue;
-        resident_bytes_ -= iterator->second.resident_bytes;
         ++stats_.evictions;
         ++stats_.payload_evictions;
 #if defined(__ANDROID__)
         if (native_session_pool_)
-            native_session_pool_->offer(iterator->second.artifact, iterator->first.hash());
+            native_session_pool_->offer(record.artifact, victim->first.hash());
 #endif
-        artifacts_.erase(iterator);
+        erase_resident_locked(victim);
     }
 }
 
@@ -3317,10 +3353,8 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::insert_absent_locked(
     const bool native_only = artifact->data.native_only();
     if (native_only)
         retention = JitArtifactRetention::Normal;
-    // Both map and recency keys retain their full hash. Reuse it during growth,
-    // eviction and second-chance rotation instead of hashing the immutable key
-    // again. Include both additional hash words and the extra bucket space
-    // from the half-full resident table in the byte budget.
+    // Keep the existing per-entry budget charge for the cached hash,
+    // recency links and spare bucket capacity across storage formats.
     auto resident_bytes = serialized_bytes +
         2U * (sizeof(ResidentKey) - sizeof(const JitArtifactKey*)) +
         2U * sizeof(void*);
@@ -3361,27 +3395,15 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::insert_absent_locked(
             : (membership_added ? next_benefit_generation_locked() : 0U);
     const auto benefit_hits =
         disk != disk_artifacts_.end() ? disk->second.benefit_hits : 0U;
-    const bool had_boot_records = boot_lru_begin_ != lru_.end();
     const ResidentKey resident_key { key_pointer, key_hash };
     // Pack admission can pass end() without probing the portable index.
     const bool retention_checked = retention == JitArtifactRetention::BootWorkingSet ||
         (native_only && (disk_artifacts_.empty() || !disk_artifacts_.contains(resident_key)) &&
             (pending_writebacks_.empty() || !pending_writebacks_.contains(resident_key)));
-    const auto lru_position = boot_working_set
-                                  ? lru_.insert(lru_.end(), resident_key)
-                                  : lru_.insert(boot_lru_begin_, resident_key);
-    auto iterator = artifacts_.end();
-    try {
-        iterator = artifacts_.try_emplace(resident_key,
-            ArtifactRecord { std::move(artifact), resident_bytes, lru_position,
-                loaded_from_disk, startup_prefetched, false, benefit_generation,
-                benefit_hits, boot_working_set, retention_checked }).first;
-    } catch (const std::bad_alloc&) {
-        lru_.erase(lru_position);
-        throw;
-    }
-    if (boot_working_set && !had_boot_records)
-        boot_lru_begin_ = lru_position;
+    auto* iterator = artifacts_.insert_absent(resident_key,
+        ArtifactRecord { std::move(artifact), loaded_from_disk, startup_prefetched, false,
+            boot_working_set, retention_checked, false, resident_bytes, benefit_generation,
+            benefit_hits });
     resident_bytes_ += resident_bytes;
     if (loaded_from_disk)
         ++stats_.disk_loaded_entries;
@@ -3420,7 +3442,7 @@ bool JitArtifactStore::enqueue_absent_writeback_locked(
     if (boot_working_set) {
         mark_hotset_dirty_locked();
     } else if (const auto resident = artifacts_.find(artifact->key); resident != artifacts_.end()) {
-        resident.value().retention_checked = false;
+        resident->second.retention_checked = false;
     }
     ++stats_.writeback_enqueued;
     if (!artifact->data.normalized_ir.empty())
@@ -3498,17 +3520,16 @@ std::shared_ptr<const BlockArtifact> JitArtifactStore::publish(
             inserted = insert_absent_locked(artifact, resident_key.hash(),
                 *artifact_bytes, disk, false, false, retention);
         }
-        result = inserted != artifacts_.end()
-                     ? inserted->second.artifact
-                     : (notify_writeback ? artifact : nullptr);
-        if (result) {
+        const bool published = inserted != artifacts_.end() || notify_writeback;
+        if (published)
             publication_generation_.fetch_add(1, std::memory_order_release);
-        }
         // Interactive demand has a separately bounded queue. A pinned
         // resident LRU or suppressed portable writer must not veto it.
         if (native_persistent_cache_ && artifact->data.native_only() &&
-            (result || retention != JitArtifactRetention::Background))
-            native_offer = std::move(artifact);
+            (published || retention != JitArtifactRetention::Background))
+            native_offer = artifact;
+        if (published)
+            result = std::move(artifact);
     }
     if (notify_writeback)
         writeback_condition_.notify_one();
@@ -3532,9 +3553,11 @@ bool JitArtifactStore::empty() const
 std::size_t JitArtifactStore::size() const
 {
     const std::lock_guard lock { mutex_ };
+    if (disk_artifacts_.empty() && pending_writebacks_.empty())
+        return artifacts_.size();
     std::size_t result = disk_artifacts_.size();
-    for (const auto& artifact : artifacts_) {
-        if (disk_artifacts_.find(*artifact.first) == disk_artifacts_.end()) {
+    for (auto* slot = artifacts_.front(); slot; slot = artifacts_.next(slot)) {
+        if (!disk_artifacts_.contains(slot->first)) {
             ++result;
         }
     }
@@ -3555,10 +3578,11 @@ JitArtifactStoreStats JitArtifactStore::stats() const
     {
         const std::lock_guard lock { mutex_ };
         result = stats_;
-        result.lookups = lookups_.load(std::memory_order_acquire);
+        const auto resident_hits = resident_hits_.load(std::memory_order_acquire);
+        result.lookups = resident_hits + other_lookups_.load(std::memory_order_acquire);
         result.misses = misses_.load(std::memory_order_relaxed);
-        result.memory_hits = memory_hits_.load(std::memory_order_acquire);
-        result.memory_published_lookups = memory_published_lookups_.load(std::memory_order_acquire);
+        result.memory_hits = resident_hits + other_memory_hits_.load(std::memory_order_acquire);
+        result.memory_published_lookups = result.memory_hits;
         result.native_pack_lookups = native_pack_lookups_.load(std::memory_order_acquire);
         // Each completion publishes its validation before its outcome.
         result.native_imported = native_imported_.load(std::memory_order_acquire);
@@ -3580,8 +3604,8 @@ JitArtifactStoreStats JitArtifactStore::stats() const
                 ++result.boot_working_set_artifacts;
             }
         }
-        for (const auto& [key, record] : artifacts_) {
-            if (record.boot_working_set && !disk_artifacts_.contains(*key)) {
+        for (auto* slot = artifacts_.front(); slot; slot = artifacts_.next(slot)) {
+            if (slot->second.boot_working_set && !disk_artifacts_.contains(slot->first)) {
                 ++result.boot_working_set_artifacts;
             }
         }
@@ -3923,23 +3947,22 @@ bool JitArtifactStore::trim_resident_bytes(
         return false;
     if (!trim.target) {
         trim.target = resident_bytes_ / 2U;
-        trim.probes_left = lru_.size();
+        trim.probes_left = artifacts_.size();
     }
     const auto before = trim.reclaimed;
-    while (trim.probes_left && lru_.begin() != boot_lru_begin_ &&
-        resident_bytes_ > *trim.target) {
+    while (trim.probes_left && resident_bytes_ > *trim.target) {
+        auto* artifact = artifacts_.front();
+        if (artifact->second.boot_working_set)
+            break;
         // A single indivisible record can exceed the byte or time allowance.
         if (trim.reclaimed - before >= 512U * 1024U ||
             Clock::now() >= deadline || (yield && yield()))
             return false;
         --trim.probes_left;
-        const auto front = lru_.begin();
-        const auto artifact = artifacts_.find(*front);
-        if (artifact == artifacts_.end() ||
-            artifact->second.artifact.use_count() != 1U) {
+        if (artifact->second.artifact.use_count() != 1U) {
             // Avoid revisiting a pinned prefix on every slice. Never keep
             // iterators across unlocks or move a record into the boot set.
-            lru_.splice(boot_lru_begin_, lru_, front);
+            artifacts_.rotate(artifact);
             continue;
         }
         trim.reclaimed += artifact->second.resident_bytes;
@@ -4340,7 +4363,7 @@ void JitArtifactStore::merge_disk_record_locked(
         pending != pending_writebacks_.end())
         merge_benefit(pending->second);
     if (!record.boot_working_set && resident != artifacts_.end())
-        resident.value().retention_checked = false;
+        resident->second.retention_checked = false;
     record.generation = next_disk_generation_locked();
     const auto [disk, inserted] = disk_artifacts_.insert_or_assign(key, record);
     if (inserted) {
@@ -4760,7 +4783,7 @@ bool JitArtifactStore::load_coordinated(
                 (pending != pending_writebacks_.end() &&
                     pending->second.boot_working_set);
             if (!entry.second.boot_working_set && resident != artifacts_.end())
-                resident.value().retention_checked = false;
+                resident->second.retention_checked = false;
         }
         for (auto& entry : loaded_index) {
             entry.second.generation = next_disk_generation_locked();
@@ -4885,12 +4908,9 @@ JitArtifactStore::AppendResult JitArtifactStore::append_new_artifacts(
 
             new_artifacts.reserve(
                 artifacts_.size() + pending_writebacks_.size());
-            for (const auto& key : lru_) {
-                if (disk_artifacts_.contains(key))
-                    continue;
-                const auto resident = artifacts_.find(key);
-                if (!resident->second.artifact->data.native_only())
-                    new_artifacts.push_back(resident->second.artifact);
+            for (auto* slot = artifacts_.front(); slot; slot = artifacts_.next(slot)) {
+                if (!slot->second.artifact->data.native_only() && !disk_artifacts_.contains(slot->first))
+                    new_artifacts.push_back(slot->second.artifact);
             }
             // Persisted writebacks were retired above. Prefer a portable
             // resident payload when both queues contain the same key.
@@ -5169,14 +5189,12 @@ bool JitArtifactStore::save_full(const std::filesystem::path& path,
                 append_disk_entry(entry.first);
             }
             const auto append_resident_entry = [&entries, &emitted, this](
-                                                   const JitArtifactKey& key) {
-                const auto transient = artifacts_.find(key);
-                if (transient != artifacts_.end() &&
-                    transient->second.artifact->data.native_only())
+                                                   const JitArtifactKey& key,
+                                                   ArtifactMap::iterator resident) {
+                if (resident != artifacts_.end() && resident->second.artifact->data.native_only())
                     return;
                 if (!emitted.insert(&key).second)
                     return;
-                const auto resident = artifacts_.find(key);
                 if (resident != artifacts_.end()) {
                     DiskArtifactRecord record;
                     record.benefit_generation =
@@ -5202,25 +5220,20 @@ bool JitArtifactStore::save_full(const std::filesystem::path& path,
                             record.boot_working_set });
                 }
             };
-            for (const auto& key : lru_) {
+            for (auto* slot = artifacts_.front(); slot; slot = artifacts_.next(slot)) {
                 if (snapshot_cancelled())
                     return false;
-                append_resident_entry(*key);
-            }
-            for (const auto& entry : artifacts_) {
-                if (snapshot_cancelled())
-                    return false;
-                append_resident_entry(*entry.first);
+                append_resident_entry(*slot->first, slot);
             }
             for (const auto* key : writeback_order_) {
                 if (snapshot_cancelled())
                     return false;
-                append_resident_entry(*key);
+                append_resident_entry(*key, artifacts_.find(key));
             }
             for (const auto& entry : pending_writebacks_) {
                 if (snapshot_cancelled())
                     return false;
-                append_resident_entry(*entry.first);
+                append_resident_entry(*entry.first, artifacts_.find(entry.first));
             }
             for (auto& entry : entries) {
                 if (snapshot_cancelled())
@@ -5794,7 +5807,7 @@ bool JitArtifactStore::save_full(const std::filesystem::path& path,
                     (pending != pending_writebacks_.end() &&
                         pending->second.boot_working_set);
                 if (!entry.second.boot_working_set && resident != artifacts_.end())
-                    resident.value().retention_checked = false;
+                    resident->second.retention_checked = false;
                 entry.second.generation = next_disk_generation_locked();
             }
             // Disk-backed SaveEntry pointers still refer to the old index.

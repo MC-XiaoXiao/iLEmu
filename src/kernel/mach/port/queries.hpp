@@ -43,7 +43,8 @@ public:
     static std::optional<std::uint32_t> try_synchronous_locked(
         AddressSpace& memory, KernelSharedState& state,
         const ProcessContext& process, std::span<const std::uint32_t> registers,
-        std::uint32_t bits, std::uint32_t reply_name, std::uint32_t identifier)
+        std::uint32_t bits, std::uint32_t reply_name, std::uint32_t identifier,
+        std::span<const std::byte> captured = {})
     {
         using namespace xnu::mig::mach_port;
         const auto capacity =
@@ -51,28 +52,28 @@ public:
             identifier == id(Routine::mach_port_get_set_status) ? 60U : 48U;
         if (!memory.accessible(registers[0], capacity, MemoryPermission::Write))
             return std::nullopt;
-        std::optional<std::uint32_t> status;
-        mach_ipc::try_task_rpc_locked(memory, state, process, registers, bits,
-            reply_name, request_size(identifier), capacity,
-            [&](std::uint32_t object, KernelSharedState::MachMessage& message) {
-                const auto result =
-                    evaluate_locked(state, object, message.bytes);
-                if (is_array_query(identifier) &&
-                    result.error == 0U) {
-                    auto reply = make_array_reply(result, identifier);
-                    status = mach_ipc::copyout_kernel_reply_locked(memory,
-                        state, registers[0], reply_name, *message.reply_object,
-                        identifier, reply.payload(), true, reply.memory);
-                    return status;
-                }
-                const std::array<std::uint32_t, 4> payload { 0U, 1U,
-                    result.error, result.value };
-                status = mach_ipc::copyout_kernel_reply_locked(memory, state,
-                    registers[0], reply_name, *message.reply_object, identifier,
-                    std::span { payload }.first(result.error == 0U ? 4U : 3U));
-                return status;
-            });
-        return status;
+        std::array<std::byte, 40> storage;
+        const auto bytes = mach_ipc::task_rpc_bytes(memory, registers, storage, captured);
+        if (bytes.empty() || mach_support::read_little_word(bytes, 20U) != identifier ||
+            (!captured.empty() && is_array_query(identifier)))
+            return std::nullopt;
+        const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
+            process, registers, bits, reply_name, request_size(identifier), capacity,
+            false, bytes, !captured.empty());
+        if (!destination)
+            return std::nullopt;
+        state.mach_port_objects.make_send_once(destination->reply_object);
+        const auto result = evaluate_locked(state, destination->task_object, bytes);
+        if (is_array_query(identifier) && result.error == 0U) {
+            auto reply = make_array_reply(result, identifier);
+            return mach_ipc::copyout_kernel_reply_locked(memory, state,
+                registers[0], reply_name, destination->reply_object,
+                identifier, reply.payload(), true, reply.memory);
+        }
+        const std::array<std::uint32_t, 4> payload { 0U, 1U, result.error, result.value };
+        return mach_ipc::copyout_kernel_reply_locked(memory, state,
+            registers[0], reply_name, destination->reply_object, identifier,
+            std::span { payload }.first(result.error == 0U ? 4U : 3U));
     }
 
 private:

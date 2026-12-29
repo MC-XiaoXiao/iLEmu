@@ -7,5 +7,7 @@ struct AsyncState {
     IlemuA32RunResult result;
     IlemuKernelView view;
     uint32_t generation, count;
+    unsigned slow_requests;
+    bool worker;
     uint32_t dirty[ILEMU_A32_MAX_DIRTY_PAGES];
 };

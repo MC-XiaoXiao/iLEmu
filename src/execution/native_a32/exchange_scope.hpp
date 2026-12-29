@@ -87,17 +87,29 @@ public:
         return spawn();
     }
 
-    static void place_carrier(pid_t tid, bool direct) noexcept
+    static void place_carrier(pid_t tid, bool direct, cpu_set_t& previous, unsigned& uses) noexcept
     {
         cpu_set_t mask {};
         {
             std::lock_guard lock(helper_mutex_);
-            if (!has_helper_mask_)
+            if (!has_helper_mask_) {
+                uses = 0;
                 return;
+            }
             mask = direct ? helper_prime_ : helper_siblings_;
         }
-        if (CPU_COUNT(&mask))
-            sched_setaffinity(tid, sizeof(mask), &mask);
+        // A persistent carrier can be leased thousands of times on one
+        // mask. Reassert it periodically for hotplug, as on the owner, and
+        // retry a failed placement on the very next lease.
+        if (uses && uses < 256U && CPU_EQUAL(&mask, &previous)) {
+            ++uses;
+            return;
+        }
+        uses = 0;
+        if (CPU_COUNT(&mask) && sched_setaffinity(tid, sizeof(mask), &mask) == 0) {
+            previous = mask;
+            uses = 1;
+        }
     }
 
     static void place_helper_runner(pid_t pid, bool background) noexcept

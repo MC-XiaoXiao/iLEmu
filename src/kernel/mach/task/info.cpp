@@ -217,7 +217,7 @@ std::optional<std::uint32_t> Information::try_synchronous_locked(AddressSpace& m
     if (bytes.empty() || read_little_word(bytes, 16U) != 0U)
         return std::nullopt;
     const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
-        process, registers, bits, reply_name, 40U, 44U, false, bytes);
+        process, registers, bits, reply_name, 40U, 44U, false, bytes, !captured.empty());
     if (!destination)
         return std::nullopt;
     const auto capacity = read_little_word(bytes, 36U);

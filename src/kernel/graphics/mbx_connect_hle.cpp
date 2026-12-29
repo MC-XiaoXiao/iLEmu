@@ -32,8 +32,7 @@ namespace {
 void register_mbx_connect_hle(UserlandHleRegistry& registry)
 {
     for (const auto symbol : control_symbols) {
-        registry.register_function(std::string { mbx_connect_image },
-            std::string { symbol },
+        registry.register_function(mbx_connect_image, symbol,
             [](UserlandHleCall& call) { call.set_return(success); });
     }
 }

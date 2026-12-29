@@ -766,24 +766,45 @@ public:
                 if (!current->stale && (current->permissions & unsigned(access)))
                     return {};
             } else if (auto offer = memory.immutable_extent(base, access, ILEMU_A32_MAX_RANGE)) {
-                // Reserve metadata before sending the FD. A collision anywhere
-                // in the window leaves the original demand path authoritative.
-                auto it = extent_lower_bound(offer->base);
-                if (it == extents_.end() || it->base != offer->base) {
-                    reset_extent_cache();
-                    unmap_preserved_for_probe(offer->base, offer->size);
-                    it = extents_.insert(it, Extent { std::move(*offer) });
-                    if (runner.map_immutable(*it)) {
-                        // SCM_RIGHTS has transferred the file. Keep the byte
-                        // view, but don't turn session extents into FD pins.
-                        if (it->descriptor_pin) {
-                            it->descriptor_pin.reset();
-                            it->descriptor = -1;
-                        }
-                        return {};
+                // A prior COW split or a demand mirror can occupy part of
+                // a newly eligible window. Map only the hole containing
+                // the miss. An unknown runner collision still falls back.
+                auto it = extent_lower_bound(base);
+                auto first = offer->base;
+                auto end = first + offer->size;
+                if (it != extents_.begin())
+                    first = std::max(first, static_cast<std::uint32_t>(std::prev(it)->end()));
+                if (it != extents_.end())
+                    end = std::min(end, it->base);
+                if (pages_.size()) {
+                    auto occupied = pages_.lower_bound(first);
+                    while (occupied && occupied->first < base) {
+                        first = occupied->first + ILEMU_A32_PAGE_SIZE;
+                        ++occupied;
                     }
-                    extents_.erase(it);
+                    if (occupied)
+                        end = std::min(end, occupied->first);
                 }
+                if (const auto skip = first - offer->base) {
+                    offer->offset_pages += skip / ILEMU_A32_PAGE_SIZE;
+                    const auto* bytes = offer->bytes.get() + skip;
+                    offer->bytes = { std::move(offer->bytes), bytes };
+                    offer->base = first;
+                }
+                offer->size = end - first;
+                reset_extent_cache();
+                unmap_preserved_for_probe(first, offer->size);
+                it = extents_.insert(it, Extent { std::move(*offer) });
+                if (runner.map_immutable(*it)) {
+                    // SCM_RIGHTS has transferred the file. Keep the byte
+                    // view, but don't turn session extents into FD pins.
+                    if (it->descriptor_pin) {
+                        it->descriptor_pin.reset();
+                        it->descriptor = -1;
+                    }
+                    return {};
+                }
+                extents_.erase(it);
             }
         }
         if (access == NativeAccess::Write) {
@@ -864,7 +885,7 @@ public:
         }
         const auto access_mode = mirror_access(*result.page, alias);
         const auto permissions = grant_write ? access_mode.granted : access_mode.armed;
-        const bool code = access == NativeAccess::Execute && !result.page->shared_storage &&
+        const bool code = access != NativeAccess::Write && !result.page->shared_storage &&
             permissions == (ILEMU_A32_READ | ILEMU_A32_EXEC);
         const bool data = access == NativeAccess::Read &&
             ((permissions == ILEMU_A32_READ &&
@@ -880,9 +901,15 @@ public:
         // page with a negotiated private grant can join the dirty journal.
         const bool private_store = grant_write && result.page->private_write_safe &&
             !alias && runner.supports_private_write_repair();
+        // An unaliased, token-backed read uses the same snapshot and
+        // shared-page index as a range repair. Never grant a shared store.
+        const bool shared_read = data && result.page->shared_storage && !alias &&
+            result.page->external_write_token &&
+            (permissions == ILEMU_A32_READ || runner.supports_tracked_read_repair());
+        const bool private_repair = !result.page->shared_storage &&
+            (private_store || (access != NativeAccess::Write && !(permissions & ILEMU_A32_WRITE)));
         if (repair && runner.supports_run_repair() && base >= low_address_limit &&
-            !result.page->shared_storage && (private_store ||
-                (access != NativeAccess::Write && (permissions & ILEMU_A32_WRITE) == 0))) {
+            (shared_read || private_repair)) {
             repair->command = { needs_data ? ILEMU_A32_REPAIR_MAP_DATA : ILEMU_A32_REPAIR_MAP_ZERO,
                 base, permissions };
             repair->mapping.emplace(std::move(*result.page));
@@ -1649,6 +1676,48 @@ private:
     void refresh_range(NativeMemoryLease& memory, MirrorPageMap::iterator& page,
         std::uint64_t end, bool discard = false)
     {
+        // Private RW mirrors have no comparison image. Once the lease
+        // invalidates one, every byte must be sent. Pack adjacent updates
+        // into one existing PUSH, retaining the old certificates on error.
+        constexpr auto limit = ILEMU_A32_MAX_READ_AHEAD;
+        struct Update {
+            MirrorPage* mirror;
+            NativePageState state;
+        };
+        std::optional<std::array<Update, limit>> pending;
+        std::uint32_t first_base = 0;
+        unsigned count = 0;
+        const auto push = [&] {
+            if (!count)
+                return;
+            runner.push_range(first_base, scratch().bytes);
+            for (auto& update : std::span(*pending).first(count))
+                static_cast<NativePageState&>(*update.mirror) = std::move(update.state);
+            count = 0;
+        };
+        const auto private_mirror = [](const MirrorPage& old) {
+            return !old.dirty && !old.bytes.retained() && !old.alias && !old.shared_storage &&
+                !old.external_write_token && old.private_write_safe;
+        };
+        const auto compatible = [](const MirrorPage& old, const NativePage& updated) {
+            return !updated.external_write_token && updated.private_write_safe &&
+                !updated.shared_storage && updated.permissions == old.permissions &&
+                updated.storage == old.storage;
+        };
+        const auto pack = [&](MirrorPageMap::iterator mirror, NativePage& updated) {
+            auto& data = scratch().bytes;
+            if (!count) {
+                if (!pending)
+                    pending.emplace();
+                first_base = mirror->first;
+                data.clear();
+                data.reserve(limit * native_page_size);
+            }
+            data.insert(data.end(), updated.bytes.begin(), updated.bytes.end());
+            (*pending)[count++] = { &mirror->second, std::move(updated) };
+            if (count == limit)
+                push();
+        };
         auto revoked = page;
         std::uint32_t bytes = 0;
         const auto unmap = [&] {
@@ -1667,23 +1736,59 @@ private:
         for (unsigned i = 0; i < refresh_chunk && page != pages_.end() && page->first < end; ++i) {
             const auto current = page++;
             const auto base = current->first;
+            if (count && base != first_base + count * native_page_size)
+                push();
             if (!discard) {
                 if (memory.is_page_current(base, current->second)) {
+                    push();
                     unmap();
                     continue;
                 }
                 if (auto updated = memory.refresh_page(base)) {
                     unmap();
+                    auto& old = current->second;
+                    if (!private_mirror(old) || !compatible(old, *updated)) {
+                        push();
+                        replace(memory, current, std::move(*updated));
+                        continue;
+                    }
+                    if (count) {
+                        pack(current, *updated);
+                        continue;
+                    }
+                    // Keep the first snapshot in place until a second
+                    // compatible stale page actually needs a PUSH.
+                    if (i + 1 < refresh_chunk && page != pages_.end() &&
+                        page->first < end && page->first == base + native_page_size &&
+                        private_mirror(page->second)) {
+                        if (memory.is_page_current(page->first, page->second)) {
+                            ++page;
+                            ++i;
+                        } else if (auto next = memory.refresh_page(page->first)) {
+                            if (compatible(page->second, *next)) {
+                                pack(current, *updated);
+                                pack(page, *next);
+                            } else {
+                                replace(memory, current, std::move(*updated));
+                                replace(memory, page, std::move(*next));
+                            }
+                            ++page;
+                            ++i;
+                            continue;
+                        }
+                    }
                     replace(memory, current, std::move(*updated));
                     continue;
                 }
             }
+            push();
             if (bytes && (bytes == ILEMU_A32_MAX_RANGE || base != revoked->first + bytes))
                 unmap();
             if (!bytes)
                 revoked = current;
             bytes += ILEMU_A32_PAGE_SIZE;
         }
+        push();
         unmap();
     }
 
@@ -1855,7 +1960,9 @@ private:
         unmap_preserved_for_probe(base, static_cast<std::uint32_t>(bytes.size()));
         // One outstanding fault per lease. No mirror is installed until the
         // retry checkpoint passes. Cancellation just discards the command.
-        if (repair && runner.supports_range_repair() && (code || armed == ILEMU_A32_READ)) {
+        if (repair && runner.supports_range_repair() && (code || armed == ILEMU_A32_READ ||
+                (armed == (ILEMU_A32_READ | ILEMU_A32_TRACKED_WRITE_GUARD) &&
+                    runner.supports_tracked_read_repair()))) {
             repair->mapping.emplace(std::move(demand));
             repair->command = { ILEMU_A32_REPAIR_MAP_RANGE, base, armed, bytes };
             repair->command.count = static_cast<std::uint32_t>(count);
@@ -2213,14 +2320,16 @@ private:
         }
         // An attach via a guest fault can occur while a sibling is dirty.
         // Never replace that in-flight physical image with a canonical snapshot.
+        bool same_image = false;
         if (alias) {
             if (!alias->writers && updated.bytes != alias->image) {
                 runner.push(base, updated.bytes);
                 alias->image = updated.bytes;
             }
-        } else if (!runner_has_current_bytes && !old.alias && (!old.bytes.retained() ||
-                       !std::ranges::equal(updated.bytes, old.bytes.view()))) {
-            runner.push(base, updated.bytes);
+        } else if (!runner_has_current_bytes && !old.alias) {
+            same_image = old.bytes.retained() && std::ranges::equal(updated.bytes, old.bytes.view());
+            if (!same_image)
+                runner.push(base, updated.bytes);
         }
         if (old.shared_storage != updated.shared_storage ||
             (!old.shared_storage && old.external_write_token &&
@@ -2231,7 +2340,7 @@ private:
         if (reconsider)
             old.alias = std::move(replacement);
         static_cast<NativePageState&>(old) = std::move(updated);
-        old.bytes.reset(std::move(updated));
+        old.bytes.reset(std::move(updated), same_image);
         update_shared_page(page);
         if (grant_write)
             record_dirty(base, old);

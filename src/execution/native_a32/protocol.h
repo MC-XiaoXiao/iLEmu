@@ -263,6 +263,8 @@ enum {
     ILEMU_A32_EXT_REPLY_FUTEX = 2048U,
     ILEMU_A32_EXT_KEEP_IMMUTABLE = 4096U,
     ILEMU_A32_EXT_ASYNC_CHANNELS = 8192U,
+    /* MAP_ZERO/DATA/RANGE repairs may install a tracked, read-only guard. */
+    ILEMU_A32_EXT_TRACKED_READ_REPAIR = 16384U,
 };
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.

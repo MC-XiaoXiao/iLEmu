@@ -1396,14 +1396,34 @@ bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
         pair != socket_pair_endpoints_.end() && pair->second.description) {
         const auto& endpoint = pair->second;
         const bool defunct = socket_defunct(fd);
+        // A send, drain, shutdown or final close advances the pair stamp.
+        // A listener's backlog and SOF_DEFUNCT have independent sources.
+        const auto& description = *endpoint.description;
+        const auto generation = description.lifetime->readiness_generation.load(std::memory_order_acquire);
+        if (!listening && !defunct && generation &&
+            description.empty_read_generation.load(std::memory_order_acquire) == generation) {
+            if (available)
+                *available = 0;
+            return false;
+        }
         std::lock_guard lock { shared_state_->socket_mutex };
-        const auto bytes = endpoint.receive_queue().bytes.size();
+        const auto& queue = endpoint.receive_queue();
+        const auto bytes = queue.bytes.size();
+        const bool eof = defunct || !endpoint.local_read_open() || !endpoint.peer_write_open();
+        // The pair stamp invalidates cached misses in either direction. Only
+        // arrivals and EOF on this receive queue generate EV_CLEAR edges.
+        if (read_generation)
+            *read_generation = queue.read_generation(eof);
         if (available)
             *available = static_cast<std::uint32_t>(bytes);
-        if (defunct || bytes || !endpoint.local_read_open() || !endpoint.peer_write_open())
+        if (eof || bytes)
             return true;
-        if (!listening)
+        if (!listening) {
+            // Store the pre-probe generation. A peer can close without the
+            // socket lock between checking write_open and publishing here.
+            endpoint.description->empty_read_generation.store(generation, std::memory_order_release);
             return false;
+        }
         const auto listener = unix_listener_states_.find(fd);
         return listener != unix_listener_states_.end() && !listener->second->pending_endpoints.empty();
     }
@@ -2044,8 +2064,28 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         if (mach_lock.owns_lock() && (registration->filter != darwin::kqueue::filter_mach_port ||
                 registration->deferred_delete))
             mach_lock.unlock();
+        // These negatives need neither a QoS calculation nor source state.
+        // Keep deferred deletes and the first negative after EV_CLEAR on the
+        // normal path so they still update the knote.
+        if (!registration->clear_delivered && !registration->deferred_delete &&
+            (!registration->enabled ||
+                (registration->filter == darwin::kqueue::filter_user && !registration->user_triggered) ||
+                (registration->filter == darwin::kqueue::filter_signal && registration->data <= 0))) {
+            ++registration;
+            continue;
+        }
         MachMessageQos message_qos;
         std::optional<std::uint32_t> ready_mach_name;
+        const bool ordinary_mach = !qos_probe && !required_qos_bucket &&
+            registration->filter == darwin::kqueue::filter_mach_port &&
+            registration->enabled && !registration->deferred_delete;
+        if (ordinary_mach) {
+            ready_mach_name = probe(*registration, nullptr);
+            if (!ready_mach_name && !registration->clear_delivered) {
+                ++registration;
+                continue;
+            }
+        }
         const auto qos_readiness =
             queue_fd == darwin::kqueue::workqueue_descriptor &&
             (qos_probe || required_qos_bucket) && registration->enabled &&
@@ -2160,7 +2200,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         }
         bool ready = source_state.ready;
         if (registration->filter == darwin::kqueue::filter_mach_port) {
-            if (!qos_readiness)
+            if (!ordinary_mach && !qos_readiness)
                 ready_mach_name = probe(*registration, nullptr);
             // Mach readiness is level-triggered even with EV_CLEAR. A
             // zero-capacity probe has no copyout or socket state to inspect.
@@ -2204,6 +2244,14 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         }
         const auto clears_after_delivery =
             (registration->flags & darwin::kqueue::event_clear) != 0U;
+        // Only a suppressed EV_CLEAR edge needs a byte count on a probe.
+        // Avoid querying the host or relocking a socket for copyout metadata.
+        if (!event_count && !(clears_after_delivery && registration->clear_delivered)) {
+            if (!qos_probe || qos_probe->record_ready(*qos_rank))
+                return 1U;
+            ++registration;
+            continue;
+        }
         if (terminal_listener_pending) {
             available = *terminal_listener_pending;
         } else if (writing) {

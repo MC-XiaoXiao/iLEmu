@@ -635,10 +635,9 @@ void OpenGlesHle::set_uniform_data(const StateCall& call)
 
 void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
 {
-    const auto add = [&](std::string symbol,
+    const auto add = [&](std::string_view symbol,
                          UserlandHleRegistry::Handler handler) {
-        registry.register_function(std::string { opengles_image },
-            std::move(symbol), std::move(handler));
+        registry.register_function(opengles_image, symbol, std::move(handler));
     };
 
     add("_glCreateShader", [this](UserlandHleCall& call) {
@@ -712,8 +711,8 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
         shader->source = std::move(source);
         shader->compiled = false;
     });
-    registry.register_state_function(std::string { opengles_image },
-        "_glDepthFunc", setter(&OpenGlesHle::set_depth_func),
+    registry.register_state_function(opengles_image,
+        "_glDepthFunc", setter<&OpenGlesHle::set_depth_func>(),
         UserlandHleRegistry::StateAbi::ContextFirst);
     add("_glClearDepthf", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
@@ -772,8 +771,8 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
     });
     add("_glLinkProgram",
         [this](UserlandHleCall& call) { link_program(call); });
-    registry.register_state_function(std::string { opengles_image },
-        "_glUseProgram", setter(&OpenGlesHle::set_use_program),
+    registry.register_state_function(opengles_image,
+        "_glUseProgram", setter<&OpenGlesHle::set_use_program>(),
         UserlandHleRegistry::StateAbi::ContextFirst);
     add("_glDeleteProgram",
         [this](UserlandHleCall& call) { delete_program(call); });
@@ -802,31 +801,31 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
         call.set_return(
             location ? *location : std::numeric_limits<std::uint32_t>::max());
     });
-    registry.register_state_function(std::string { opengles_image },
-        "_glVertexAttribPointer", setter(&OpenGlesHle::set_attribute_pointer),
+    registry.register_state_function(opengles_image,
+        "_glVertexAttribPointer", setter<&OpenGlesHle::set_attribute_pointer>(),
         UserlandHleRegistry::StateAbi::Words6);
-    registry.register_state_function(std::string { opengles_image },
-        "_glEnableVertexAttribArray", setter(&OpenGlesHle::set_attribute_enabled),
+    registry.register_state_function(opengles_image,
+        "_glEnableVertexAttribArray", setter<&OpenGlesHle::set_attribute_enabled>(),
         UserlandHleRegistry::StateAbi::ContextFirst);
-    registry.register_state_function(std::string { opengles_image },
-        "_glDisableVertexAttribArray", setter(&OpenGlesHle::set_attribute_enabled),
+    registry.register_state_function(opengles_image,
+        "_glDisableVertexAttribArray", setter<&OpenGlesHle::set_attribute_enabled>(),
         UserlandHleRegistry::StateAbi::ContextFirst);
-    registry.register_state_function(std::string { opengles_image },
-        "_glVertexAttrib1f", setter(&OpenGlesHle::set_current_attribute),
+    registry.register_state_function(opengles_image,
+        "_glVertexAttrib1f", setter<&OpenGlesHle::set_current_attribute>(),
         UserlandHleRegistry::StateAbi::ContextFirst);
-    registry.register_state_function(std::string { opengles_image },
-        "_glVertexAttrib2f", setter(&OpenGlesHle::set_current_attribute),
+    registry.register_state_function(opengles_image,
+        "_glVertexAttrib2f", setter<&OpenGlesHle::set_current_attribute>(),
         UserlandHleRegistry::StateAbi::ContextFirst);
-    registry.register_state_function(std::string { opengles_image },
-        "_glVertexAttrib3f", setter(&OpenGlesHle::set_current_attribute),
+    registry.register_state_function(opengles_image,
+        "_glVertexAttrib3f", setter<&OpenGlesHle::set_current_attribute>(),
         UserlandHleRegistry::StateAbi::Words4);
-    registry.register_state_function(std::string { opengles_image },
-        "_glVertexAttrib4f", setter(&OpenGlesHle::set_current_attribute),
+    registry.register_state_function(opengles_image,
+        "_glVertexAttrib4f", setter<&OpenGlesHle::set_current_attribute>(),
         UserlandHleRegistry::StateAbi::Words5);
-    add("_glVertexAttrib1fv", setter(&OpenGlesHle::set_current_attribute));
-    add("_glVertexAttrib2fv", setter(&OpenGlesHle::set_current_attribute));
-    add("_glVertexAttrib3fv", setter(&OpenGlesHle::set_current_attribute));
-    add("_glVertexAttrib4fv", setter(&OpenGlesHle::set_current_attribute));
+    add("_glVertexAttrib1fv", setter<&OpenGlesHle::set_current_attribute>());
+    add("_glVertexAttrib2fv", setter<&OpenGlesHle::set_current_attribute>());
+    add("_glVertexAttrib3fv", setter<&OpenGlesHle::set_current_attribute>());
+    add("_glVertexAttrib4fv", setter<&OpenGlesHle::set_current_attribute>());
 
     add("_glValidateProgram", [this](UserlandHleCall& call) {
         auto* program = programs_.program(call.argument(0));

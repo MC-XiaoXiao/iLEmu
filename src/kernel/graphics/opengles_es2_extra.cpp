@@ -443,10 +443,9 @@ void OpenGlesHle::copy_texture(UserlandHleCall& call)
 
 void OpenGlesHle::register_es2_extra(UserlandHleRegistry& registry)
 {
-    const auto add = [this, &registry](std::string symbol,
-                         UserlandHleRegistry::Handler handler) {
+    const auto add = [this, &registry](std::string_view symbol, auto handler) {
         registry.register_function("/OpenGLES.framework/OpenGLES",
-            std::move(symbol),
+            symbol,
             [this, handler = std::move(handler)](UserlandHleCall& call) {
                 if (!current_context(call)) {
                     if (call.symbol() == "_glMapBuffer")
@@ -539,10 +538,10 @@ void OpenGlesHle::register_es2_extra(UserlandHleRegistry& registry)
         };
     };
     using Abi = UserlandHleRegistry::StateAbi;
-    const auto scalar_uniform = [&registry](std::string symbol,
+    const auto scalar_uniform = [&registry](std::string_view symbol,
                                     UserlandHleRegistry::Handler handler, Abi abi) {
         registry.register_state_function("/OpenGLES.framework/OpenGLES",
-            std::move(symbol), std::move(handler), abi);
+            symbol, std::move(handler), abi);
     };
     scalar_uniform("_glUniform1f", setter(Scalar::Float, 1, false), Abi::ContextFirst);
     scalar_uniform("_glUniform2f", setter(Scalar::Float, 2, false), Abi::ContextFirst);

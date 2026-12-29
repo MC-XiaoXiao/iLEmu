@@ -945,6 +945,7 @@ private:
         Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_filesystem(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_lseek(Cpu& cpu);
+    void dispatch_bsd_readlink(Cpu& cpu, const std::string& path);
     bool try_lane_filesystem(Cpu& cpu, std::uint32_t number);
     std::filesystem::path resolve_read_path(const Cpu& cpu, const std::string& path,
         bool follow, bool ordinary = false) const;
@@ -1443,7 +1444,7 @@ private:
     [[nodiscard]] bool workqueue_kevent_bucket_active(
         std::uint32_t bucket) const;
     [[nodiscard]] std::optional<std::uint64_t>
-    workqueue_kevent_deadline() const;
+    workqueue_kevent_deadline(std::optional<KqueueTable::const_iterator> entry = {}) const;
     [[nodiscard]] bool workqueue_kevent_poll_required(
         std::span<const KeventRegistration> registrations,
         std::optional<std::uint64_t>& sampled_guest_time,
@@ -2017,7 +2018,7 @@ private:
     [[nodiscard]] bool file_poll_pending_locked() const;
     EventPublication publish_event_poll_locked(PollMode mode, const IoSample& before, bool file_wait);
     void poll_candidates_locked(std::vector<std::size_t>& processors,
-        PollMode mode, IoSample& before);
+        PollMode mode, IoSample& before, bool diagnostics_enabled);
     std::uint64_t pending_event_topology_generation_ { 1 };
     std::uint64_t pending_event_poll_topology_generation_ { };
     std::uint64_t pending_event_poll_io_generation_ { };

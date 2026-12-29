@@ -407,21 +407,26 @@ GuestExit run_guest(CpuThreadState& thread,
     });
     if (refreshed != StopReason::None)
         return stopped(refreshed, entry);
+    auto& repair = session.scratch().repair;
+    auto* pending_repair = turn.channel ? nullptr : &repair;
+    auto* const dispatch = turn.dispatch;
     if (const auto entry_page = session.lookup_page(entry, NativeAccess::Execute);
         !entry_page.permits(NativeAccess::Execute)) {
         if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
             return stopped(reason, entry);
         ++session.mapping_epoch;
+        // A plain singleton can install its entry page in the first RUN.
+        // Groups need the mapping before admission, and call batches have
+        // their own request body that cannot be nested inside a repair.
+        auto* fetch_repair = !svc_batch && !calls && (!dispatch || dispatch->peers.empty())
+            ? pending_repair : nullptr;
         const auto fault = measure(timing, &NativeTurnTiming::refresh,
-            [&] { return session.load(memory, entry, NativeAccess::Execute, entry_page); });
+            [&] { return session.load(memory, entry, NativeAccess::Execute, entry_page, fetch_repair); });
         if (fault)
             return memory_fault(entry, NativeAccess::Execute, *fault);
         if (session.requires_assist(entry))
             return LowAddressTrap { page_base(entry), session.blocked_low_pages_mask() };
     }
-    auto& repair = session.scratch().repair;
-    auto* pending_repair = turn.channel ? nullptr : &repair;
-    auto* const dispatch = turn.dispatch;
     if (turn.channel) {
         svc_batch = nullptr;
         calls = nullptr;

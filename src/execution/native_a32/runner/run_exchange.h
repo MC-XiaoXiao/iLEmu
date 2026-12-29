@@ -21,6 +21,15 @@ enum {
 
 #define ILEMU_A32_EXCHANGE_WAIT_MODE "futex"
 
+// A hint in the existing async flags word. Zero (including an older
+// sender) keeps the full control-owner request window.
+enum { ILEMU_A32_ASYNC_WORKER = 1U, ILEMU_A32_SLOW_WAITS = 3U };
+
+static inline unsigned next_slow_waits(unsigned previous, bool late)
+{
+    return !late ? 0U : previous < ILEMU_A32_SLOW_WAITS ? previous + 1U : previous;
+}
+
 typedef struct {
     uint32_t state;
 } IlemuA32FrameSlot;

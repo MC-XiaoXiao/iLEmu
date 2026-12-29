@@ -48,7 +48,32 @@ inline void spin_pause()
 #endif
 }
 
-#if defined(__aarch64__)
+#if defined(__x86_64__) || defined(_M_X64)
+inline std::uint64_t counter_ticks()
+{
+    return __rdtsc();
+}
+
+std::uint64_t counter_frequency()
+{
+    // Calibrate across ordinary turns, without a startup busy wait. A
+    // migrating or virtualized counter can only affect the short spin hint,
+    // never the condition variable's steady-clock deadline.
+    static thread_local const auto start = Clock::now();
+    static thread_local const auto first = counter_ticks();
+    static thread_local std::uint64_t frequency {};
+    if (!frequency) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+            Clock::now() - start).count();
+        if (elapsed >= 1000) {
+            const auto mhz = (counter_ticks() - first) / static_cast<std::uint64_t>(elapsed);
+            if (mhz >= 100 && mhz <= 10'000)
+                frequency = mhz * 1'000'000U;
+        }
+    }
+    return frequency;
+}
+#elif defined(__aarch64__)
 inline std::uint64_t counter_ticks()
 {
     std::uint64_t ticks;
@@ -67,38 +92,37 @@ std::uint64_t counter_frequency()
 }
 #endif
 
+// Callers check the publication before starting a timed probe.
 template <typename Ready>
-bool spin_until(std::chrono::nanoseconds budget, Ready ready,
-    Clock::time_point deadline = Clock::time_point::max())
+bool spin_until(std::chrono::nanoseconds budget, Ready ready)
 {
-#if defined(__aarch64__)
-    const auto start = counter_ticks();
-    if (deadline != Clock::time_point::max()) {
-        const auto now = Clock::now();
-        if (now >= deadline)
-            return false;
-        budget = std::min(budget, std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now));
-    }
-    const auto ticks = counter_frequency() * static_cast<std::uint64_t>(budget.count()) / 1'000'000'000U;
-    constexpr unsigned max_outer_iters = 65536U;
-    unsigned outer_iters = 0;
-    const auto spinning = [&] {
-        return ++outer_iters < max_outer_iters && counter_ticks() - start < ticks;
-    };
-#else
-    const auto now = Clock::now();
-    if (now >= deadline)
-        return false;
-    const auto until = std::min(now + std::chrono::duration_cast<Clock::duration>(budget), deadline);
-    const auto spinning = [until] { return Clock::now() < until; };
-#endif
-    do {
+    const auto probe = [&] {
         for (unsigned i = 0; i < 32U; ++i) {
             if (ready())
                 return true;
             spin_pause();
         }
-    } while (spinning());
+        return false;
+    };
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__)
+    if (const auto frequency = counter_frequency()) {
+        const auto start = counter_ticks();
+        const auto ticks = frequency * static_cast<std::uint64_t>(budget.count()) / 1'000'000'000U;
+        // Bound even a stalled counter. Expiry here only ends probing.
+        for (unsigned i = 0; i < 256U; ++i) {
+            if (probe())
+                return true;
+            if (counter_ticks() - start >= ticks)
+                break;
+        }
+        return false;
+    }
+#endif
+    const auto until = Clock::now() + std::chrono::duration_cast<Clock::duration>(budget);
+    do {
+        if (probe())
+            return true;
+    } while (Clock::now() < until);
     return false;
 }
 }
@@ -191,6 +215,7 @@ struct GuestExecutionCoordinator::Impl {
     // Parked workers retain references across additions at the back.
     std::deque<Channel> channels;
     std::size_t outstanding { };
+    std::chrono::microseconds completion_spin { 4 }; // Control owner only.
     // Spinning workers read this concurrently with owner-only updates to
     // outstanding and with the control owner's park/unpark handshake.
     alignas(64) std::atomic_bool stopping {};
@@ -216,10 +241,12 @@ struct GuestExecutionCoordinator::Impl {
     void wake_control()
     {
         if (control_sleeping.load(std::memory_order_seq_cst)) {
-            std::lock_guard lock { mutex };
+            std::unique_lock lock { mutex };
             // A peer may have woken the owner while we waited for the lock.
-            if (control_sleeping.load(std::memory_order_seq_cst))
-                completion_available.notify_one();
+            if (!control_sleeping.load(std::memory_order_seq_cst))
+                return;
+            lock.unlock();
+            completion_available.notify_one();
         }
     }
 
@@ -360,7 +387,12 @@ void GuestExecutionCoordinator::publish(GuestExecutionRequest& request,
     channel.state.store(control_owner ? Impl::State::Running : Impl::State::Submitted,
         std::memory_order_seq_cst);
     if (!control_owner && channel.worker_sleeping.load(std::memory_order_seq_cst)) {
-        std::lock_guard lock { impl_->mutex };
+        // Cross the waiter's park transition, then let it reacquire the
+        // mutex immediately. A spinning worker needs no notification.
+        std::unique_lock lock { impl_->mutex };
+        if (!channel.worker_sleeping.load(std::memory_order_seq_cst))
+            return;
+        lock.unlock();
         channel.work_available.notify_one();
     }
 }
@@ -444,20 +476,41 @@ void GuestExecutionCoordinator::try_collect_completed(std::vector<std::size_t>& 
 void GuestExecutionCoordinator::wait_any(Clock::time_point deadline,
     std::vector<std::size_t>& completed)
 {
-    const auto ready = [this] {
-        return has_completed_async() || host_completions_.generation() != polled_completion_generation_;
-    };
+    using namespace std::chrono_literals;
     completed.clear();
     if (!impl_->outstanding)
         return;
-    // The count is an early hint. If the publisher is between increment
-    // and Completed, wait for the actual transfer of request ownership.
-    if (ready() || spin_until(std::chrono::microseconds { 10 }, ready, deadline)) {
+    // The count can lead Completed by one store. Keep probing through that
+    // gap instead of parking before the worker transfers ownership.
+    const auto ready = [&] {
+        if (!has_completed_async() && host_completions_.generation() == polled_completion_generation_)
+            return false;
         collect(completed);
-        if (!completed.empty() || host_completions_.generation() != polled_completion_generation_)
+        return !completed.empty() || host_completions_.generation() != polled_completion_generation_;
+    };
+    if (ready())
+        return;
+    auto& spin = impl_->completion_spin;
+    auto budget = std::chrono::nanoseconds { spin };
+    if (deadline != Clock::time_point::max()) {
+        const auto now = Clock::now();
+        if (now >= deadline) {
+            collect(completed);
             return;
+        }
+        budget = std::min(budget, std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now));
     }
-    if (Clock::now() < deadline)
+    if (spin_until(budget, ready)) {
+        spin = std::min(spin + 1us, 10us);
+        return;
+    }
+    // Long compute slices and host waits should go straight back to sleep
+    // after a short probe. Only nearby completions grow the next probe.
+    const bool clipped = budget < spin;
+    spin = std::max(spin / 2, 1us);
+    // Only a timer-clipped probe merits another clock sample. Never decide
+    // that a deadline expired from an estimated cycle count.
+    if (!clipped || Clock::now() < deadline)
         impl_->wait_for_completion([this] {
             return host_completions_.generation(std::memory_order_seq_cst) != polled_completion_generation_ ||
                 impl_->any_completed();
@@ -657,7 +710,11 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
             request.tick_budget_only ? nullptr : request.commit_signal, request.commit_generation };
         if (!request.tick_budget_only && request.absolute_deadline) {
             request.host_deadline = std::min(request.host_deadline, *request.absolute_deadline);
-            if (Clock::now() >= request.host_deadline || execution::GuestCooperationScope::requested()) {
+            // Avoid acquiring a VM lease for an expired turn. With no lease,
+            // the entry sample below already checks the same deadline.
+            if (execution::GuestCooperationScope::requested() ||
+                (request.exclusive_memory && request.host_deadline != Clock::time_point::max() &&
+                    Clock::now() >= request.host_deadline)) {
                 request.skipped_before_entry = true;
                 request.result.host_yielded = true;
                 return;
@@ -674,14 +731,13 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
         const auto entered = !request.tick_budget_only && (!request.single_step || request.absolute_deadline)
             ? Clock::now() : Clock::time_point {};
         if (!request.tick_budget_only && request.absolute_deadline) {
-            const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                request.host_deadline - entered);
-            if (remaining <= std::chrono::nanoseconds::zero() ||
-                execution::GuestCooperationScope::requested()) {
+            if (entered >= request.host_deadline || execution::GuestCooperationScope::requested()) {
                 request.skipped_before_entry = true;
                 request.result.host_yielded = true;
                 return;
             }
+            const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                request.host_deadline - entered);
             request.host_slice_budget = std::min(request.host_slice_budget, remaining);
         }
         const auto enter = [&] {
@@ -816,7 +872,13 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
             // A quick refill is evidence for a short burst. Back off when
             // the owner is still busy with the previous completion. If it
             // collected us during the spin, keep probing for a nearby refill.
-            if (spin_until(refill_spin, ready))
+            bool refilled = spin_until(refill_spin, ready);
+            // Collection can consume almost the whole probe when the owner
+            // had to wake. Allow one short commit-to-refill interval only
+            // after ownership has actually returned to the scheduler.
+            if (!refilled && channel.state.load(std::memory_order_acquire) == Impl::State::Idle)
+                refilled = spin_until(4us, ready);
+            if (refilled)
                 refill_spin = std::min(refill_spin + 2us, 20us);
             else if (channel.state.load(std::memory_order_acquire) == Impl::State::Completed)
                 refill_spin = std::max(refill_spin / 2, 2us);

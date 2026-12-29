@@ -305,8 +305,7 @@ Arm64DarwinKernel::socket_kevent_ready(const NetworkSocket& socket, bool read) c
         const auto control_ready = !queue.ancillary.empty() &&
             queue.ancillary.front().byte_offset == queue.read_offset;
         if (count != 0 || eof || control_ready) {
-            const auto generation = (queue.read_offset + count) * 4U +
-                                    (control_ready ? 2U : 0U) + eof;
+            const auto generation = queue.read_generation(eof, control_ready);
             return SocketReady { static_cast<std::int64_t>(count), eof, generation };
         }
     } else if (socket.host) {

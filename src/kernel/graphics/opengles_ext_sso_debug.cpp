@@ -105,9 +105,9 @@ namespace {
 
 void OpenGlesHle::register_ext_sso_debug(UserlandHleRegistry& registry)
 {
-    const auto add = [this, &registry](std::string symbol, auto handler) {
+    const auto add = [this, &registry](std::string_view symbol, auto handler) {
         registry.register_function("/OpenGLES.framework/OpenGLES",
-            std::move(symbol), [this, handler](UserlandHleCall& call) {
+            symbol, [this, handler](UserlandHleCall& call) {
                 auto* context = current_context(call);
                 if (!context) {
                     call.set_return(0);

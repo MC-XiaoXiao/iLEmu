@@ -206,10 +206,16 @@ std::size_t AddressSpace::BackingPointerHash::operator()(
 }
 
 AddressSpace::AddressSpace()
-    : observed_shared_write_tracking_epoch_ {
+    : AddressSpace(std::make_shared<SharedPageMap>(), std::make_shared<FilePageCache>())
+{
+}
+
+AddressSpace::AddressSpace(std::shared_ptr<SharedPageMap> pages, std::shared_ptr<FilePageCache> cache)
+    : pages_ { std::move(pages) }
+    , observed_shared_write_tracking_epoch_ {
         GuestPageBacking::shared_write_tracking_epoch()
     }
-    , file_page_cache_ { std::make_shared<FilePageCache>() }
+    , file_page_cache_ { std::move(cache) }
 {
 }
 
@@ -454,6 +460,14 @@ std::uint8_t** AddressSpace::jit_instruction_page_table()
     auto lock = write_lock();
     if (!jit_instruction_page_table_) {
         jit_instruction_page_table_ = std::make_unique<JitPageTableStorage>();
+        // The JIT binds instruction and data tables together. Populate the
+        // newly allocated tables with one resident walk under this gate.
+        const auto* scope = parallel_scope();
+        if (jit_page_table_enabled_ && !jit_read_page_table_ && !jit_write_page_table_ &&
+            !(scope && (scope->enabled_ || (scope->lease_ && scope->lease_->held())))) {
+            ensure_jit_page_tables_locked();
+            return jit_instruction_page_table_->entries();
+        }
         for (const auto& [address, page] : pages_->pages) {
             static_cast<void>(page);
             refresh_jit_page_locked(address);
@@ -2456,16 +2470,16 @@ AddressSpace::Page* AddressSpace::ensure_page_locked(std::uint32_t address)
 
 bool AddressSpace::fault_file_page_locked(std::uint32_t address, Page& page,
     const FileMapping& mapping, std::uint64_t file_offset,
-    std::uint32_t byte_count)
+    std::uint32_t byte_count, std::shared_ptr<GuestPageBacking> backing)
 {
     const bool shared = mapping.mode != PageMappingMode::CopyOnWrite;
-    std::shared_ptr<GuestPageBacking> backing;
     if (mapping.transform && mapping.backing->immutable_file_view && byte_count == page_size)
         backing = mapping.transform->try_resident_page(
             *mapping.backing->immutable_file_view, file_offset);
-    if (!backing) {
-        backing = mapping.cache->load_page(
-            mapping.backing, file_offset, byte_count, shared);
+    if (!mapping.transform || !backing) {
+        if (!backing)
+            backing = mapping.cache->load_page(
+                mapping.backing, file_offset, byte_count, shared);
         // Only publish fully initialized resident bytes to the ordinary read
         // and JIT fast paths. Shared mappings use the same page-in path.
         backing->materialize();
@@ -2503,17 +2517,20 @@ bool AddressSpace::fault_file_page_locked(std::uint32_t address, Page& page,
 bool AddressSpace::range_needs_file_fault_locked(
     std::uint32_t address, std::size_t size) const
 {
-    if (size == 0 || range_overflows(address, size))
+    if (size == 0 || range_overflows(address, size) || file_mappings_.empty())
         return false;
     const auto first = page_base(address);
     const auto end = page_range_end(address, size);
     for (std::uint64_t base = first; base < end; base += page_size) {
         const auto current = static_cast<std::uint32_t>(base);
-        const auto* page = find_page_locked(current);
-        if ((page == nullptr || !page->backing) &&
-            find_file_mapping_locked(current) != nullptr) {
+        if (const auto* page = find_page_locked(current); page && page->backing)
+            continue;
+        const auto after = file_mappings_.upper_bound(current);
+        if (after != file_mappings_.begin() && current < std::prev(after)->second.end)
             return true;
-        }
+        if (after == file_mappings_.end() || after->first >= end)
+            break;
+        base = after->first - page_size;
     }
     return false;
 }
@@ -2530,33 +2547,66 @@ bool AddressSpace::fault_file_pages(std::uint32_t address, std::size_t size)
     ensure_unique_page_map_locked();
     const auto first = page_base(address);
     const auto end = page_range_end(address, size);
-    for (std::uint64_t base = first; base < end; base += page_size) {
-        const auto current = static_cast<std::uint32_t>(base);
-        const auto* page = find_page_locked(current);
-        if (page != nullptr && page->backing)
-            continue;
+    auto entry = file_mappings_.upper_bound(first);
+    if (entry != file_mappings_.begin())
+        --entry;
+    auto hint = pages_->pages.end();
+    for (; entry != file_mappings_.end() && entry->first < end; ++entry) {
+        const auto& [start, mapping] = *entry;
+        const auto stop = std::min(end, mapping.end);
+        for (std::uint64_t base = std::max(first, start); base < stop; base += page_size) {
+            const auto current = static_cast<std::uint32_t>(base);
+            auto* page = find_page_locked(current);
+            if (page && page->backing)
+                continue;
+            const auto offset = mapping.file_offset + (base - start);
+            const auto available = mapping.backing->end_offset - offset;
+            const auto install = [&](std::uint32_t va, Page* slot, std::uint64_t file_offset,
+                                     std::uint32_t count, std::shared_ptr<GuestPageBacking> backing) {
+                performance_counters().record_page_miss();
+                if (!slot) {
+                    const auto resident = pages_->pages.emplace_hint(hint, va, Page {});
+                    if (end - va > page_size)
+                        hint = std::next(resident);
+                    slot = &resident->second;
+                    cache_page_locked(va, *slot);
+                }
+                if (!fault_file_page_locked(va, *slot, mapping, file_offset, count, std::move(backing)))
+                    return false;
+                refresh_jit_page_locked(va);
+                return true;
+            };
 
-        const auto mapping_after = file_mappings_.upper_bound(current);
-        if (mapping_after == file_mappings_.begin())
-            continue;
-        const auto mapping_entry = std::prev(mapping_after);
-        const auto mapping_start = mapping_entry->first;
-        const auto& mapping = mapping_entry->second;
-        if (current >= mapping.end)
-            continue;
-        performance_counters().record_page_miss();
-
-        const auto file_offset = mapping.file_offset + base - mapping_start;
-        const auto byte_count =
-            static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                page_size, mapping.backing->end_offset - file_offset));
-        auto [resident, inserted] = pages_->pages.try_emplace(current);
-        if (inserted)
-            cache_page_locked(current, resident->second);
-        if (!fault_file_page_locked(
-                current, resident->second, mapping, file_offset, byte_count))
-            return false;
-        refresh_jit_page_locked(current);
+            // Batch only demanded, absent full pages within this precise
+            // mapping and file extent. Never span an overlay, COW resident,
+            // transform, sparse gap, or partial final page.
+            if (stop - base >= 2U * page_size && !page && !mapping.transform &&
+                mapping.mode == PageMappingMode::CopyOnWrite &&
+                (mapping.backing->immutable_file_view || mapping.backing->immutable_snapshot)) {
+                const auto limit = std::min<std::uint64_t>(guest_file_read_batch_pages,
+                    std::min(stop - base, available) / page_size);
+                std::size_t count = 1;
+                while (count < limit && !find_page_locked(
+                        static_cast<std::uint32_t>(base + count * page_size)))
+                    ++count;
+                if (count > 1) {
+                    std::array<std::shared_ptr<GuestPageBacking>, guest_file_read_batch_pages> pages;
+                    if (mapping.cache->load_immutable_pages(mapping.backing, offset,
+                            std::span { pages }.first(count))) {
+                        for (std::size_t i = 0; i < count; ++i) {
+                            if (!install(static_cast<std::uint32_t>(base + i * page_size), nullptr,
+                                    offset + i * page_size, page_size, std::move(pages[i])))
+                                return false;
+                        }
+                        base += (count - 1U) * page_size;
+                        continue;
+                    }
+                }
+            }
+            if (!install(current, page, offset,
+                    static_cast<std::uint32_t>(std::min<std::uint64_t>(page_size, available)), {}))
+                return false;
+        }
     }
     return true;
 }
@@ -4073,25 +4123,10 @@ AddressSpace::mapping_region_at_or_after(std::uint32_t address) const
 
 std::unique_ptr<AddressSpace> AddressSpace::clone() const
 {
-    auto result = std::make_unique<AddressSpace>();
     std::unique_lock source_lock { mutex_, std::defer_lock };
     if (!owns_exclusive_access())
         source_lock.lock();
-    std::unique_lock destination_lock { result->mutex_ };
-
-    constexpr auto address_space_end = std::uint64_t { 1 } << 32U;
-    std::vector<MappingRegion> non_copy_regions;
-    for (std::uint64_t cursor = 0; cursor < address_space_end;) {
-        const auto region =
-            vm_map_.region_at_or_after(static_cast<std::uint32_t>(cursor));
-        if (!region)
-            break;
-        if (region->inheritance != VmInheritance::Copy)
-            non_copy_regions.push_back(*region);
-        if (region->end >= address_space_end)
-            break;
-        cursor = region->end;
-    }
+    const auto non_copy_regions = vm_map_.non_copy_regions();
 
     // VM_INHERIT_SHARE makes anonymous/private pages aliases in the new task.
     // Materialize demand-zero or lazy file pages before publishing the clone so
@@ -4104,6 +4139,9 @@ std::unique_ptr<AddressSpace> AddressSpace::clone() const
         }
     }
 
+    // Sharing the initial owners avoids constructing and discarding a fresh
+    // cache and page map. share_pages_locked above may have detached pages_.
+    auto result = std::unique_ptr<AddressSpace>(new AddressSpace(pages_, file_page_cache_));
     // Fork can change the write eligibility of every parent-private backing.
     invalidate_native_mirrors_locked();
     auto* source = const_cast<AddressSpace*>(this);
@@ -4170,7 +4208,6 @@ std::unique_ptr<AddressSpace> AddressSpace::clone() const
         }
     }
     pages_->shared.store(true, std::memory_order_release);
-    result->pages_ = pages_;
     result->resident_current_ = resident_current_.load();
     result->mapped_page_count_ = mapped_page_count_.load();
     result->file_mappings_ = file_mappings_;
@@ -4194,14 +4231,12 @@ std::unique_ptr<AddressSpace> AddressSpace::clone() const
         translation_profile_mapping_generation_.load(
             std::memory_order_acquire),
         std::memory_order_release);
-    result->mapping_leases_ = mapping_leases_;
-    // Pending host observers belong to the original address space. A child
-    // unmap must not invalidate a parent's suspended call (or inherit it).
-    std::erase_if(result->mapping_leases_, [](const auto& entry) {
-        return entry.second.observation_only;
-    });
+    // Never copy pending host observers or their per-page read lists.
+    for (const auto& lease : mapping_leases_) {
+        if (!lease.second.observation_only)
+            result->mapping_leases_.insert(result->mapping_leases_.end(), lease);
+    }
     result->next_mapping_lease_token_ = next_mapping_lease_token_;
-    result->file_page_cache_ = file_page_cache_;
     result->immutable_cache_ = immutable_cache_;
     if (immutable_guard()) {
         // The child must verify its own mappings and inherited overlays.

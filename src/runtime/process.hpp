@@ -205,6 +205,13 @@ struct Runtime {
         HostResourceController& host_resources)
     {
         const auto next_epoch = work_epoch.begin_transition();
+        // Spawn creates and installs the child synchronously. There is no
+        // previous image, compiler work or activation hold to tear down.
+        if (fresh_spawn_address_space && !execution_prepare_task && precompile_tasks.empty()) {
+            if (jit_work_signal)
+                jit_work_signal->notify_work();
+            return next_epoch;
+        }
         frame_continuation = { };
         if (kernel)
             kernel->clear_display_observations();

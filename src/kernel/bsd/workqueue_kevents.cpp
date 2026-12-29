@@ -191,13 +191,13 @@ bool CompatibilityKernel::workqueue_kevent_bucket_active(
 }
 
 std::optional<std::uint64_t>
-CompatibilityKernel::workqueue_kevent_deadline() const
+CompatibilityKernel::workqueue_kevent_deadline(std::optional<KqueueTable::const_iterator> entry) const
 {
     if (workqueue_timer_snapshot_ &&
         workqueue_timer_snapshot_->generation == workqueue_observation_generation_)
         return workqueue_timer_snapshot_->deadline;
     std::optional<std::uint64_t> deadline;
-    const auto queue = kqueues_.find(darwin::kqueue::workqueue_descriptor);
+    const auto queue = entry ? *entry : kqueues_.find(darwin::kqueue::workqueue_descriptor);
     if (pthread_runtime_.workqueue_open() && !workqueue_kevent_queued_ &&
         queue != kqueues_.end()) {
         for (const auto& event : queue->second) {

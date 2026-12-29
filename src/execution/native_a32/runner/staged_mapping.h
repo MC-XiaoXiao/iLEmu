@@ -3,9 +3,11 @@
 
 // Caller holds vm_op_lock. The anonymous reservation stays inaccessible
 // until every byte and the final non-executable permissions are installed.
-static int stage_mapping(const IlemuA32Range *range, const uint8_t *data, bool stopped)
+static int stage_mapping(const IlemuA32Range *range, const uint8_t *data)
 {
     const uint32_t base = range->address, size = range->size;
+    if (size > ILEMU_A32_SLOT_EXTENSION)
+        return EINVAL;
     const int prot = native_protection(range->protection);
     const unsigned flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
     long result = runner_syscall(__NR_mmap2, base, size, PROT_NONE, flags, -1, 0);
@@ -34,10 +36,8 @@ static int stage_mapping(const IlemuA32Range *range, const uint8_t *data, bool s
             error = syscall_error(CALL(__NR_munmap, base, size, 0));
         if (error)
             return error;
-        if (!stopped) {
-            vm_op_unlock();
-            begin_quiesce();
-        }
+        vm_op_unlock();
+        begin_quiesce();
         result = runner_syscall(__NR_mmap2, base, size, PROT_READ | PROT_WRITE, flags, -1, 0);
         error = syscall_error(result);
         if (!error && (uintptr_t)result != base) {
@@ -59,10 +59,8 @@ static int stage_mapping(const IlemuA32Range *range, const uint8_t *data, bool s
                 update_occupancy(base / ILEMU_A32_PAGE_SIZE, size / ILEMU_A32_PAGE_SIZE, true);
             }
         }
-        if (!stopped) {
-            end_quiesce();
-            vm_op_lock();
-        }
+        end_quiesce();
+        vm_op_lock();
         return error;
     }
     if ((uintptr_t)runner_syscall(__NR_mmap2, staging_base, size, PROT_NONE, flags, -1, 0) != staging_base)

@@ -1228,9 +1228,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                          : (virtual_descriptors_.contains(fd) ? 2U : 0U));
             return;
         case darwin::fcntl_command::set_status_flags:
-            if (file_status_flags_.contains(fd)) {
+            if (const auto status = file_status_flags_.find(fd); status != file_status_flags_.end()) {
                 const DarwinFileFlags flags { shared_state_->darwin_version };
-                file_status_flags_[fd].replace(flags.mutable_status(), registers[2] + 1U);
+                status->second.replace(flags.mutable_status(), registers[2] + 1U);
             }
             bsd_success(cpu, 0);
             return;
@@ -1482,11 +1482,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 }
                 guest_path = "/" + relative.generic_string();
             }
-            std::vector<std::byte> bytes(guest_path.size() + 1U);
-            std::transform(guest_path.begin(), guest_path.end(), bytes.begin(),
-                [](char character) {
-                    return static_cast<std::byte>(character);
-                });
+            const auto bytes = std::as_bytes(std::span { guest_path.c_str(), guest_path.size() + 1U });
             if (!memory_.copy_to_user(registers[2], bytes)) {
                 bsd_error(cpu, bsd_support::bad_address);
                 return;

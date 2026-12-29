@@ -21,6 +21,10 @@
 #include <sys/types.h>
 #include <vector>
 
+#if defined(__ANDROID__)
+#include <sched.h>
+#endif
+
 struct iovec;
 
 namespace ilemu::execution::native_a32 {
@@ -120,6 +124,11 @@ public:
 
     struct AsyncChannel {
         unsigned index {}, mach_slot {};
+        unsigned slow_replies {};
+#if defined(__ANDROID__)
+        cpu_set_t placement {};
+        unsigned placement_uses {};
+#endif
         pid_t tid {};
         bool leased {}, direct {};
         std::mutex publication;
@@ -166,6 +175,10 @@ public:
         return map_data_supported_ && supports_run_repair();
     }
     [[nodiscard]] bool supports_run_repair() const noexcept { return run_repair_supported_; }
+    [[nodiscard]] bool supports_tracked_read_repair() const noexcept
+    {
+        return tracked_read_repair_ && tracked_write_guards_ && supports_run_repair();
+    }
     [[nodiscard]] bool supports_private_write_repair() const noexcept
     {
         return private_write_repair_supported_ && supports_run_repair() && inline_batch_limit_ != 0;
@@ -224,6 +237,7 @@ public:
     std::optional<std::uint32_t> find_anywhere_range(
         std::uint32_t base, std::uint32_t size, std::uint32_t limit);
     void push(std::uint32_t base, const NativePageBytes&);
+    void push_range(std::uint32_t base, std::span<const std::byte> bytes);
     NativePageBytes pull(std::uint32_t base);
     PulledPage pull_and_protect(std::uint32_t base, unsigned permissions);
     // Return the first matched error after draining the batch. Commit every
@@ -307,6 +321,7 @@ private:
     bool immutable_supported_ = false;
     bool map_data_supported_ = false;
     bool private_write_repair_supported_ = false;
+    bool tracked_read_repair_ = false;
     bool canonical_run_supported_ = false;
     std::uint32_t alias_token_ = 0;
     pid_t pid_ = -1;

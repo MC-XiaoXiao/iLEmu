@@ -34,7 +34,7 @@ public:
 
     bool retained() const noexcept { return owned_ || pinned_; }
 
-    void reset(NativePage&& page)
+    void reset(NativePage&& page, bool same_image = false)
     {
         if (page.private_write_safe && !page.shared_storage &&
             page.permissions == (unsigned(NativeAccess::Read) | unsigned(NativeAccess::Write))) {
@@ -43,7 +43,7 @@ public:
         } else if (page.immutable_image) {
             pinned_ = std::move(page.immutable_image);
             owned_.reset();
-        } else {
+        } else if (!owned_ || !same_image) {
             if (!owned_)
                 owned_ = std::make_unique_for_overwrite<NativePageBytes>();
             *owned_ = page.bytes;

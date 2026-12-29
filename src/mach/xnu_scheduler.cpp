@@ -163,15 +163,14 @@ std::size_t XnuScheduler::remove_process(std::uint32_t process)
         task_qos_policies_.erase(process);
         return 0;
     }
-    const std::vector<XnuThreadId> process_threads {
-        process_iterator->second.begin(), process_iterator->second.end()
-    };
-    for (const auto thread : process_threads) {
-        static_cast<void>(remove_thread(thread));
-    }
+    // remove_thread erases the process index with its last thread. Count
+    // down so we never consult that index after the final removal.
+    const auto count = process_iterator->second.size();
+    for (auto remaining = count; remaining; --remaining)
+        static_cast<void>(remove_thread(*process_iterator->second.begin()));
     task_history_.erase(process);
     task_qos_policies_.erase(process);
-    return process_threads.size();
+    return count;
 }
 
 bool XnuScheduler::replace_process_threads(
@@ -187,10 +186,15 @@ bool XnuScheduler::replace_process_threads(
     const bool installed = processor && processor_contexts_[*processor] == survivor;
     current->second.user_ticks = 0;
     const auto& owned = process_threads_.at(survivor.process);
-    const std::vector<XnuThreadId> previous { owned.begin(), owned.end() };
-    for (const auto thread : previous)
-        static_cast<void>(remove_thread(thread,
-            thread != survivor && pending_ticks ? pending_ticks(thread) : 0));
+    if (owned.size() == 1U) {
+        static_cast<void>(remove_thread(survivor));
+    } else {
+        // Keep a snapshot across the caller's pending-tick queries.
+        const std::vector<XnuThreadId> previous { owned.begin(), owned.end() };
+        for (const auto thread : previous)
+            static_cast<void>(remove_thread(thread,
+                thread != survivor && pending_ticks ? pending_ticks(thread) : 0));
+    }
     static_cast<void>(register_thread(survivor, base_priority));
     threads_.at(survivor).user_ticks = user_ticks;
     // exec replaces the task image, not the current native thread context.
@@ -959,8 +963,9 @@ bool XnuScheduler::activate_native_slice(const XnuScheduledSlice& slice)
 std::optional<XnuScheduledSlice> XnuScheduler::choose_next_for_execution(
     std::size_t processor, std::optional<XnuThreadId> preferred, Selection selection)
 {
-    PerformanceLatencyScope latency { PerfLatencyKind::SchedulerSelection,
-        performance_counters().cpu_source_diagnostics_enabled() };
+    std::optional<PerformanceLatencyScope> latency;
+    if (performance_counters().cpu_source_diagnostics_enabled())
+        latency.emplace(PerfLatencyKind::SchedulerSelection);
     if (processor >= processor_run_queues_.size())
         return std::nullopt;
     ThreadRecord* selected_record;
@@ -1048,8 +1053,9 @@ XnuPreemption XnuScheduler::evaluate_preemption(const XnuThreadSchedulingInfo* c
 {
     if (equal_peer)
         *equal_peer = false;
-    PerformanceLatencyScope latency { PerfLatencyKind::SchedulerPreemptionCheck,
-        performance_counters().cpu_source_diagnostics_enabled() };
+    std::optional<PerformanceLatencyScope> latency;
+    if (performance_counters().cpu_source_diagnostics_enabled())
+        latency.emplace(PerfLatencyKind::SchedulerPreemptionCheck);
     const auto observe = [](XnuPreemption result) {
         const auto perf_result = [&] {
             switch (result) {
@@ -1143,8 +1149,9 @@ bool XnuScheduler::complete_slice(XnuThreadId thread,
     XnuSliceCharge charge, XnuSliceCompletion completion,
     XnuTimeAccounting time_accounting)
 {
-    PerformanceLatencyScope latency { PerfLatencyKind::SchedulerSliceCompletion,
-        performance_counters().cpu_source_diagnostics_enabled() };
+    std::optional<PerformanceLatencyScope> latency;
+    if (performance_counters().cpu_source_diagnostics_enabled())
+        latency.emplace(PerfLatencyKind::SchedulerSliceCompletion);
     const auto iterator = threads_.find(thread);
     if (iterator == threads_.end() || !iterator->second.execution_pending) {
         return false;
@@ -1554,11 +1561,11 @@ void XnuScheduler::advance_scheduler_time(std::uint64_t consumed_ticks)
     expire_depressions();
     elapsed_since_scheduler_tick_ =
         saturating_add(elapsed_since_scheduler_tick_, consumed_ticks);
+    if (elapsed_since_scheduler_tick_ < scheduler_tick_ticks_)
+        return;
     const auto elapsed_ticks =
         elapsed_since_scheduler_tick_ / scheduler_tick_ticks_;
     elapsed_since_scheduler_tick_ %= scheduler_tick_ticks_;
-    if (elapsed_ticks == 0)
-        return;
     // XNU samples the runnable thread count every five seconds using
     // fixed-point exponential averages with 1, 5, and 15 minute constants.
     const auto sample_interval = 5ULL * guest_ticks_per_second_;

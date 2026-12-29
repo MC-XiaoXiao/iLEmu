@@ -656,6 +656,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         immutable_supported_ = (greeting.extensions & ILEMU_A32_EXT_IMMUTABLE) != 0;
         map_data_supported_ = (greeting.extensions & ILEMU_A32_EXT_MAP_DATA) != 0;
         private_write_repair_supported_ = (greeting.extensions & ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR) != 0;
+        tracked_read_repair_ = (greeting.extensions & ILEMU_A32_EXT_TRACKED_READ_REPAIR) != 0;
         start_cancelled_ = nullptr;
         if (hello.page_size != ILEMU_A32_PAGE_SIZE ||
             (hello.capabilities & required_capabilities) != required_capabilities)
@@ -753,8 +754,10 @@ RunnerClient::AsyncChannel& RunnerClient::acquire_channel(std::uint32_t slot, bo
         ++layout_generation_; // pthread stack and alternate signal stack.
     }
 #if defined(__ANDROID__)
-    ExchangeScope::place_carrier(best->tid, direct);
+    ExchangeScope::place_carrier(best->tid, direct, best->placement, best->placement_uses);
 #endif
+    if (best->mach_slot != slot || best->direct != direct)
+        best->slow_replies = 0;
     best->direct = direct;
     best->mach_slot = slot;
     {
@@ -850,6 +853,8 @@ RunnerClient::RunOutcome RunnerClient::run_async(AsyncChannel& channel, const Cp
     const auto size = static_cast<std::uint32_t>(cursor - frames.request_bytes);
     header.payload_size = static_cast<std::uint32_t>(size - sizeof(header));
     std::memcpy(frames.request_bytes, &header, sizeof(header));
+    // The request release publishes this hint. Older helpers ignore it.
+    frames.flags = channel.direct ? 0U : unsigned(ILEMU_A32_ASYNC_WORKER);
     {
         std::lock_guard publication(channel.publication);
         if (!++channel.generation)
@@ -868,20 +873,32 @@ RunnerClient::RunOutcome RunnerClient::run_async(AsyncChannel& channel, const Cp
     }
     // Only this receiver can park the slot. A non-listening state during
     // the bounded probe therefore means the carrier has published.
-    if (!spin_for_reply(frames.reply, channel.direct, background)) {
+    // A direct owner always retains its 80 us WALT window. Only a worker
+    // with repeated long blocking waits uses the existing 12 us budget
+    // instead of 40 us. Repairs and the first fast reply reset the streak.
+    const bool train = !channel.direct && !background && !repair;
+    const bool shorten = train && channel.slow_replies >= ILEMU_A32_SLOW_WAITS;
+    bool late = false;
+    if (!spin_for_reply(frames.reply, channel.direct, background || shorten)) {
         std::uint32_t expected = ILEMU_A32_LISTENING;
         if (__atomic_compare_exchange_n(&frames.reply.state, &expected, ILEMU_A32_WAITING, false,
                 __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
             // Start the transport budget only once the published request needs a blocking wait.
-            const auto deadline = Clock::now() + transport_timeout;
+            const auto start = Clock::now();
+            const auto deadline = start + transport_timeout;
             const timespec interval { 0, 20000000 };
+            bool slept = false;
             while (__atomic_load_n(&frames.reply.state, __ATOMIC_RELAXED) == ILEMU_A32_WAITING) {
                 if (Clock::now() >= deadline)
                     system_error("async carrier timed out", ETIMEDOUT);
-                syscall(SYS_futex, &frames.reply.state, FUTEX_WAIT, ILEMU_A32_WAITING, &interval, nullptr, 0);
+                if (syscall(SYS_futex, &frames.reply.state, FUTEX_WAIT, ILEMU_A32_WAITING,
+                        &interval, nullptr, 0) == 0)
+                    slept = true;
             }
+            late = train && slept && Clock::now() - start >= 80us;
         }
     }
+    channel.slow_replies = next_slow_waits(channel.slow_replies, late);
     const auto length = take_frame(&frames.reply);
     std::memcpy(&header, frames.reply_bytes, sizeof(header));
     if (length < sizeof(header) || length > sizeof(frames.reply_bytes) ||
@@ -1193,7 +1210,14 @@ void RunnerClient::unmap(std::uint32_t base, std::uint32_t size)
 
 void RunnerClient::push(std::uint32_t base, const NativePageBytes& bytes)
 {
-    const IlemuA32Range range { base, ILEMU_A32_PAGE_SIZE, 0 };
+    push_range(base, bytes);
+}
+
+void RunnerClient::push_range(std::uint32_t base, std::span<const std::byte> bytes)
+{
+    if (bytes.empty() || bytes.size() > ILEMU_A32_MAX_RANGE || bytes.size() % native_page_size)
+        throw std::invalid_argument("invalid native refresh range");
+    const IlemuA32Range range { base, static_cast<std::uint32_t>(bytes.size()), 0 };
     command(ILEMU_A32_PUSH, bytes_of(range), bytes, {});
 }
 
@@ -1998,7 +2022,9 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
     }
     bool run = false;
     bool offered_reply = false;
-    bool skip_spin = fallback == StreamFallback::StreamReply;
+    // StreamReply only governs a missed slot. A shared range repair can
+    // complete during the normal probe, just like a one-page repair.
+    bool skip_spin = false;
     const bool use_exchange = exchange_active_ && !pending.empty() && received_.empty();
 #if defined(__ANDROID__)
     if (auto* scope = ExchangeScope::current(); use_exchange && scope) {

@@ -896,8 +896,13 @@ public:
     [[nodiscard]] FilePageCacheStats stats() const;
 
 private:
+    friend class AddressSpace;
     friend class FileMappingPreparation;
     friend class PreparedFilePages;
+    // Full aligned private pages only. A failed eligibility check leaves
+    // the output untouched for the ordinary lazy and zero-tail paths.
+    bool load_immutable_pages(const std::shared_ptr<GuestFileBacking>& mapping,
+        std::uint64_t file_offset, std::span<std::shared_ptr<GuestPageBacking>> pages);
     [[nodiscard]] std::vector<std::shared_ptr<GuestPageBacking>>
         shared_vnode_pages(int file_descriptor, std::uint64_t first_offset);
     static void resize_shared_page_locked(GuestPageBacking& page,
@@ -921,7 +926,9 @@ private:
     };
 
     struct Key {
-        std::string path;
+        // Probes borrow the mapping path. Published keys borrow the stable
+        // owning string in pages_by_path_ until their index entry is erased.
+        std::string_view path;
         GuestFileGeneration generation;
         std::uint64_t generation_revision { };
         ContentIdentity content_identity;
@@ -961,7 +968,7 @@ private:
 
     [[nodiscard]] static Key file_page_key(const GuestFileBacking& mapping,
         std::uint64_t file_offset, std::uint32_t byte_count, bool shared_vnode);
-    void insert_page_locked(const Key& key, std::shared_ptr<GuestPageBacking> page);
+    void insert_page_locked(Key key, const std::shared_ptr<GuestPageBacking>& page);
     void maintain_pages_locked();
     void erase_path_locked(const std::string& path);
     void touch_identity_locked(
@@ -981,8 +988,16 @@ private:
     std::map<std::string, Identity> identities_;
     std::list<std::string> identity_lru_;
     void erase_indexed_page_locked(PageList::value_type entry);
+    struct PathHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view path) const noexcept
+        {
+            return std::hash<std::string_view> {}(path);
+        }
+    };
+    std::unordered_map<std::string, std::vector<PageList::value_type>,
+        PathHash, std::equal_to<>> pages_by_path_;
     std::unordered_map<Key, PageRecord, KeyHash> pages_;
-    std::unordered_map<std::string, std::vector<PageList::value_type>> pages_by_path_;
     PageList lru_;
     // Eviction drops only our strong reference. A live mapping can still
     // supply the original physical page for this exact generation.

@@ -255,6 +255,15 @@ public:
         mutable std::optional<ExecutableBackingIdentity> identity;
         [[nodiscard]] std::optional<std::uint32_t> read32(
             const AddressSpace& memory, std::uint32_t address) const noexcept;
+        // The complete page identity is valid only for this pinned RX mapping.
+        [[nodiscard]] bool covers_identity(const AddressSpace& memory,
+            std::uint32_t address, std::size_t size) const noexcept
+        {
+            return !instruction_overlay && size && size <= page_size && address >= base &&
+                address - base <= page_size - size &&
+                memory.executable_content_generation() == generation &&
+                !backing->shared_write_tracking_enabled();
+        }
         [[nodiscard]] std::optional<ExecutableBackingIdentity> backing_identity(
             const AddressSpace& memory, std::uint32_t address,
             std::size_t size) const noexcept;
@@ -782,6 +791,7 @@ private:
         // that a departing peer has finished reading the map.
         std::atomic<bool> shared { false };
     };
+    AddressSpace(std::shared_ptr<SharedPageMap> pages, std::shared_ptr<FilePageCache> cache);
     struct PageLookupChunk {
         // Walk sparse chunks in guest-address order without chasing tree
         // nodes or examining every empty slot during fork.
@@ -920,7 +930,7 @@ private:
         std::vector<std::shared_ptr<GuestPageBacking>>* output);
     bool fault_file_page_locked(std::uint32_t address, Page& page,
         const FileMapping& mapping, std::uint64_t file_offset,
-        std::uint32_t byte_count);
+        std::uint32_t byte_count, std::shared_ptr<GuestPageBacking> backing = {});
     [[nodiscard]] PageLookupChunk& writable_lookup_chunk_locked(std::size_t index);
     void cache_page_locked(std::uint32_t address, Page& page);
     void uncache_page_locked(std::uint32_t address);
@@ -1032,7 +1042,7 @@ private:
     void set_vm_translation_locked(std::size_t index, std::uint8_t permissions);
     void trim_vm_translations_locked(std::uint32_t address, std::uint64_t end,
         std::uint8_t permissions);
-    std::shared_ptr<SharedPageMap> pages_ { std::make_shared<SharedPageMap>() };
+    std::shared_ptr<SharedPageMap> pages_;
     // File-backed vm_map entries remain range metadata until a guest access
     // faults an individual page into pages_. This mirrors XNU's vnode pager and
     // avoids constructing thousands of page objects during mmap.

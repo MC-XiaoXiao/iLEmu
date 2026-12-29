@@ -230,21 +230,23 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
         observing_writes_ = observe_writes;
     }
     CpuRunResult result;
-    const auto started = std::chrono::steady_clock::now();
-    auto next_sample = started;
+    auto execution_started = std::chrono::steady_clock::now();
     const auto max_deadline = std::chrono::steady_clock::time_point::max();
     const auto budget = std::max(host_budget, std::chrono::nanoseconds::zero());
     const auto deadline =
         cooperative && !single_step
-            ? (budget >= max_deadline - started ? max_deadline
-                                                : started + budget)
+            ? (budget >= max_deadline - execution_started ? max_deadline
+                                                          : execution_started + budget)
             : max_deadline;
     const auto translations = executor_->translation_count();
     TranslationMetrics metrics { process_id };
     auto& counters = performance_counters();
     auto* observer = counters.enabled() ? &metrics : nullptr;
     std::uint64_t execution_ns = 0;
-    Cpu::SvcOffer offer;
+    // Deferred exits and kernel-view fast traps never install an offer.
+    // Build the variant and callback only on the first serial slow path.
+    std::optional<Cpu::SvcOffer> offer;
+    std::uint32_t previous_syscall = 0;
     const bool allow_offers = !single_step && !cpu.guest_debugging_enabled() &&
         !backend_write_observer_ && !counters.cpu_source_diagnostics_enabled();
     auto* entry = execution::KernelEntryScope::current();
@@ -260,8 +262,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             result.reason = result.reason | cpu.requested_halt_reason_;
             break;
         }
-        const auto execution_started = next_sample == decltype(started) {}
-            ? std::chrono::steady_clock::now() : std::exchange(next_sample, {});
+        auto* pending = offer && offer->complete ? &*offer : nullptr;
         const auto run = executor_->run(cpu.state_, source_,
             { .tick_budget = ticks - std::min(ticks, result.ticks_consumed),
                 .mode = single_step ? execution::ExecutionMode::SingleStep
@@ -269,23 +270,24 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                 .deadline = deadline, .translation_observer = observer,
                 .block_end_pc = std::nullopt,
                 .guest_thread_incarnation = cpu.independent_thread_incarnation_,
-                .svc_batch = offer.complete && !offer.calls ? &offer.batch : nullptr,
-                .register_calls = offer.calls, .sampled_at = execution_started });
+                .svc_batch = pending && !pending->calls ? &pending->batch : nullptr,
+                .register_calls = pending ? pending->calls : nullptr, .sampled_at = execution_started });
         execution_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - execution_started)
                 .count());
-        const bool replayed = offer.calls && offer.calls->completed;
-        offer.used_results = offer.complete && !offer.calls && offer.batch.completed &&
-            std::holds_alternative<execution::SvcBatch::Results>(offer.batch.request);
-        if (offer.complete) {
-            if (const auto count = offer.calls ? offer.calls->completed : offer.batch.completed) {
-                offer.complete(count);
+        const bool replayed = pending && pending->calls && pending->calls->completed;
+        if (offer)
+            offer->used_results = pending && !pending->calls && pending->batch.completed &&
+                std::holds_alternative<execution::SvcBatch::Results>(pending->batch.request);
+        if (pending) {
+            if (const auto count = pending->calls ? pending->calls->completed : pending->batch.completed) {
+                pending->complete(count);
                 result.svc_calls += count;
                 counters.record_svc(count);
             }
-            offer.complete = nullptr;
-            offer.calls = nullptr;
+            pending->complete = nullptr;
+            pending->calls = nullptr;
         }
         if (run.ticks_consumed > UINT64_MAX - result.ticks_consumed)
             throw std::overflow_error("CPU execution tick count overflow");
@@ -375,15 +377,19 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                         result.reason | Dynarmic::HaltReason::UserDefined2;
                     break;
                 }
-                if (allow_offers)
-                    cpu.svc_offer_ = &offer;
+                if (allow_offers) {
+                    if (!offer)
+                        offer.emplace();
+                    offer->previous_syscall = previous_syscall;
+                    cpu.svc_offer_ = &*offer;
+                }
                 {
                     const UnlockGuard unlocked { lock };
                     cpu.svc_handler_(cpu, *run.svc);
                 }
                 cpu.svc_offer_ = nullptr;
             }
-            offer.previous_syscall = *run.svc == 0x80U ? cpu.state_.registers[12] : 0;
+            previous_syscall = *run.svc == 0x80U ? cpu.state_.registers[12] : 0;
             // The post-service deadline check is also the next backend's
             // entry sample. Never include the unlocked handler in CPU time.
             if (!result.host_yielded && cooperative && !single_step &&
@@ -391,7 +397,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                 !callback_fault_ &&
                 (host_checkpoint_requested_ ||
                     execution::GuestCooperationScope::requested() ||
-                    (next_sample = std::chrono::steady_clock::now()) >= deadline)) {
+                    (execution_started = std::chrono::steady_clock::now()) >= deadline)) {
                 result.host_yielded = true;
                 ++result.host_yield_checks;
             }
@@ -410,6 +416,9 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
         if (!run.svc && !replayed)
             throw std::logic_error(
                 "independent executor returned without a boundary");
+        // Cooperative SVC continuations already sampled after the handler.
+        if (!run.svc || !cooperative)
+            execution_started = std::chrono::steady_clock::now();
     }
     result.translated_code = executor_->translation_count() != translations;
     result.host_execution_ns = execution_ns;

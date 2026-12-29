@@ -167,10 +167,13 @@ public:
     execution::NativePageResult snapshot_page(
         std::uint32_t address, execution::NativeAccess access) override
     {
+        execution::NativePageResult result;
         const auto permission = native_permission(access);
         TaskVmEvents::Scope actor { memory_.task_vm_events() };
-        if (!memory_.prepare_file_access(address, 1, permission))
-            return { .fault = execution_fault(address, permission, 5U) };
+        if (!memory_.prepare_file_access(address, 1, permission)) {
+            result.fault = execution_fault(address, permission, 5U);
+            return result;
+        }
 
         memory_.account_vm_access_locked(address, 1, permission, true);
         if (!memory_.range_accessible_locked(address, 1, permission)) {
@@ -178,16 +181,19 @@ public:
                 address, 1, MemoryPermission::None);
             fault_ = MemoryFault { address, 1, permission,
                 "unmapped address or protection failure" };
-            return { .fault = execution_fault(address, permission, mapped ? 13U : 5U) };
+            result.fault = execution_fault(address, permission, mapped ? 13U : 5U);
+            return result;
         }
 
         if (memory_.range_needs_file_fault_locked(address, 1) &&
             !memory_.fault_file_pages(address, 1)) {
             fault_ = MemoryFault { address, 1, permission, "file page fault failed" };
-            return { .fault = execution_fault(address, permission, 5U) };
+            result.fault = execution_fault(address, permission, 5U);
+            return result;
         }
 
         const auto base = native_page_base(address);
+        bool fresh_zero = false;
         if (permission == MemoryPermission::Write) {
             const auto* page = memory_.find_page_locked(base);
             constexpr auto rw = unsigned(MemoryPermission::Read | MemoryPermission::Write);
@@ -205,11 +211,13 @@ public:
                 !mutable_file_source(*page->backing);
             if (demand_zero || private_cow || (page && page->copy_may_observe_shared)) {
                 auto* target = memory_.ensure_page_locked(base);
+                fresh_zero = demand_zero && !target->backing;
                 static_cast<void>(memory_.writable_backing_locked(base, *target, nullptr, true));
                 memory_.refresh_jit_page_locked(base);
             }
         }
-        execution::NativePageResult result { .page = mirror_page(base, false) };
+        // Fill the caller's result in place, including on the fault/retry path.
+        fill_mirror(result.page, base, false, {}, fresh_zero);
         if (!result.page)
             result.incompatibility = "the guest page has a separate instruction overlay";
         return result;
@@ -480,11 +488,18 @@ public:
     std::optional<execution::NativePage> mirror_page(std::uint32_t base, bool speculative,
         std::shared_ptr<GuestPageBacking> cached = {})
     {
-        // Construct the 4 KiB image in the returned optional, after validation.
         std::optional<execution::NativePage> mirror;
-        if (base != native_page_base(base) ||
-            !memory_.range_accessible_locked(base, 1, MemoryPermission::None))
-            return mirror;
+        if (base == native_page_base(base) &&
+            memory_.range_accessible_locked(base, 1, MemoryPermission::None))
+            fill_mirror(mirror, base, speculative, std::move(cached), false);
+        return mirror;
+    }
+
+    void fill_mirror(std::optional<execution::NativePage>& mirror,
+        std::uint32_t base, bool speculative, std::shared_ptr<GuestPageBacking> cached,
+        bool fresh_zero)
+    {
+        // Both callers have validated this page under the lease.
         // Take the physical read lock before publishing a speculative
         // translation. A concurrent descriptor writer can decline the offer.
         const bool cache_hit = static_cast<bool>(cached);
@@ -494,11 +509,11 @@ public:
             if (!cached->has_immutable_bytes()) {
                 lock = cached->try_lock_instruction_read();
                 if (!lock)
-                    return mirror;
+                    return;
             }
             auto [entry, inserted] = memory_.pages_->pages.try_emplace(base);
             if (!inserted)
-                return mirror;
+                return;
             auto& resident = entry->second;
             page = &resident;
             resident.backing = std::move(cached);
@@ -513,11 +528,11 @@ public:
             page = memory_.find_page_locked(base);
         }
         if (page && page->instructions)
-            return mirror;
+            return;
 
         const auto permissions = translated_permissions(base, page);
         if (permissions == 0)
-            return mirror;
+            return;
 
         if (page && page->backing) {
             auto& backing = *page->backing;
@@ -534,21 +549,36 @@ public:
                 !backing.shared_write_tracking_enabled();
             if (backing.has_immutable_bytes()) {
                 if (speculative && !cache_hit)
-                    return mirror;
+                    return;
             } else if (!lock && !private_bytes) {
                 lock = speculative ? backing.try_lock_instruction_read() : backing.lock_instruction_read();
                 if (!lock)
-                    return mirror;
+                    return;
             }
-            auto& result = mirror.emplace();
-            // FilePageCache reflects descriptor writes into mutable resident
-            // pages before COW, even when there is no writable guest alias.
-            if (shares_writes ? can_track_external_writes(backing) : mutable_file_source(backing)) {
-                result.external_write_token = backing.pin_shared_write_generation();
-                result.external_write_generation = result.external_write_token->load(
-                    std::memory_order_acquire);
+            // Sample reflected writes before copying the page.
+            const bool track = shares_writes ? can_track_external_writes(backing)
+                                             : mutable_file_source(backing);
+            auto token = track ? backing.pin_shared_write_generation() : nullptr;
+            const auto generation = token ? token->load(std::memory_order_acquire) : 0;
+            if (fresh_zero) {
+                // A first anonymous store just allocated zeroed backing.
+                mirror.emplace();
+            } else {
+                // Construct the aggregate directly in the optional. The
+                // returned array initializes bytes without first clearing
+                // them or moving a page-sized temporary into the result.
+                struct Image {
+                    const GuestPageBacking& source;
+                    operator execution::NativePage() const
+                    {
+                        return { {}, source.copy_bytes(), {} };
+                    }
+                };
+                mirror.emplace(Image { backing });
             }
-            std::memcpy(result.bytes.data(), backing.bytes().data(), page_size);
+            auto& result = *mirror;
+            result.external_write_token = std::move(token);
+            result.external_write_generation = generation;
             result.storage = backing.storage_identity();
             result.write_generation = page->write_generation;
             result.shared_write_generation = backing.shared_write_generation();
@@ -573,7 +603,7 @@ public:
                 result.immutable_image = { page->backing, backing.bytes().data() };
         } else {
             if (memory_.find_file_mapping_locked(base))
-                return mirror;
+                return;
             mirror.emplace(); // Anonymous demand-zero page.
         }
         mirror->permissions = permissions;
@@ -582,7 +612,6 @@ public:
         if (memory_.native_write_tracked_pages_.insert(base) && memory_.jit_write_page_table_ &&
             memory_.jit_write_page_table_->entries()[base / page_size])
             memory_.refresh_jit_page_locked(base, JitPageRefresh::Write);
-        return mirror;
     }
 
     std::optional<execution::NativePage> read_ahead_page(std::uint32_t first,

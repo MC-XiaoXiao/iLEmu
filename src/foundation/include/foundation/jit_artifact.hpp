@@ -30,8 +30,6 @@
 #include <unordered_map>
 #include <vector>
 
-#include <tsl/robin_map.h>
-
 #include "foundation/arm_cpu_model.hpp"
 #include "foundation/content_identity.hpp"
 #include "foundation/cpu.hpp"
@@ -556,21 +554,19 @@ private:
         std::uint64_t translation_nanoseconds { };
         bool boot_working_set { };
     };
-    class ResidentKey;
     struct ArtifactRecord {
         std::shared_ptr<const BlockArtifact> artifact;
-        std::size_t resident_bytes { };
-        std::list<ResidentKey>::iterator lru_position;
         bool loaded_from_disk { };
         bool startup_prefetched { };
         bool startup_prefetch_used { };
-        std::uint64_t benefit_generation { };
-        std::uint64_t benefit_hits { };
         bool boot_working_set { };
         bool retention_checked { };
-        // robin_map relocates records only under the exclusive store lock.
+        // Slot storage grows only under the exclusive store lock.
         // Readers use atomic_ref for the lifetime of their shared lock.
         alignas(std::atomic_ref<bool>::required_alignment) mutable bool recently_used { };
+        std::size_t resident_bytes { };
+        std::uint64_t benefit_generation { };
+        std::uint64_t benefit_hits { };
 
         [[nodiscard]] bool retention_ready() const noexcept
         {
@@ -683,8 +679,76 @@ private:
             return left == *right;
         }
     };
-    using ArtifactMap = tsl::robin_map<ResidentKey,
-        ArtifactRecord, JitArtifactKeyPointerHash, JitArtifactKeyPointerEqual>;
+    // One slot per resident. Bucket chains, both recency partitions and
+    // the free list use indices, so growing storage cannot invalidate links.
+    // Entry pointers are local to a locked operation and never cross insert.
+    class ArtifactMap {
+        using Index = std::uint32_t;
+        static constexpr Index none = UINT32_MAX;
+        struct Entry {
+            ResidentKey first;
+            ArtifactRecord second;
+            Index older = none;
+            Index newer = none;
+            Index chain = none;
+        };
+        std::vector<Entry> slots_;
+        std::vector<Index> buckets_;
+        Index free_ = none;
+        Index oldest_ = none;
+        Index newest_ = none;
+        Index first_boot_ = none;
+        std::size_t size_ {};
+
+        [[nodiscard]] Index index(const Entry* entry) const noexcept
+        {
+            return static_cast<Index>(entry - slots_.data());
+        }
+        [[nodiscard]] Index& bucket(std::size_t hash) noexcept
+        {
+            return buckets_[hash & (buckets_.size() - 1U)];
+        }
+        void unlink(Entry* entry) noexcept;
+        void append(Entry* entry) noexcept;
+    public:
+        using iterator = Entry*;
+        ArtifactMap();
+        [[nodiscard]] static constexpr iterator end() noexcept { return nullptr; }
+        [[nodiscard]] std::size_t size() const noexcept { return size_; }
+        [[nodiscard]] bool empty() const noexcept { return !size_; }
+        [[nodiscard]] iterator front() noexcept
+        {
+            return oldest_ == none ? nullptr : &slots_[oldest_];
+        }
+        [[nodiscard]] iterator next(iterator entry) noexcept
+        {
+            return entry->newer == none ? nullptr : &slots_[entry->newer];
+        }
+        [[nodiscard]] iterator find(const ResidentKey& key) noexcept
+        {
+            for (auto id = bucket(key.hash()); id != none; id = slots_[id].chain) {
+                auto& slot = slots_[id];
+                if (JitArtifactKeyPointerEqual {}(slot.first, key))
+                    return &slot;
+            }
+            return nullptr;
+        }
+        [[nodiscard]] iterator find(const JitArtifactKey& key) noexcept
+        {
+            return find(ResidentKey { &key });
+        }
+        [[nodiscard]] iterator find(const JitArtifactKey* key) noexcept
+        {
+            return find(ResidentKey { key });
+        }
+        [[nodiscard]] bool contains(const ResidentKey& key) noexcept { return find(key); }
+        [[nodiscard]] bool contains(const JitArtifactKey* key) noexcept { return find(key); }
+        iterator insert_absent(ResidentKey key, ArtifactRecord record);
+        void erase(iterator entry) noexcept;
+        void touch(iterator entry) noexcept;
+        bool rotate(iterator entry) noexcept;
+        void promote(iterator entry) noexcept;
+    };
     using DiskArtifactMap = std::unordered_map<JitArtifactKey,
         DiskArtifactRecord, JitArtifactKeyPointerHash, JitArtifactKeyPointerEqual>;
     using PendingWritebackMap =
@@ -698,7 +762,6 @@ private:
         Failed,
     };
 
-    [[nodiscard]] bool lru_entry_already_hot(const ArtifactRecord& record) const;
     void touch_locked(ArtifactMap::iterator iterator) const;
     void erase_resident_locked(ArtifactMap::iterator iterator) const;
     void admit_transient_native_locked(const JitArtifactLookup& lookup) const noexcept;
@@ -759,13 +822,11 @@ private:
 
     mutable std::shared_mutex mutex_;
     // Pointer-keyed resident and pending metadata is anchored by the immutable
-    // artifact shared_ptr in each value. Their order lists borrow the same key.
+    // artifact shared_ptr in each value.
     mutable ArtifactMap artifacts_;
 #if defined(__ANDROID__)
     std::shared_ptr<JitNativeSessionPool> native_session_pool_;
 #endif
-    mutable std::list<ResidentKey> lru_;
-    mutable std::list<ResidentKey>::iterator boot_lru_begin_;
     mutable PendingWritebackMap pending_writebacks_;
     mutable std::list<const JitArtifactKey*> writeback_order_;
     mutable DiskReadFlightMap disk_read_flights_;
@@ -809,10 +870,12 @@ private:
     mutable std::atomic<std::uint64_t> transient_retries_ { };
     std::thread writeback_thread_;
     mutable JitArtifactStoreStats stats_;
-    mutable std::atomic<std::uint64_t> lookups_ { };
-    mutable std::atomic<std::uint64_t> memory_hits_ { };
+    // Count an immediate RAM hit once. Expand it into the public lookup,
+    // hit and provenance counters together when taking a snapshot.
+    mutable std::atomic<std::uint64_t> resident_hits_ { };
+    mutable std::atomic<std::uint64_t> other_lookups_ { };
+    mutable std::atomic<std::uint64_t> other_memory_hits_ { };
     mutable std::atomic<std::uint64_t> misses_ { };
-    mutable std::atomic<std::uint64_t> memory_published_lookups_ { };
     mutable std::atomic<std::uint64_t> native_pack_lookups_ { };
     mutable std::atomic<std::uint64_t> validation_successes_ { };
     mutable std::atomic<std::uint64_t> native_imported_ { };

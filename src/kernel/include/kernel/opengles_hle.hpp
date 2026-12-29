@@ -620,7 +620,14 @@ private:
             std::size_t pointer, std::size_t index) const;
     };
     using StateSetter = void (OpenGlesHle::*)(const StateCall&);
-    UserlandHleRegistry::Handler setter(StateSetter apply);
+    StateCall state_call(UserlandHleCall& call);
+    // Bind the member at compile time. The registry only needs to store
+    // the task pointer, even on ABIs with two-word member pointers.
+    template<StateSetter Apply>
+    UserlandHleRegistry::Handler setter()
+    {
+        return [this](UserlandHleCall& call) { (this->*Apply)(state_call(call)); };
+    }
     struct GuestFrontend {
         struct Command {
             std::string_view symbol;

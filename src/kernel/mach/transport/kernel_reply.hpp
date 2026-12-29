@@ -50,7 +50,7 @@ inline std::optional<TaskRpcDestination> validate_kernel_rpc_locked(
     const ProcessContext& process, std::span<const std::uint32_t> registers,
     std::uint32_t bits, std::uint32_t reply_name, std::uint32_t request_size,
     std::uint32_t minimum_reply_size, bool complex, TargetValidator&& validates_target,
-    std::span<const std::byte> captured = {})
+    std::span<const std::byte> captured = {}, bool direct_copyout = false)
 {
     using namespace mach_support;
     constexpr auto send_receive = darwin::mach_message::option_send |
@@ -82,7 +82,9 @@ inline std::optional<TaskRpcDestination> validate_kernel_rpc_locked(
     // Only this reply port can contend with the immediate receive. A waiter
     // on an unrelated port must not disable RPCs for the entire task. Port
     // sets are excluded above; selected tickets have already left the index.
-    if (queue == state.mach_queues.end() || !queue->second.empty() ||
+    // mach_reply_port creates only a right, and the last dequeue erases
+    // the queue. A direct copyout never dereferences or posts to that queue.
+    if ((queue == state.mach_queues.end() ? !direct_copyout : !queue->second.empty()) ||
         state.mach_receive_waiters.first(*reply))
         return std::nullopt;
     return TaskRpcDestination { *object, *reply };
@@ -93,11 +95,12 @@ inline std::optional<TaskRpcDestination> validate_task_rpc_locked(
     const ProcessContext& process, std::span<const std::uint32_t> registers,
     std::uint32_t bits, std::uint32_t reply_name, std::uint32_t request_size,
     std::uint32_t minimum_reply_size, bool complex = false,
-    std::span<const std::byte> captured = {})
+    std::span<const std::byte> captured = {}, bool direct_copyout = false)
 {
     return validate_kernel_rpc_locked(memory, state, process, registers, bits,
         reply_name, request_size, minimum_reply_size, complex,
-        [&](std::uint32_t object) { return state.task_port_pids.contains(object); }, captured);
+        [&](std::uint32_t object) { return state.task_port_pids.contains(object); },
+        captured, direct_copyout);
 }
 
 // Validate an uncontended fixed task RPC before dispatching in-kernel.

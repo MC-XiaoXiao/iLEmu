@@ -523,6 +523,8 @@ struct SocketPairOpenDescription {
     std::shared_ptr<SocketPairLifetime> lifetime;
     std::uint32_t side { };
     std::shared_ptr<SocketReceiveQueue> receive_queue;
+    // Shared by dup/fork, but never by the opposite end of the pair.
+    std::atomic_uint64_t empty_read_generation { };
 
     SocketPairOpenDescription(std::shared_ptr<SocketPairLifetime> pair_lifetime,
         std::uint32_t endpoint_side);
@@ -2905,6 +2907,13 @@ struct SocketReceiveQueue {
     std::deque<std::byte> bytes;
     std::deque<KernelSharedState::SocketAncillaryRecord> ancillary;
     std::uint64_t read_offset {};
+
+    // Under socket_mutex the receive tail counts all bytes ever appended.
+    // Reads and flushes move bytes into read_offset without moving the tail.
+    [[nodiscard]] std::uint64_t read_generation(bool eof, bool control_ready = false) const
+    {
+        return (read_offset + bytes.size()) * 4U + (control_ready ? 2U : 0U) + eof;
+    }
 
     void flush()
     {

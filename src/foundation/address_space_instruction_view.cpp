@@ -31,10 +31,7 @@ AddressSpace::ImmutableExecutablePage::backing_identity(
 {
     // This identity covers the whole resident page. The same mapping/content
     // stamp that protects instruction reads also revokes its RX/COW eligibility.
-    if (instruction_overlay || size == 0 || size > page_size || address < base ||
-        address - base > page_size - size ||
-        memory.executable_content_generation() != generation ||
-        backing->shared_write_tracking_enabled())
+    if (!covers_identity(memory, address, size))
         return std::nullopt;
     if (!identity) {
         try {

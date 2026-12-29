@@ -45,42 +45,49 @@ static void leave_vm(void)
         wake_private(&runner_locks[ACTIVE_VM_USERS], 1);
 }
 
-static void enter_vm(void)
+// Take the reference before dropping vm_op_lock. A mapper holding that
+// lock can now rely on a zero user count until it publishes the final
+// permissions. Never wait for the quiescer while holding its VM lock.
+static void enter_vm_locked(void)
 {
-    for (;;) {
-        const uint32_t epoch = __atomic_load_n(&runner_locks[QUIESCE_EPOCH], __ATOMIC_ACQUIRE);
-        if (quiescing()) {
-            wait_private(&runner_locks[QUIESCE_EPOCH], epoch);
-            continue;
-        }
-        __atomic_add_fetch(&runner_locks[ACTIVE_VM_USERS], 1, __ATOMIC_SEQ_CST);
-        if (!quiescing())
-            return;
-        leave_vm();
+    while (quiescing()) {
+        // State 2 registers waiters under the lock. FUTEX_WAIT rechecks
+        // the word if the quiescer opens the gate before we can sleep.
+        uint32_t *gate = &runner_locks[QUIESCE_REQUESTED];
+        __atomic_store_n(gate, 2, __ATOMIC_SEQ_CST);
+        vm_op_unlock();
+        wait_private(gate, 2);
+        vm_op_lock();
     }
+    __atomic_add_fetch(&runner_locks[ACTIVE_VM_USERS], 1, __ATOMIC_SEQ_CST);
+    vm_op_unlock();
 }
 
 static void begin_quiesce(void)
 {
     lock_word(&runner_locks[QUIESCE_MUTEX]);
+    // Close admission under the same lock as the reference increment.
+    // Existing users may need the VM lock to complete a fault and leave.
+    vm_op_lock();
     __atomic_store_n(&runner_locks[QUIESCE_REQUESTED], 1, __ATOMIC_SEQ_CST);
     uint32_t users = __atomic_load_n(&runner_locks[ACTIVE_VM_USERS], __ATOMIC_SEQ_CST);
     if (users) {
+        vm_op_unlock();
         for (unsigned i = 0; i < ILEMU_A32_MAX_ASYNC_CHANNELS; ++i)
             if (__atomic_load_n(&async_carriers[i].running, __ATOMIC_SEQ_CST))
                 shorten_timer(&async_carriers[i]);
         while ((users = __atomic_load_n(&runner_locks[ACTIVE_VM_USERS], __ATOMIC_SEQ_CST)))
             wait_private(&runner_locks[ACTIVE_VM_USERS], users);
+        vm_op_lock();
     }
-    vm_op_lock();
 }
 
 static void end_quiesce(void)
 {
+    const uint32_t gate = __atomic_exchange_n(&runner_locks[QUIESCE_REQUESTED], 0, __ATOMIC_SEQ_CST);
     vm_op_unlock();
-    __atomic_store_n(&runner_locks[QUIESCE_REQUESTED], 0, __ATOMIC_SEQ_CST);
-    __atomic_add_fetch(&runner_locks[QUIESCE_EPOCH], 1, __ATOMIC_RELEASE);
-    wake_private(&runner_locks[QUIESCE_EPOCH], INT_MAX);
+    if (gate == 2)
+        wake_private(&runner_locks[QUIESCE_REQUESTED], INT_MAX);
     unlock_word(&runner_locks[QUIESCE_MUTEX]);
 }
 
@@ -93,7 +100,8 @@ static bool interrupted(const struct Carrier *carrier)
 static bool park_guest(struct Carrier *carrier, uint32_t pc)
 {
     leave_vm();
-    enter_vm();
+    vm_op_lock();
+    enter_vm_locked();
     uint64_t now;
     if (interrupted(carrier) || !(page_flags(pc) & ILEMU_A32_EXEC) ||
         !read_monotonic(carrier, &now) || now >= carrier->watchdog_deadline_ns)

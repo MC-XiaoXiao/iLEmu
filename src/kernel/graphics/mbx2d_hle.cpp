@@ -62,9 +62,6 @@ Mbx2dHle::Mbx2dHle(UserlandHleRegistry& registry,
     , presentation_tracker_ { std::move(presentations) }
     , renderer_owner_ { allocate_gles_renderer_owner() }
     , host_graphics_ { shared_gles_renderer() }
-    , renderer_lifetime_ {
-        std::make_shared<GlesRendererOwner>(host_graphics_, renderer_owner_) }
-    , command_encoder_ { host_graphics_->create_command_encoder() }
 {
     if (registry.routine_policy() == UserlandHleRegistry::RoutinePolicy::PreferFirmware)
         guest_ = GuestFrontend { };
@@ -72,10 +69,9 @@ Mbx2dHle::Mbx2dHle(UserlandHleRegistry& registry,
         [this](UserlandHleCall& call, UserlandHleRegistry::Handler handler) {
             enter_graphics_call(call, std::move(handler));
         });
-    const auto add = [&](std::string symbol,
+    const auto add = [&](std::string_view symbol,
                          UserlandHleRegistry::Handler handler) {
-        registry.register_function(
-            std::string { mbx2d_image }, std::move(symbol), std::move(handler));
+        registry.register_function(mbx2d_image, symbol, std::move(handler));
     };
     add("_mbx2DInitialize", [this](UserlandHleCall& call) {
         initialized_ = true;
@@ -229,21 +225,29 @@ Mbx2dHle::Mbx2dHle(UserlandHleRegistry& registry,
         call.set_return(mbx_success);
     });
 
-    registry.register_prefix(std::string { mbx2d_image }, "_mbx2D",
+    registry.register_prefix(mbx2d_image, "_mbx2D",
         [this](UserlandHleCall& call) { deferred(call); });
-    registry.register_prefix(std::string { mbx2d_image }, "_mbx3D",
+    registry.register_prefix(mbx2d_image, "_mbx3D",
         [this](UserlandHleCall& call) { deferred(call); });
-    registry.register_prefix(std::string { mbx2d_image }, "_mbxYUV",
+    registry.register_prefix(mbx2d_image, "_mbxYUV",
         [this](UserlandHleCall& call) { deferred(call); });
 }
 
 void Mbx2dHle::enter_graphics_call(UserlandHleCall& call,
     UserlandHleRegistry::Handler handler, bool captured)
 {
+    // Registration, fork and exec need no renderer admission record.
+    // All MBX entry points pass this gate before using the backend.
+    if (!renderer_lifetime_) {
+        if (!command_encoder_)
+            command_encoder_ = host_graphics_->create_command_encoder();
+        renderer_lifetime_ = std::make_shared<GlesRendererOwner>(host_graphics_, renderer_owner_);
+    }
     if (!renderer_lifetime_->activate()) {
         call.suspend_for_host(
             [this] {
-                return renderer_lifetime_->active() ||
+                // A sibling may have terminated MBX. Retry through the lazy gate.
+                return !renderer_lifetime_ || renderer_lifetime_->active() ||
                        GlesRendererOwner::capacity();
             },
             [this, captured, handler = std::move(handler)](UserlandHleCall& resumed) {
@@ -324,8 +328,6 @@ void Mbx2dHle::reset_renderer()
     release_client_renderer_resources();
     release_core_surface_references();
     renderer_owner_ = allocate_gles_renderer_owner();
-    renderer_lifetime_ =
-        std::make_shared<GlesRendererOwner>(host_graphics_, renderer_owner_);
     next_client_host_source_ = 1;
     contexts_.clear();
     next_context_ = first_context_handle;
@@ -339,13 +341,17 @@ void Mbx2dHle::reset_renderer()
 
 void Mbx2dHle::inherit_state(const Mbx2dHle& parent, AddressSpace& memory)
 {
+    inherit_client_state(parent, memory);
+    surface_store_->inherit_state(*parent.surface_store_);
+}
+
+void Mbx2dHle::inherit_client_state(const Mbx2dHle& parent, AddressSpace& memory)
+{
     cancel_pending_work();
     sync_lease_.reset();
     release_client_renderer_resources();
     release_core_surface_references();
     renderer_owner_ = allocate_gles_renderer_owner();
-    renderer_lifetime_ =
-        std::make_shared<GlesRendererOwner>(host_graphics_, renderer_owner_);
     next_client_host_source_ = 1;
     contexts_ = parent.contexts_;
     next_context_ = parent.next_context_;
@@ -372,7 +378,6 @@ void Mbx2dHle::inherit_state(const Mbx2dHle& parent, AddressSpace& memory)
         }
     }
     presentation_tracker_ = parent.presentation_tracker_;
-    surface_store_->inherit_state(*parent.surface_store_);
 }
 
 void Mbx2dHle::set_display(std::shared_ptr<DisplayState> display)

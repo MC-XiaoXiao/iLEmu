@@ -400,26 +400,40 @@ void CompatibilityKernel::dispatch_bsd_lseek(Cpu& cpu)
         static_cast<std::uint32_t>(result >> 32U));
 }
 
+void CompatibilityKernel::dispatch_bsd_readlink(Cpu& cpu, const std::string& path)
+{
+    const auto& registers = cpu.registers();
+    if (registers[2] > bsd_support::maximum_io) {
+        bsd_error(cpu, bsd_support::invalid_argument);
+        return;
+    }
+    const auto host = resolve_guest_path(cpu, path, false);
+    std::error_code error;
+    if (!std::filesystem::is_symlink(host, error)) {
+        bsd_error(cpu, error ? bsd_support::darwin_filesystem_error(error)
+                             : bsd_support::invalid_argument);
+        return;
+    }
+    const auto target = std::filesystem::read_symlink(host, error).string();
+    if (error) {
+        bsd_error(cpu, bsd_support::darwin_filesystem_error(error));
+        return;
+    }
+    const auto count = std::min<std::size_t>(target.size(), registers[2]);
+    const auto bytes = std::as_bytes(std::span { target }.first(count));
+    if (!memory_.copy_to_user(registers[1], bytes)) {
+        bsd_error(cpu, bsd_support::bad_address);
+        return;
+    }
+    bsd_success(cpu, static_cast<std::uint32_t>(count));
+}
+
 bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
 {
     // Shared publication can finish before this task updates its descriptor paths.
     if (!file_rename_effects_.empty())
         return false;
     const auto& r = cpu.registers();
-    if (number == darwin::syscall::fcntl) {
-        // Reject locking, metadata and signature commands before contending
-        // for the filesystem lock. Those paths can wait or perform host I/O.
-        switch (r[1]) {
-        case darwin::fcntl_command::get_path:
-        case darwin::fcntl_command::set_no_sigpipe:
-        case darwin::fcntl_command::get_no_sigpipe:
-        case darwin::fcntl_command::set_no_cache:
-        case darwin::fcntl_command::set_read_ahead:
-            break;
-        default:
-            return false;
-        }
-    }
     const std::lock_guard lock { shared_state_->filesystem_mutex };
     if (shared_state_->shared_file_writer->pending() || !shared_state_->file_io.empty() ||
         shared_state_->filesystem_renames_pending.load(std::memory_order_acquire))
@@ -450,36 +464,44 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
         return true;
     }
     if (number == 199 || number == darwin::syscall::fcntl) {
-        const auto fd = r[0];
-        const auto file = regular_file_open_descriptions_.find(fd);
-        if (file == regular_file_open_descriptions_.end() || !file_descriptors_.contains(fd) ||
-            !file->second->is_regular_file() || file->second->posix_shared_memory ||
-            file->second.use_count() != 1 || descriptor_guards_.contains(fd) ||
-            duplicated_descriptors_.contains(fd) || virtual_descriptors_.contains(fd) ||
-            virtual_block_descriptors_.contains(fd) || fsevent_descriptors_.contains(fd) ||
-            host_sockets_.contains(fd) || socket_options_.contains(fd) ||
-            socket_pair_endpoints_.contains(fd) || kqueues_.contains(fd))
+        const auto duplicate = duplicated_descriptors_.find(r[0]);
+        const auto fd = duplicate == duplicated_descriptors_.end() ? r[0] : duplicate->second;
+        const auto path = file_descriptors_.find(fd);
+        if (path == file_descriptors_.end() || descriptor_guards_.contains(r[0]) ||
+            descriptor_guards_.contains(fd))
             return false;
         if (number == 199) {
-            // The open description is already resolved. No lazy open can
-            // reacquire filesystem_mutex while the cursor is locked.
+            const auto file = regular_file_open_descriptions_.find(fd);
+            if (file == regular_file_open_descriptions_.end() || !file->second->is_regular_file() ||
+                file->second->posix_shared_memory || virtual_block_descriptors_.contains(fd) ||
+                virtual_descriptors_.contains(fd) || !file_offsets_.contains(fd))
+                return false;
+            // The existing description avoids lazy open under filesystem_mutex.
+            // dup/fork share the cursor lock across SEEK_CUR and the update.
             dispatch_bsd_lseek(cpu);
             return true;
         }
-
-        if (r[1] == darwin::fcntl_command::get_path) {
-            // The host path bounds the lexical guest suffix plus
-            // its leading slash. Include the terminating NUL in preflight.
-            const auto length = file_descriptors_.at(fd).native().size();
-            if (length > 4094U)
-                return false;
-            const auto capacity = static_cast<std::uint32_t>(length + 2U);
-            if (!memory_.private_anonymous_range(r[2], capacity) ||
-                !memory_.accessible(r[2], capacity, MemoryPermission::Write) ||
-                memory_.has_executable_pages(r[2], capacity))
-                return false;
-        }
+        // F_GETPATH needs only the pinned lexical path, including directories.
+        const auto length = path->second.native().size();
+        if (r[1] != darwin::fcntl_command::get_path || length > 4094U)
+            return false;
+        const auto capacity = static_cast<std::uint32_t>(length + 2U);
+        if (!memory_.private_anonymous_range(r[2], capacity) ||
+            !memory_.accessible(r[2], capacity, MemoryPermission::Write) ||
+            memory_.has_executable_pages(r[2], capacity))
+            return false;
         dispatch_bsd_descriptor_memory(cpu, number, true);
+        return true;
+    }
+    if (number == 58U) {
+        if (r[2] > 4096U || (r[2] && (!memory_.private_anonymous_range(r[1], r[2]) ||
+                !memory_.accessible(r[1], r[2], MemoryPermission::Write) ||
+                memory_.has_executable_pages(r[1], r[2]))))
+            return false;
+        const auto path = memory_.read_resident_c_string(r[0]);
+        if (!path)
+            return false;
+        dispatch_bsd_readlink(cpu, *path);
         return true;
     }
     if (number == 6 || number == 399) {
@@ -543,16 +565,23 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
         return false;
     const bool wide = number != 188U && number != 190U;
     const auto size = wide ? 108U : 96U;
-    const auto path = memory_.read_resident_c_string(r[0]);
-    if (!path || !memory_.private_anonymous_range(r[1], size) ||
-        !memory_.accessible(r[1], size, MemoryPermission::Write) ||
-        memory_.has_executable_pages(r[1], size) ||
+    const bool at = number == 470U;
+    const auto output = r[at ? 2 : 1];
+    const auto path = memory_.read_resident_c_string(r[at ? 1 : 0]);
+    // Absolute paths and AT_FDCWD use the ordinary stat resolver.
+    // A relative directory descriptor needs read_guest_path_at on the owner.
+    constexpr auto nofollow = 0x20U;
+    if (!path || (at && ((r[3] & ~nofollow) || path->empty() ||
+            (path->front() != '/' && r[0] != static_cast<std::uint32_t>(-2)))) ||
+        !memory_.private_anonymous_range(output, size) ||
+        !memory_.accessible(output, size, MemoryPermission::Write) ||
+        memory_.has_executable_pages(output, size) ||
         *path == CompassDevice::path || bsd::baseband_device::is_path(*path) ||
         bsd::baseband_device::is_mux_channel_path(*path))
         return false;
     const auto write_device = [&](std::uint32_t minor, bool character, std::uint16_t mode = 0640) {
-        return wide ? write_guest_device_stat64(r[1], minor, character, mode)
-                    : write_guest_device_stat(r[1], minor, character, mode);
+        return wide ? write_guest_device_stat64(output, minor, character, mode)
+                    : write_guest_device_stat(output, minor, character, mode);
     };
     bool copied;
     if (const auto minor = virtual_character_path_minor(*path)) {
@@ -563,7 +592,8 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
         copied = write_device(device->device_number & 0x00ff'ffffU,
             path->starts_with("/dev/rdisk"));
     } else {
-        const bool follow = number == 188U || number == 338U || number == 341U;
+        const bool follow = at ? !(r[3] & nofollow) :
+            number == 188U || number == 338U || number == 341U;
         const auto host = resolve_read_path(cpu, *path, follow);
         auto metadata = hfs_metadata_.query(host, follow, false, -1, hfs::MetadataQueryFields::Stat);
         if (!metadata) {
@@ -571,7 +601,7 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
             return true;
         }
         apply_volume_metadata_locked(*metadata);
-        copied = wide ? write_guest_stat64(r[1], *metadata) : write_guest_stat(r[1], *metadata);
+        copied = wide ? write_guest_stat64(output, *metadata) : write_guest_stat(output, *metadata);
     }
     if (copied)
         bsd_success(cpu, 0);
@@ -1472,36 +1502,10 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
     }
     case 58: { // readlink
         const auto path = memory_.read_c_string(registers[0]);
-        if (!path) {
+        if (!path)
             bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        if (registers[2] > bsd_support::maximum_io) {
-            bsd_error(cpu, bsd_support::invalid_argument);
-            return;
-        }
-        const auto host = resolve_guest_path(cpu, *path, false);
-        std::error_code error;
-        if (!std::filesystem::is_symlink(host, error)) {
-            bsd_error(cpu, error ? bsd_support::darwin_filesystem_error(error)
-                                 : bsd_support::invalid_argument);
-            return;
-        }
-        const auto target = std::filesystem::read_symlink(host, error).string();
-        if (error) {
-            bsd_error(cpu, bsd_support::darwin_filesystem_error(error));
-            return;
-        }
-        const auto count = std::min<std::size_t>(target.size(), registers[2]);
-        std::vector<std::byte> bytes(count);
-        std::transform(target.begin(),
-            target.begin() + static_cast<std::ptrdiff_t>(count), bytes.begin(),
-            [](char character) { return static_cast<std::byte>(character); });
-        if (!memory_.copy_to_user(registers[1], bytes)) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        bsd_success(cpu, static_cast<std::uint32_t>(count));
+        else
+            dispatch_bsd_readlink(cpu, *path);
         return;
     }
     case 128: // rename

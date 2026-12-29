@@ -38,9 +38,9 @@ DeviceMonotonicTime RealtimePacer::device_time_at(
             std::chrono::steady_clock::duration::zero());
     const auto elapsed_nanoseconds =
         std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
-    const auto positive_elapsed =
-        static_cast<std::uint64_t>(elapsed_nanoseconds) /
-        host_nanoseconds_per_device_nanosecond_;
+    auto positive_elapsed = static_cast<std::uint64_t>(elapsed_nanoseconds);
+    if (host_nanoseconds_per_device_nanosecond_ != 1U)
+        positive_elapsed /= host_nanoseconds_per_device_nanosecond_;
     if (positive_elapsed > std::numeric_limits<DeviceMonotonicTime>::max() -
                                initial_device_monotonic_time_) {
         return std::numeric_limits<std::uint64_t>::max();
@@ -51,6 +51,8 @@ DeviceMonotonicTime RealtimePacer::device_time_at(
 std::chrono::nanoseconds RealtimePacer::delay_until(
     DeviceMonotonicTime device_monotonic_time) const
 {
+    if (device_monotonic_time <= initial_device_monotonic_time_)
+        return std::chrono::nanoseconds::zero();
     const auto allowed = allowed_device_monotonic_time();
     if (device_monotonic_time <= allowed) {
         return std::chrono::nanoseconds::zero();
@@ -58,6 +60,8 @@ std::chrono::nanoseconds RealtimePacer::delay_until(
     const auto delay = device_monotonic_time - allowed;
     const auto maximum =
         static_cast<std::uint64_t>(std::chrono::nanoseconds::max().count());
+    if (host_nanoseconds_per_device_nanosecond_ == 1U)
+        return std::chrono::nanoseconds { static_cast<std::int64_t>(std::min(delay, maximum)) };
     if (delay > maximum / host_nanoseconds_per_device_nanosecond_)
         return std::chrono::nanoseconds::max();
     return std::chrono::nanoseconds {
@@ -72,10 +76,13 @@ std::chrono::steady_clock::time_point RealtimePacer::host_deadline_for(
     if (device_monotonic_time <= initial_device_monotonic_time_)
         return initial_host_time_;
     const auto delta = device_monotonic_time - initial_device_monotonic_time_;
+    constexpr auto latest = std::chrono::steady_clock::time_point::max();
     const auto maximum = static_cast<std::uint64_t>(
-        std::chrono::steady_clock::duration::max().count());
-    if (delta >= maximum / host_nanoseconds_per_device_nanosecond_)
-        return std::chrono::steady_clock::time_point::max();
+        std::chrono::duration_cast<std::chrono::nanoseconds>(latest - initial_host_time_).count());
+    const auto limit = host_nanoseconds_per_device_nanosecond_ == 1U
+        ? maximum : maximum / host_nanoseconds_per_device_nanosecond_;
+    if (delta > limit)
+        return latest;
     return initial_host_time_ +
            std::chrono::nanoseconds { static_cast<std::int64_t>(
                delta * host_nanoseconds_per_device_nanosecond_) };

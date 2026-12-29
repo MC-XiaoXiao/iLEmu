@@ -182,74 +182,93 @@ static inline bool probe_request(IlemuA32FrameSlot *slot, const IlemuA32FrameSlo
     return false;
 }
 
-static void wait_for_request(IlemuA32FrameSlot *slot, const IlemuA32FrameSlot *reply_slot)
-{
-    // A client that hasn't taken our reply may need this very CPU. Only
-    // extend the probe through host work if the client is already running.
-    // The final take_frame acquires the payload, so probes need no barrier.
 #if defined(__arm__)
-    if (request_ticks) {
-        const bool use_wfe = runner_wfe_enabled;
-        const uint32_t initial = use_wfe ? runner_ldrex_u32(&slot->state) :
-            __atomic_load_n(&slot->state, __ATOMIC_RELAXED);
-        if (initial != ILEMU_A32_LISTENING) {
-            if (use_wfe)
-                __asm__ volatile("clrex" ::: "memory");
-            return;
-        }
-        const uint64_t start = runner_cntvct();
-        uint32_t budget = unconsumed_ticks;
-        // Only WFE with a verified event stream. Probe publication before
-        // sampling the timer. YIELD never sleeps, so batch its timer reads.
-        const unsigned limit = 4096U;
-        for (unsigned i = 1; i <= limit; ++i) {
-            if (use_wfe)
-                __asm__ volatile("wfe" ::: "memory");
-            else
-                __asm__ volatile("yield");
-            const uint32_t state = use_wfe ? runner_ldrex_u32(&slot->state) :
-                __atomic_load_n(&slot->state, __ATOMIC_RELAXED);
-            if (state != ILEMU_A32_LISTENING) {
-                if (use_wfe)
-                    __asm__ volatile("clrex" ::: "memory");
-                return;
-            }
-            if (!use_wfe && i % 16)
-                continue;
-            const uint64_t elapsed = runner_cntvct() - start;
-            if (elapsed < budget)
-                continue;
-            // Once taken, this reply cannot be republished until a new
-            // request arrives. No need to probe it on every subsequent wake.
-            if (elapsed >= request_ticks || !reply_slot ||
-                __atomic_load_n(&reply_slot->state, __ATOMIC_RELAXED) > ILEMU_A32_WAITING)
-                break;
-            budget = request_ticks;
-        }
+// Specialize the two loops so the event path has no per-wake mode test.
+// Only the final take_frame acquires the payload. Always re-arm the
+// exclusive monitor before WFE and check publication before the timer.
+static inline __attribute__((always_inline)) bool probe_timed_request(
+    IlemuA32FrameSlot *slot, const IlemuA32FrameSlot *reply_slot, bool use_wfe, uint64_t *start)
+{
+    const uint32_t initial = use_wfe ? runner_ldrex_u32(&slot->state) :
+        __atomic_load_n(&slot->state, __ATOMIC_RELAXED);
+    if (initial != ILEMU_A32_LISTENING)
+        return true;
+    *start = runner_cntvct();
+    uint32_t budget = unconsumed_ticks;
+    // Unrelated events can wake WFE. Keep the full cap even for workers.
+    const unsigned max_wakes = 4096U;
+    for (unsigned i = 1; i <= max_wakes; ++i) {
         if (use_wfe)
+            __asm__ volatile("wfe" ::: "memory");
+        else
+            __asm__ volatile("yield");
+        const uint32_t state = use_wfe ? runner_ldrex_u32(&slot->state) :
+            __atomic_load_n(&slot->state, __ATOMIC_RELAXED);
+        if (state != ILEMU_A32_LISTENING)
+            return true;
+        if (!use_wfe && i % 16)
+            continue;
+        const uint64_t elapsed = runner_cntvct() - *start;
+        if (elapsed < budget)
+            continue;
+        // Extend only when the client has already consumed our reply.
+        if (elapsed >= request_ticks || !reply_slot ||
+            __atomic_load_n(&reply_slot->state, __ATOMIC_RELAXED) > ILEMU_A32_WAITING)
+            break;
+        budget = request_ticks;
+    }
+    return false;
+}
+#endif
+
+// Report only handoffs that actually slept and took at least twice the
+// full probe budget. A fast response or a raced park resets the history.
+static bool wait_for_request(IlemuA32FrameSlot *slot, const IlemuA32FrameSlot *reply_slot,
+                             const unsigned *slow_requests)
+{
+#if defined(__arm__)
+    uint64_t start = 0;
+    if (request_ticks) {
+        if (slow_requests && *slow_requests >= ILEMU_A32_SLOW_WAITS)
+            reply_slot = NULL;
+        if (runner_wfe_enabled) {
+            const bool ready = probe_timed_request(slot, reply_slot, true, &start);
             __asm__ volatile("clrex" ::: "memory");
+            if (ready)
+                return false;
+        } else if (probe_timed_request(slot, reply_slot, false, &start)) {
+            return false;
+        }
     } else if (probe_request(slot, reply_slot)) {
-        return;
+        return false;
     }
 #else
+    (void)slow_requests;
     if (probe_request(slot, reply_slot))
-        return;
+        return false;
 #endif
     if (!request_wait_enabled)
-        return;
+        return false;
 
     // Compete with publication and withdrawal before sleeping. A concurrent
     // sender either wins the slot or observes WAITING and wakes us. The
     // kernel rechecks the state, so a wake before FUTEX_WAIT cannot be lost.
     uint32_t expected = ILEMU_A32_LISTENING;
     if (!__atomic_compare_exchange_n(&slot->state, &expected, ILEMU_A32_WAITING,
-                                     false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-        return;
+                                     false, __ATOMIC_RELEASE, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&slot->state, __ATOMIC_RELAXED) != ILEMU_A32_WAITING)
+        return false;
     // Bound the wait even if the client exits. On timeout, interruption or
     // error take_frame still arbitrates between a committed frame and the
     // original socket. The signal path can have guest TLS installed here.
-    (void)runner_syscall(__NR_futex, (uintptr_t)&slot->state, FUTEX_WAIT,
-                         ILEMU_A32_WAITING, (uintptr_t)&request_timeout, 0, 0);
+    const long status = runner_syscall(__NR_futex, (uintptr_t)&slot->state, FUTEX_WAIT,
+                                       ILEMU_A32_WAITING, (uintptr_t)&request_timeout, 0, 0);
+#if defined(__arm__)
+    return slow_requests && !status && request_ticks && runner_cntvct() - start >= 2U * request_ticks;
+#else
+    (void)status;
+    return false;
+#endif
 }
 
 static void receive_next_frame(void)
@@ -262,7 +281,7 @@ static void receive_next_frame(void)
     if (request_offer == NO_OFFER)
         return;
     IlemuA32FrameSlot *slot = &exchange->request;
-    wait_for_request(slot, request_offer == SHARED_REPLY ? &exchange->reply : NULL);
+    (void)wait_for_request(slot, request_offer == SHARED_REPLY ? &exchange->reply : NULL, NULL);
     request_offer = NO_OFFER;
     const uint32_t length = take_frame(slot);
     if (!length || length == ILEMU_A32_WAITING)

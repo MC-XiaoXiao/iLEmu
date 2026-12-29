@@ -74,7 +74,9 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
     const auto safe = [&](const auto& event) {
         switch (event.filter) {
         case filter_mach_port:
-            return !collecting || !(event.filter_flags & darwin::mach_message::option_receive);
+            // Legacy32 reports the ready name and never receives a message.
+            return !collecting || number == 363U ||
+                !(event.filter_flags & darwin::mach_message::option_receive);
         case filter_read: case filter_write: {
             const auto fd = static_cast<std::uint32_t>(event.ident);
             return !collecting || (event.ident <= UINT32_MAX && !kqueues_.contains(fd) &&
