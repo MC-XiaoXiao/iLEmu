@@ -52,10 +52,6 @@ struct JitLaneRole {
 class JitLanePolicy {
 public:
     using Clock = std::chrono::steady_clock;
-    static constexpr auto async_round_limit(bool interactive)
-    {
-        return std::chrono::milliseconds { interactive ? 4 : 16 };
-    }
     static constexpr auto interactive_reserve = std::chrono::microseconds { 1500 };
     static constexpr auto peer_budget = std::chrono::microseconds { 350 };
     static constexpr auto late = std::chrono::microseconds { 600 };
@@ -168,18 +164,6 @@ struct JitSliceAccounting {
             JitLanePolicy::release_reservation(scheduler, slice);
         else if (parallel)
             activate(slice);
-    }
-
-    // A remote commit may already have retired this reservation. Never
-    // dispatch a replacement thread that reused the same guest slot.
-    [[nodiscard]] bool resolve_async(const XnuScheduledSlice& slice,
-        const GuestExecutionRequest& request) const
-    {
-        if (request.skipped_before_entry) {
-            static_cast<void>(scheduler.cancel_reserved_slice(slice));
-            return false;
-        }
-        return scheduler.activate_reserved_slice(slice);
     }
 
     [[nodiscard]] bool commit_entry(const XnuScheduledSlice& slice,

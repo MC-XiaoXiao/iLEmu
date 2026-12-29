@@ -2126,6 +2126,8 @@ public:
         return svc_calls_ == 0U && !host_yield_requested_ && consumed_ < ticks;
     }
 
+    [[nodiscard]] std::uint64_t ticks_consumed() const noexcept { return consumed_; }
+
     CpuRunResult result(Dynarmic::HaltReason reason) const
     {
         return CpuRunResult { reason, consumed_, svc_, svc_calls_, fault_,
@@ -2982,6 +2984,7 @@ public:
             static_cast<std::uint32_t>(execution_slot_),
             single_step ? 1U : ticks };
         const std::unique_lock lock { execution_mutex_ };
+        host_checkpoint_requested_ = false;
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
         callbacks_->single_stepping = single_step;
         // dyld can install its first shared region long after this executor
@@ -3061,7 +3064,8 @@ public:
                 memory_yield_requested_.store(false, std::memory_order_relaxed);
                 reason = single_step ? jit_->Step() : jit_->Run();
                 service_pending_local_clear();
-                if (!memory_yield_requested_.load(std::memory_order_relaxed) ||
+                if (host_checkpoint_requested_ ||
+                    !memory_yield_requested_.load(std::memory_order_relaxed) ||
                     reason != Dynarmic::HaltReason::UserDefined2 ||
                     !callbacks_->can_resume_after_memory_pause(native_ticks) ||
                     guest_preemption_requested_ ||
@@ -3096,6 +3100,7 @@ public:
             result.host_execution_ns = static_cast<std::uint64_t>(
                 std::max<std::int64_t>(0, jit_elapsed.count()));
             result.host_yielded = result.host_yielded ||
+                (host_checkpoint_requested_ && !guest_preemption_requested_) ||
                 memory_yield_requested_.load(std::memory_order_relaxed);
             const bool native_budget_exhausted =
                 native_ticks != 0U && native_ticks < ticks &&
@@ -3316,9 +3321,20 @@ public:
         halt(Dynarmic::HaltReason::UserDefined2);
     }
 
+    void request_host_checkpoint() noexcept
+    {
+        host_checkpoint_requested_ = true;
+        halt(Dynarmic::HaltReason::UserDefined2);
+    }
+
     [[nodiscard]] bool guest_preemption_requested() const noexcept
     {
         return guest_preemption_requested_;
+    }
+
+    [[nodiscard]] std::uint64_t ticks_consumed() const noexcept
+    {
+        return callbacks_->ticks_consumed();
     }
 
     void raise_memory_fault(
@@ -4338,6 +4354,7 @@ private:
     bool immutable_binding_rejected_{};
 #endif
     bool memory_execution_scope_active_ { };
+    bool host_checkpoint_requested_ { };
     std::atomic<bool> memory_yield_requested_ { };
     std::size_t code_cache_size_ { 64U * 1024U * 1024U };
     bool recorded_shared_memory_ { };
@@ -6726,6 +6743,13 @@ void Cpu::request_host_checkpoint() noexcept
 {
     if (active_independent_executor_)
         active_independent_executor_->request_host_checkpoint();
+    if (active_executor_)
+        active_executor_->request_host_checkpoint();
+}
+
+std::uint64_t Cpu::active_ticks_consumed() const noexcept
+{
+    return active_executor_ ? active_executor_->ticks_consumed() : 0U;
 }
 
 Dynarmic::HaltReason Cpu::consume_requested_halt_reason()

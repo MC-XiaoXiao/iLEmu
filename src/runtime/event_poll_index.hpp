@@ -108,6 +108,10 @@ public:
 
     [[nodiscard]] std::uint64_t next_guest_deadline() const { return earliest_.guest; }
     [[nodiscard]] std::int64_t next_host_deadline() const { return earliest_.host; }
+    [[nodiscard]] bool was_dirty(std::size_t slot) const noexcept
+    {
+        return (dirty_[slot / 64] & (std::uint64_t { 1 } << (slot % 64))) != 0;
+    }
 
     [[nodiscard]] std::size_t next()
     {

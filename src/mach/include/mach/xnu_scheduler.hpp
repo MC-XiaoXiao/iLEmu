@@ -308,6 +308,7 @@ public:
         std::size_t processor, XnuThreadId thread);
     [[nodiscard]] bool native_slice_pending(const XnuScheduledSlice&) const;
     bool activate_native_slice(const XnuScheduledSlice&);
+    bool cancel_native_slice(const XnuScheduledSlice&);
     // Read the same eligible local/global head as ordinary selection, without
     // changing Guest state, queue position or runnable age.
     [[nodiscard]] std::optional<XnuThreadId> peek_next_for_processor(
@@ -624,6 +625,16 @@ private:
         void refresh_rank();
     };
 
+    using ThreadMap = std::unordered_map<XnuThreadId, ThreadRecord, XnuThreadIdHash>;
+
+    [[nodiscard]] const TaskHistory* find_task_history(std::uint32_t pid) const
+    {
+        if (pid < task_history_direct_.size())
+            return task_history_direct_[pid];
+        const auto found = task_history_.find(pid);
+        return found == task_history_.end() ? nullptr : &found->second;
+    }
+
     static QueueCandidate queue_candidate(const ThreadRecord& record)
     {
         return { record.id, record.info.scheduled_priority, record.info.realtime_deadline,
@@ -635,12 +646,18 @@ private:
     void visit_candidates(Visit visit, std::size_t queue_limit,
         std::optional<XnuThreadId> preferred) const
     {
+        if (runnable_count_ <= 1U) {
+            const auto* only = age_order_.first;
+            if (only && (queue_limit || preferred == only->id))
+                visit(*only);
+            return;
+        }
         const ThreadRecord* pick = nullptr;
         if (preferred) {
             const auto found = threads_.find(*preferred);
             if (found != threads_.end() && found->second.queued) {
                 pick = &found->second;
-                if (visit(*pick) || runnable_count_ == 1)
+                if (visit(*pick))
                     return;
             }
         }
@@ -723,6 +740,15 @@ private:
     static void begin_runnable_generation(ThreadRecord& record);
     [[nodiscard]] static bool is_runnable_state(XnuThreadState state);
     void transition_state(ThreadRecord& record, XnuThreadState state);
+    void retire_thread(ThreadMap::iterator iterator, std::uint64_t pending_ticks);
+    void make_record_runnable(ThreadRecord& record);
+    void block_record(ThreadRecord& record);
+    void apply_base_priority(ThreadRecord& record, std::int32_t priority);
+    void apply_precedence(ThreadRecord& record, std::int32_t task_priority,
+        std::int32_t importance);
+    void apply_timeshare(ThreadRecord& record, bool timeshare);
+    bool apply_realtime(ThreadRecord& record, std::uint64_t period_ticks,
+        std::uint64_t computation_ticks, std::uint64_t constraint_ticks, bool preemptible);
     void release_processor_context(const ThreadRecord& record);
     void install_processor_context(const ThreadRecord& record, std::size_t processor);
     [[nodiscard]] std::optional<XnuScheduledSlice> choose_next_for_execution(
@@ -761,11 +787,12 @@ private:
 
     RunQueue processor_set_run_queue_;
     std::vector<RunQueue> processor_run_queues_;
-    std::unordered_map<XnuThreadId, ThreadRecord, XnuThreadIdHash> threads_;
+    ThreadMap threads_;
     std::unordered_map<std::uint32_t,
         std::unordered_set<XnuThreadId, XnuThreadIdHash>>
         process_threads_;
     std::unordered_map<std::uint32_t, TaskHistory> task_history_;
+    std::array<TaskHistory*, 1024> task_history_direct_ {};
     std::unordered_map<std::uint32_t, XnuTaskQosPolicy> task_qos_policies_;
     // Host slices do not imply a native context switch. Track the last guest
     // context installed on each emulated processor until a real wait/hold.

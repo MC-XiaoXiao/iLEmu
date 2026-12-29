@@ -10,6 +10,8 @@
 #include "foundation/cpu_run_result.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <cassert>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -37,6 +39,11 @@ namespace {
 thread_local bool execution_channel_active { };
 
 using Clock = std::chrono::steady_clock;
+
+constexpr std::uint64_t channel_bit(std::size_t index)
+{
+    return std::uint64_t { 1 } << index;
+}
 
 inline void spin_pause()
 {
@@ -146,7 +153,8 @@ struct GuestExecutionCoordinator::Impl {
         // Interrupters never need to dereference the borrowed request.
         std::shared_ptr<execution::NativeInterrupt> interrupt;
         std::atomic_flag interrupt_lock = ATOMIC_FLAG_INIT;
-        bool interrupt_active { false };
+        // Packed turn token: (epoch << 2) | (has_native << 1) | active.
+        std::atomic<std::uint64_t> interrupt_state {};
 
         void lock_interrupt() noexcept
         {
@@ -156,20 +164,30 @@ struct GuestExecutionCoordinator::Impl {
 
         void activate_interrupt(GuestExecutionRequest& turn) noexcept
         {
-            lock_interrupt();
             if (async) {
                 turn.cooperation_signal = &cooperation_signal;
                 turn.completion_generation = cooperation_signal.generation();
             }
-            interrupt = turn.native_dispatch ? turn.native_dispatch->interrupt_callback : nullptr;
-            interrupt_active = true;
-            interrupt_lock.clear(std::memory_order_release);
+            const bool has_native = turn.native_dispatch && turn.native_dispatch->interrupt_callback;
+            if (has_native) {
+                lock_interrupt();
+                interrupt = turn.native_dispatch->interrupt_callback;
+                interrupt_lock.clear(std::memory_order_release);
+            }
+            const auto next = (interrupt_state.load(std::memory_order_relaxed) + 4U) &
+                ~std::uint64_t { 3U };
+            interrupt_state.store(next | (has_native ? 3U : 1U), std::memory_order_release);
         }
 
         void retire_interrupt() noexcept
         {
+            const auto prev = interrupt_state.load(std::memory_order_relaxed);
+            if (!(prev & 1U))
+                return;
+            interrupt_state.store(prev & ~std::uint64_t { 3U }, std::memory_order_release);
+            if (!(prev & 2U))
+                return;
             lock_interrupt();
-            interrupt_active = false;
             auto old = std::move(interrupt);
             interrupt_lock.clear(std::memory_order_release);
             // Destroy the displaced callback outside the lock.
@@ -177,9 +195,17 @@ struct GuestExecutionCoordinator::Impl {
 
         void request_interrupt() noexcept
         {
+            const auto token = interrupt_state.load(std::memory_order_acquire);
+            if (!(token & 1U))
+                return;
+            if (!(token & 2U)) {
+                // Non-native turn: signal cooperation without touching native callbacks.
+                cooperation_signal.notify();
+                return;
+            }
             std::shared_ptr<execution::NativeInterrupt> callback;
             lock_interrupt();
-            if (interrupt_active) {
+            if (interrupt_state.load(std::memory_order_acquire) == token) {
                 cooperation_signal.notify();
                 callback = interrupt;
             }
@@ -188,6 +214,7 @@ struct GuestExecutionCoordinator::Impl {
                 callback->interrupt();
         }
 
+        std::mutex work_mutex;
         std::condition_variable work_available;
         execution::GuestCooperationSignal cooperation_signal;
         std::thread worker;
@@ -216,6 +243,8 @@ struct GuestExecutionCoordinator::Impl {
     // Parked workers retain references across additions at the back.
     std::deque<Channel> channels;
     std::size_t outstanding { };
+    // Control owner only. Synchronous workers publish just their state.
+    std::uint64_t sync_mask {};
     std::chrono::microseconds completion_spin { 4 }; // Control owner only.
     // Spinning workers read this concurrently with owner-only updates to
     // outstanding and with the control owner's park/unpark handshake.
@@ -248,7 +277,7 @@ struct GuestExecutionCoordinator::Impl {
     {
         // Only the first publisher in a burst crosses the park transition.
         // Once claimed, always notify: peers may rely on this wake even if
-        // their own Completed store follows our exchange.
+        // their own completion publication follows our exchange.
         if (!control_sleeping.load(std::memory_order_seq_cst) ||
             !control_sleeping.exchange(false, std::memory_order_seq_cst))
             return;
@@ -257,11 +286,19 @@ struct GuestExecutionCoordinator::Impl {
         completion_available.notify_one();
     }
 
-    bool any_completed() const
+    bool uses_mask() const noexcept { return channels.size() <= 64; }
+
+    // Never scan async states here. Reusing a channel between Completed
+    // and its bit publication would leave a stale bit for the next turn.
+    std::uint64_t completed_sync_mask() const noexcept
     {
-        return std::ranges::any_of(channels, [](const auto& channel) {
-            return channel.state.load(std::memory_order_seq_cst) == State::Completed;
-        });
+        std::uint64_t ready = 0;
+        for (auto sync = sync_mask; sync; sync &= sync - 1) {
+            const auto index = static_cast<std::size_t>(std::countr_zero(sync));
+            if (channels[index].state.load(std::memory_order_seq_cst) == State::Completed)
+                ready |= channel_bit(index);
+        }
+        return ready;
     }
 
     CpuTimeSource cpu_time_source;
@@ -316,9 +353,11 @@ void GuestExecutionCoordinator::stop() noexcept
 {
     {
         std::lock_guard lock { impl_->mutex };
-        impl_->stopping = true;
+        impl_->stopping.store(true, std::memory_order_seq_cst);
     }
     for (auto& channel : impl_->channels) {
+        std::unique_lock lock { channel.work_mutex };
+        lock.unlock();
         channel.work_available.notify_one();
         channel.request_interrupt();
     }
@@ -350,22 +389,26 @@ void GuestExecutionCoordinator::submit_request(std::size_t channel_index,
     auto& channel = impl_->channels[channel_index];
     if (channel.state != Impl::State::Idle)
         throw std::logic_error { "guest execution channel is occupied" };
-    // Only the control owner installs or retires request pointers. During
-    // refill the unused tail can be much wider than the active set.
-    auto remaining = impl_->outstanding;
-    for (const auto& other : impl_->channels) {
-        if (!remaining)
-            break;
-        if (!other.request)
-            continue;
-        --remaining;
-        if (other.request->cpu == request.cpu ||
+    // Async admission already reserves a unique CPU, pool slot and processor.
+    const auto duplicate = [&] {
+        auto remaining = impl_->outstanding;
+        for (const auto& other : impl_->channels) {
+            if (!remaining)
+                break;
+            if (!other.request)
+                continue;
+            --remaining;
+            if (other.request->cpu == request.cpu ||
                 (other.request->cpu->execution_pool_ == request.cpu->execution_pool_ &&
                     other.request->execution_slot == request.execution_slot) ||
                 (request.scheduled_processor &&
                     request.scheduled_processor == other.request->scheduled_processor))
-            throw std::logic_error { "guest CPU already has an outstanding request" };
-    }
+                return true;
+        }
+        return false;
+    };
+    if (duplicate())
+        throw std::logic_error { "guest CPU already has an outstanding request" };
     if (async) {
 #if defined(__ANDROID__)
         // Discover capacity against the pre-split session mask. Newly created
@@ -400,12 +443,14 @@ void GuestExecutionCoordinator::publish(GuestExecutionRequest& request,
     channel.async = async;
     channel.activate_interrupt(request);
     ++impl_->outstanding;
+    if (!async && impl_->uses_mask())
+        impl_->sync_mask |= channel_bit(request.channel());
     channel.state.store(control_owner ? Impl::State::Running : Impl::State::Submitted,
         std::memory_order_seq_cst);
     if (!control_owner && channel.worker_sleeping.load(std::memory_order_seq_cst)) {
         // Cross the waiter's park transition, then let it reacquire the
         // mutex immediately. A spinning worker needs no notification.
-        std::unique_lock lock { impl_->mutex };
+        std::unique_lock lock { channel.work_mutex };
         if (!channel.worker_sleeping.load(std::memory_order_seq_cst))
             return;
         lock.unlock();
@@ -413,15 +458,27 @@ void GuestExecutionCoordinator::publish(GuestExecutionRequest& request,
     }
 }
 
-GuestExecutionRequest* GuestExecutionCoordinator::release_channel(
-    std::size_t index, std::size_t* collected_async)
+bool GuestExecutionCoordinator::any_completed() const noexcept
+{
+    if (impl_->uses_mask())
+        return completed_mask_.load(std::memory_order_seq_cst) != 0 ||
+            impl_->completed_sync_mask() != 0;
+    return std::ranges::any_of(impl_->channels, [](const auto& channel) {
+        return channel.state.load(std::memory_order_seq_cst) == Impl::State::Completed;
+    });
+}
+
+GuestExecutionRequest* GuestExecutionCoordinator::release_channel(std::size_t index, bool batch)
 {
     auto& channel = impl_->channels[index];
     channel.retire_interrupt();
     auto* request = std::exchange(channel.request, nullptr);
-    if (channel.async) {
-        if (collected_async)
-            ++*collected_async;
+    if (!channel.async) {
+        if (impl_->uses_mask())
+            impl_->sync_mask &= ~channel_bit(index);
+    } else if (!batch) {
+        if (impl_->uses_mask())
+            completed_mask_.fetch_and(~channel_bit(index), std::memory_order_release);
         else
             completed_count_.fetch_sub(1, std::memory_order_release);
     }
@@ -434,7 +491,11 @@ GuestExecutionRequest* GuestExecutionCoordinator::wait()
 {
     if (!impl_->outstanding)
         return nullptr;
-    impl_->wait_for_completion([this] { return impl_->any_completed(); });
+    impl_->wait_for_completion([this] { return any_completed(); });
+    if (impl_->uses_mask()) {
+        const auto ready = completed_mask_.load(std::memory_order_acquire) | impl_->completed_sync_mask();
+        return release_channel(static_cast<std::size_t>(std::countr_zero(ready)));
+    }
     for (std::size_t i = 0; i < impl_->channels.size(); ++i)
         if (impl_->channels[i].state.load(std::memory_order_acquire) == Impl::State::Completed)
             return release_channel(i);
@@ -466,12 +527,26 @@ void GuestExecutionCoordinator::collect(std::vector<std::size_t>& completed)
 {
     completed.clear();
     completed.reserve(impl_->outstanding);
+    if (impl_->uses_mask()) {
+        const auto collected_bits = completed_mask_.load(std::memory_order_acquire);
+        for (auto mask = collected_bits | impl_->completed_sync_mask(); mask; mask &= mask - 1) {
+            const auto index = static_cast<std::size_t>(std::countr_zero(mask));
+            completed.push_back(index);
+            release_channel(index, true);
+        }
+        // The single owner cannot refill until this batch has been retired.
+        // Preserve bits published concurrently by other workers.
+        if (collected_bits)
+            completed_mask_.fetch_and(~collected_bits, std::memory_order_release);
+        return;
+    }
     std::size_t collected_async = 0;
     for (std::size_t i = 0; i < impl_->channels.size(); ++i) {
         if (impl_->channels[i].state.load(std::memory_order_acquire) != Impl::State::Completed)
             continue;
         completed.push_back(i);
-        release_channel(i, &collected_async);
+        collected_async += impl_->channels[i].async;
+        release_channel(i, true);
         if (!impl_->outstanding)
             break;
     }
@@ -496,8 +571,6 @@ void GuestExecutionCoordinator::wait_any(Clock::time_point deadline,
     completed.clear();
     if (!impl_->outstanding)
         return;
-    // The count can lead Completed by one store. Keep probing through that
-    // gap instead of parking before the worker transfers ownership.
     const auto ready = [&] {
         if (!has_completed_async() && host_completions_.generation() == polled_completion_generation_)
             return false;
@@ -529,7 +602,7 @@ void GuestExecutionCoordinator::wait_any(Clock::time_point deadline,
     if (!clipped || Clock::now() < deadline)
         impl_->wait_for_completion([this] {
             return host_completions_.generation(std::memory_order_seq_cst) != polled_completion_generation_ ||
-                impl_->any_completed();
+                any_completed();
         }, deadline);
     collect(completed);
 }
@@ -540,6 +613,8 @@ void GuestExecutionCoordinator::wait_channel(std::size_t index)
     if (channel.state.load(std::memory_order_acquire) == Impl::State::Idle)
         return;
     impl_->wait_for_completion([&] {
+        if (channel.async && impl_->uses_mask())
+            return (completed_mask_.load(std::memory_order_seq_cst) & channel_bit(index)) != 0;
         return channel.state.load(std::memory_order_seq_cst) == Impl::State::Completed;
     });
     release_channel(index);
@@ -548,6 +623,11 @@ void GuestExecutionCoordinator::wait_channel(std::size_t index)
 void GuestExecutionCoordinator::drain_all(std::vector<std::size_t>& completed)
 {
     impl_->wait_for_completion([this] {
+        if (impl_->uses_mask()) {
+            const auto ready = completed_mask_.load(std::memory_order_seq_cst) |
+                impl_->completed_sync_mask();
+            return static_cast<std::size_t>(std::popcount(ready)) == impl_->outstanding;
+        }
         return std::ranges::none_of(impl_->channels, [](const auto& channel) {
             const auto state = channel.state.load(std::memory_order_seq_cst);
             return state == Impl::State::Submitted || state == Impl::State::Running;
@@ -624,7 +704,7 @@ void GuestExecutionCoordinator::run_window(
                 std::rethrow_exception(execution_error);
         }
         while (impl_->outstanding != 0U) {
-            impl_->wait_for_completion([this] { return impl_->any_completed(); },
+            impl_->wait_for_completion([this] { return any_completed(); },
                 service_host ? next_host_service : Clock::time_point::max());
             for (std::size_t i = 0; i < impl_->channels.size(); ++i)
                 if (impl_->channels[i].state.load(std::memory_order_acquire) == Impl::State::Completed)
@@ -850,6 +930,7 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
     std::unique_lock lock { impl_->mutex };
     auto& channel = impl_->channels[index];
     lock.unlock();
+    std::unique_lock work_lock { channel.work_mutex, std::defer_lock };
     const auto ready = [&] {
         return channel.state.load(std::memory_order_acquire) == Impl::State::Submitted ||
             impl_->stopping.load(std::memory_order_acquire);
@@ -861,16 +942,16 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
 #endif
     for (;;) {
         if (!ready()) {
-            lock.lock();
+            work_lock.lock();
             channel.worker_sleeping.store(true, std::memory_order_seq_cst);
             // Completed may still await collection, and Running may belong
             // to the control owner. Only Submitted gives this worker a turn.
-            channel.work_available.wait(lock, [&] {
+            channel.work_available.wait(work_lock, [&] {
                 return channel.state.load(std::memory_order_seq_cst) == Impl::State::Submitted ||
                     impl_->stopping.load(std::memory_order_acquire);
             });
             channel.worker_sleeping.store(false, std::memory_order_release);
-            lock.unlock();
+            work_lock.unlock();
         }
         if (channel.state.load(std::memory_order_acquire) != Impl::State::Submitted)
             return;
@@ -887,9 +968,14 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
         channel.state.store(Impl::State::Running, std::memory_order_relaxed);
         const bool async = channel.async;
         execute_on_channel(*channel.request);
-        if (async)
+        // Large pools scan states, so account for the turn before they can
+        // acquire Completed. Small pools acquire the bit after Completed.
+        const bool masked = async && impl_->uses_mask();
+        if (async && !masked)
             completed_count_.fetch_add(1, std::memory_order_acq_rel);
         channel.state.store(Impl::State::Completed, std::memory_order_seq_cst);
+        if (masked)
+            completed_mask_.fetch_or(channel_bit(index), std::memory_order_seq_cst);
         impl_->wake_control();
         if (async && !ready()) {
             // A quick refill is evidence for a short burst. Back off when

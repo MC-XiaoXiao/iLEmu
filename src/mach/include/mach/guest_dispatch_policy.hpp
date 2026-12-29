@@ -91,8 +91,8 @@ public:
     [[nodiscard]] GuestDispatchDecision decide(const XnuScheduler& scheduler,
         const GuestDispatchObservation& observation,
         std::optional<XnuThreadId> host_continuation = std::nullopt);
-    // Direct native execution honors Guest priority across processors and
-    // reserves a bounded FIFO grant even while semantic hints stay active.
+    // Native and JIT leaders honor guest priority across processors and
+    // reserve a bounded FIFO grant even while semantic hints stay active.
     [[nodiscard]] std::optional<XnuThreadId> choose_native_thread(
         const XnuScheduler& scheduler, const GuestDispatchObservation& observation);
     // A decision alone is not service. Only real Guest progress by the XNU
@@ -101,6 +101,17 @@ public:
         std::uint64_t ticks_consumed);
 
 private:
+    void observe_interaction(const GuestDispatchObservation& observation)
+    {
+        if (observation.interaction_generation &&
+            observation.interaction_generation != observed_interaction_generation_) {
+            observed_interaction_generation_ = observation.interaction_generation;
+            interaction_deadline_ = observation.now + interaction_lease_;
+            // A new interaction replaces the previous receiver, even if unknown.
+            input_process_ = observation.input_receiver_process;
+        }
+    }
+
     [[nodiscard]] GuestDispatchDecision decide_hint(const XnuScheduler& scheduler,
         const GuestDispatchObservation& observation);
     struct PreferenceTurn {

@@ -169,17 +169,14 @@ struct Runtime {
     std::chrono::steady_clock::time_point peer_translation_cooldown { };
     bool jit_memory_accounted { };
     std::uint64_t translation_profile_mapping_generation { };
-    std::uint64_t timer_deadline_generation { };
+    std::optional<std::uint64_t> timer_deadline;
     bool timer_deadline_observed { };
     bool reported_low_address_assist { };
     bool reported_native_runner { };
     bool event_delivery_pending {};
-    // Control-owner projection of occupied virtual processors. Native peers
-    // release on collection, JIT lanes when removed for ordered commit.
+    // The control owner releases occupied virtual processors on collection.
     std::uint64_t worker_processors {};
-    // A hint into the control owner's current, unpublished JIT batch.
-    // Always validate the owner at this position before using it.
-    std::size_t jit_reservation_index {};
+    std::array<std::uint8_t, maximum_guest_threads> empty_cooperations {};
     static constexpr std::uint8_t initial_compute_credit = 1;
     std::array<std::uint8_t, maximum_guest_threads> native_compute_credits = [] {
         std::array<std::uint8_t, maximum_guest_threads> credits;
@@ -208,6 +205,7 @@ struct Runtime {
         HostResourceController& host_resources)
     {
         const auto next_epoch = work_epoch.begin_transition();
+        empty_cooperations.fill(0);
         // Spawn creates and installs the child synchronously. There is no
         // previous image, compiler work or activation hold to tear down.
         if (fresh_spawn_address_space && !execution_prepare_task && precompile_tasks.empty()) {

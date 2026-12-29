@@ -259,6 +259,7 @@ public:
     // An immediate SVC on an independent backend can end its host execution
     // window without changing the Guest thread's halt or wait state.
     void request_host_checkpoint() noexcept;
+    [[nodiscard]] std::uint64_t active_ticks_consumed() const noexcept;
     [[nodiscard]] Dynarmic::HaltReason consume_requested_halt_reason();
 
     [[nodiscard]] std::size_t processor_id() const { return processor_id_; }
@@ -305,6 +306,10 @@ public:
     // The scheduler calls this when a different guest thread is dispatched on
     // the same serialized virtual processor.
     void clear_exclusive_state(std::size_t execution_slot = 0);
+    [[nodiscard]] std::uint64_t execution_incarnation() const noexcept { return execution_incarnation_; }
+    [[nodiscard]] std::optional<std::size_t> last_scheduled_processor() const noexcept { return last_scheduled_processor_; }
+    void set_last_scheduled_processor(std::size_t processor) noexcept { last_scheduled_processor_ = processor; }
+    void invalidate_exclusive_reservation() noexcept { last_native_execution_slot_.reset(); }
 
 private:
     friend class GuestExecutionCoordinator;
