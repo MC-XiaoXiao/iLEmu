@@ -3,8 +3,10 @@
 
 #include "foundation/content_identity.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -23,11 +25,17 @@ class JitCodeCacheReservation;
 
 struct CanonicalFileInterval {
     std::uint32_t guest_start;
+    std::uint32_t first_bit;
     std::uint64_t guest_end;
     std::uint64_t file_offset;
     std::shared_ptr<const ImmutableFileView> view;
     ContentIdentity identity;
     PortableExecutableIdentity executable_identity;
+
+    [[nodiscard]] std::uint32_t bit_for(std::uint32_t address) const noexcept
+    {
+        return first_bit + ((address - guest_start) >> 12);
+    }
 };
 
 // One immutable sparse page directory per session. Each populated entry
@@ -117,13 +125,30 @@ struct SharedImmutableCodeGuard {
     {
         return SharedImmutableCodeCache::test(bits, bit);
     }
-    // Return true only on a new revocation, so the VM can interrupt leases.
-    bool exclude(std::uint32_t bit) noexcept
+    // Bits are consecutive within one canonical interval. The VM gate
+    // serializes local writers, including reset and fork. Global bits only
+    // grow, so a seq_cst load observing a prior mark can replace its RMW.
+    bool exclude(std::uint32_t bit, std::uint32_t count = 1) noexcept
     {
-        if (cache.set(excluded_pages, bit))
-            cache.excluded_pages_marked.fetch_add(1, std::memory_order_relaxed);
-        cache.set(cache.global_excluded_pages, bit);
-        return test(cache.published_pages, bit) && reject_mapping();
+        while (count) {
+            const auto word = bit / 64U;
+            const auto shift = bit % 64U;
+            const auto n = std::min(count, 64U - shift);
+            const auto mask = (UINT64_MAX >> (64U - n)) << shift;
+            const auto local = excluded_pages[word].fetch_or(mask);
+            if (const auto added = mask & ~local) {
+                cache.excluded_pages_marked.fetch_add(
+                    std::popcount(added), std::memory_order_relaxed);
+                auto& global = cache.global_excluded_pages[word];
+                if ((global.load() & added) != added)
+                    global.fetch_or(added);
+            }
+            if (cache.published_pages[word].load() & mask)
+                return reject_mapping();
+            bit += n;
+            count -= n;
+        }
+        return false;
     }
     bool revoke() noexcept
     {

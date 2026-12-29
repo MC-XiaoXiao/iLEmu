@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 #include <fcntl.h>
@@ -32,6 +33,9 @@
 namespace ilemu {
 
 struct DyldSharedCache::ImageStore {
+    // Built before publication. Keys borrow the generation's stable image
+    // strings or artifact mapping. Duplicate names retain the first image.
+    std::unordered_map<std::string_view, std::uint32_t> by_name;
     std::mutex mutex;
     // Retain each declared mapping and one partial slice per member.
     // Arbitrary mmap calls cannot evict the shared-region descriptors or
@@ -267,15 +271,15 @@ namespace {
             const auto remaining = file_size - cursor;
             const auto count = static_cast<std::size_t>(
                 std::min<std::uint64_t>(remaining, chunk_size));
-            const auto chunk = read_blob(input, cursor, count);
-            if (!chunk)
+            std::array<std::byte, chunk_size> buffer;
+            const auto chunk = std::span { buffer }.first(count);
+            if (!read_exact(input, cursor, chunk))
                 return std::nullopt;
-            for (const auto byte : *chunk) {
-                if (byte == std::byte { })
-                    return result;
-                result.push_back(
-                    static_cast<char>(std::to_integer<unsigned char>(byte)));
-            }
+            const auto end = std::find(chunk.begin(), chunk.end(), std::byte {});
+            result.append(reinterpret_cast<const char*>(chunk.data()),
+                static_cast<std::size_t>(end - chunk.begin()));
+            if (end != chunk.end())
+                return result;
             if (result.size() > 4096U)
                 return std::nullopt;
             cursor += count;
@@ -557,30 +561,20 @@ namespace {
         if (!header_source || header_source->file_index >= files.size())
             return false;
         const auto& header_file = files[header_source->file_index];
-        std::ifstream input { header_file.path, std::ios::binary };
-        if (!input)
+        // All members are pinned before legacy range discovery. Derive
+        // commands and text identities from that same immutable generation.
+        const auto& view = *header_file.immutable_file_view;
+        const auto header = view.range(header_source->file_offset, 28U);
+        if (header.size() != 28U || read_span_u32(header, 0) != mach_header_magic)
             return false;
-        const auto magic = read_u32(input, header_source->file_offset);
-        const auto command_count =
-            read_u32(input, header_source->file_offset + 16U);
-        const auto command_bytes =
-            read_u32(input, header_source->file_offset + 20U);
-        if (!magic || !command_count || !command_bytes ||
-            *magic != mach_header_magic ||
-            *command_bytes > header_file.file_size ||
-            header_source->file_offset > header_file.file_size - 28U ||
-            *command_bytes >
-                header_file.file_size - header_source->file_offset - 28U) {
+        const auto command_count = read_span_u32(header, 16U);
+        const auto command_bytes = read_span_u32(header, 20U);
+        const auto commands = view.range(header_source->file_offset + 28U, command_bytes);
+        if (commands.size() != command_bytes)
             return false;
-        }
-        const auto command_blob =
-            read_blob(input, header_source->file_offset + 28U, *command_bytes);
-        if (!command_blob)
-            return false;
-        const std::span<const std::byte> commands { *command_blob };
         std::size_t cursor = 0;
         std::optional<DyldCacheRange> text_range;
-        for (std::uint32_t index = 0; index < *command_count; ++index) {
+        for (std::uint32_t index = 0; index < command_count; ++index) {
             if (cursor > commands.size() || commands.size() - cursor < 8U)
                 return false;
             const auto command = read_span_u32(commands, cursor);
@@ -643,11 +637,10 @@ namespace {
         if (text_range) {
             if (text_range->file_index >= files.size())
                 return false;
-            if (const auto identity =
-                    sha256_file(files[text_range->file_index].path,
-                        text_range->file_offset, text_range->size)) {
-                image.text_identity = *identity;
-            }
+            const auto text = files[text_range->file_index].immutable_file_view->range(
+                text_range->file_offset, text_range->size);
+            if (text.size() == text_range->size)
+                image.text_identity = sha256(text);
         }
         return !image.executable_ranges.empty();
     }
@@ -773,10 +766,10 @@ namespace {
     std::uint64_t generation_hits { };
     std::uint64_t generation_artifact_builds { };
     std::uint64_t generation_artifact_hits { };
-    std::uint64_t file_view_builds { };
-    std::uint64_t file_view_hits { };
-    std::uint64_t image_builds { };
-    std::uint64_t image_hits { };
+    std::atomic<std::uint64_t> file_view_builds { };
+    std::atomic<std::uint64_t> file_view_hits { };
+    std::atomic<std::uint64_t> image_builds { };
+    std::atomic<std::uint64_t> image_hits { };
 
     [[nodiscard]] std::string generation_cache_key(
         const std::filesystem::path& path,
@@ -1460,10 +1453,14 @@ DyldSharedCache::load_shared_generation_artifact(
             return { };
         }
     }
+    auto& names = mapped_result.image_store_->by_name;
+    names.reserve(artifact->image_count());
     for (std::uint32_t image_index = 0; image_index < artifact->image_count();
         ++image_index) {
-        if (!artifact->image(image_index))
+        const auto image = artifact->image(image_index);
+        if (!image)
             return { };
+        names.try_emplace(image->path, image_index);
     }
     return std::make_shared<const DyldSharedCache>(std::move(mapped_result));
 }
@@ -1789,25 +1786,37 @@ DyldSharedCache::ParseResult DyldSharedCache::parse(
         const auto path_offset = read_u32(header_input, offset + 24U);
         if (!load_address || !path_offset)
             return { };
-        const auto image_path =
+        auto image_path =
             read_string(header_input, *path_offset, main->file.file_size);
         if (!image_path)
             return { };
         DyldCacheImage image;
         image.index = index;
-        image.path = *image_path;
+        image.path = std::move(*image_path);
         image.unslid_load_address = *load_address;
         result.images_.push_back(std::move(image));
     }
 
+    auto& names = result.image_store_->by_name;
+    names.reserve(image_count);
+    std::unordered_map<std::uint64_t, std::uint32_t> addresses;
+    if (!main->text_infos.empty())
+        addresses.reserve(image_count);
+    for (const auto& image : result.images_) {
+        names.try_emplace(image.path, image.index);
+        if (!main->text_infos.empty())
+            addresses.try_emplace(image.unslid_load_address, image.index);
+    }
     for (const auto& info : main->text_infos) {
-        const auto image = std::find_if(result.images_.begin(),
-            result.images_.end(), [&](const auto& candidate) {
-                return candidate.path == info.path ||
-                       candidate.unslid_load_address == info.load_address;
-            });
-        if (image == result.images_.end())
+        // Match the earliest name OR address, including aliases.
+        auto index = image_count;
+        if (const auto it = names.find(info.path); it != names.end())
+            index = it->second;
+        if (const auto it = addresses.find(info.load_address); it != addresses.end())
+            index = std::min(index, it->second);
+        if (index == image_count)
             continue;
+        auto* image = &result.images_[index];
         image->text_uuid = info.uuid;
         image->text_segment_size = info.segment_size;
 
@@ -1838,11 +1847,11 @@ DyldSharedCache::ParseResult DyldSharedCache::parse(
         image->executable_ranges.push_back(DyldCacheRange { info.load_address,
             size, file_offset, mapping->file_index, mapping->initial_protection,
             mapping->maximum_protection });
-        const auto identity = sha256_file(
-            result.files_[mapping->file_index].path, file_offset, size);
-        if (!identity)
+        const auto text = result.files_[mapping->file_index].immutable_file_view->range(
+            file_offset, size);
+        if (text.size() != size)
             return { };
-        image->text_identity = *identity;
+        image->text_identity = sha256(text);
     }
 
     for (auto& image : result.images_) {
@@ -1953,7 +1962,7 @@ DyldSharedCache::immutable_file_view_at(std::size_t index) const
     const auto member_index = static_cast<std::uint32_t>(index);
     if (const auto cached = file_view_store_->views.find(member_index);
         cached != file_view_store_->views.end()) {
-        ++file_view_hits;
+        file_view_hits.fetch_add(1, std::memory_order_relaxed);
         return cached->second;
     }
 
@@ -1967,13 +1976,13 @@ DyldSharedCache::immutable_file_view_at(std::size_t index) const
                     *source.file_generation, source.content_identity,
                     static_cast<std::uint64_t>(source.file_size));
         }
-        ++file_view_builds;
+        file_view_builds.fetch_add(1, std::memory_order_relaxed);
     } else if (index < files_.size()) {
         // A newly built generation captured these views before publication. The
         // accessor still records their reuse in the same per-member store so
         // the lifetime and failure behavior match artifact-loaded generations.
         view = files_[index].immutable_file_view;
-        ++file_view_hits;
+        file_view_hits.fetch_add(1, std::memory_order_relaxed);
     }
     file_view_store_->views.emplace(member_index, view);
     return view;
@@ -2043,11 +2052,10 @@ std::shared_ptr<const MachOImage> DyldSharedCache::parse_image(
         return { };
     const auto architecture_tag = static_cast<std::uint8_t>(architecture);
     const auto key = std::pair { image_index, architecture_tag };
-    std::unique_lock generation_lock { generation_cache_mutex };
     std::lock_guard image_lock { image_store_->mutex };
     if (const auto cached = image_store_->images.find(key);
         cached != image_store_->images.end()) {
-        ++image_hits;
+        image_hits.fetch_add(1, std::memory_order_relaxed);
         return cached->second;
     }
 
@@ -2062,21 +2070,20 @@ std::shared_ptr<const MachOImage> DyldSharedCache::parse_image(
     }
     if (header == nullptr)
         return { };
-    DyldCacheFile source;
+    DyldCacheFile artifact_source;
     if (generation_artifact_view_) {
         const auto source_view = file_view_at(header->file_index);
         if (!source_view.file_generation)
             return { };
-        source.path = std::filesystem::path { source_view.path };
-        source.file_size = source_view.file_size;
-        source.file_generation = source_view.file_generation;
-        source.content_identity = source_view.content_identity;
-        source.immutable_file_view = immutable_file_view_at(header->file_index);
-        if (!source.immutable_file_view)
+        artifact_source.path = std::filesystem::path { source_view.path };
+        artifact_source.file_size = source_view.file_size;
+        artifact_source.file_generation = source_view.file_generation;
+        artifact_source.content_identity = source_view.content_identity;
+        artifact_source.immutable_file_view = immutable_file_view_at(header->file_index);
+        if (!artifact_source.immutable_file_view)
             return { };
-    } else {
-        source = files_[header->file_index];
     }
+    const auto& source = generation_artifact_view_ ? artifact_source : files_[header->file_index];
     try {
         auto parsed = std::make_shared<const MachOImage>(
             MachOImage::parse(source.path, architecture,
@@ -2085,7 +2092,7 @@ std::shared_ptr<const MachOImage> DyldSharedCache::parse_image(
                 source.file_generation, source.immutable_file_view));
         if (retention == ImageRetention::Generation)
             image_store_->images.emplace(key, parsed);
-        ++image_builds;
+        image_builds.fetch_add(1, std::memory_order_relaxed);
         return parsed;
     } catch (const std::exception&) {
         // Do not publish an incomplete image. A later request may retry against
@@ -2103,7 +2110,7 @@ std::shared_ptr<const MachOImage64> DyldSharedCache::parse_arm64_image(
     const std::lock_guard image_lock { image_store_->mutex };
     auto& parsed = image_store_->arm64_images;
     if (const auto cached = parsed.find(image_index); cached != parsed.end()) {
-        ++image_hits;
+        image_hits.fetch_add(1, std::memory_order_relaxed);
         return cached->second;
     }
     const auto image = image_view_at(image_index);
@@ -2124,7 +2131,7 @@ std::shared_ptr<const MachOImage64> DyldSharedCache::parse_arm64_image(
                         std::filesystem::path { image.path }, cache,
                         mapping.file_offset + offset));
                 parsed.emplace(image_index, result);
-                ++image_builds;
+                image_builds.fetch_add(1, std::memory_order_relaxed);
                 return result;
             } catch (const std::exception&) {
                 return { };
@@ -2295,10 +2302,10 @@ std::uint64_t DyldSharedCache::max_slide() const noexcept { return max_slide_; }
 std::optional<DyldCacheImageView> DyldSharedCache::find_image(
     std::string_view install_name) const
 {
-    for (std::size_t index = 0; index < images().size(); ++index) {
-        const auto image = image_view_at(index);
-        if (image.path == install_name)
-            return image;
+    if (image_store_) {
+        const auto& names = image_store_->by_name;
+        if (const auto it = names.find(install_name); it != names.end())
+            return image_view_at(it->second);
     }
     return std::nullopt;
 }
