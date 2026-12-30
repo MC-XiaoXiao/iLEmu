@@ -531,6 +531,11 @@ bool CompatibilityKernel::probe_workqueue_kevents_locked(
     for (const auto& registration : registrations) {
         if (!probe(registration))
             return true;
+        if (registration.workqueue_servicer || registration.clear_delivered ||
+            registration.deferred_delete || (registration.enabled &&
+                registration.filter != darwin::kqueue::filter_mach_port &&
+                !(registration.filter == darwin::kqueue::filter_user && !registration.user_triggered)))
+            candidate.mach_only = false;
         if (!registration.enabled && !registration.workqueue_servicer)
             continue;
         if (registration.filter == darwin::kqueue::filter_mach_port) {
@@ -633,6 +638,13 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
                   workqueue_mach_subscription_, cached->generation)
             : shared_state_->mach_queue_generation.changed_since(
                   cached->generation, cached->dependencies, workqueue_mach_indices_.size())));
+    // No QoS overrides, EV_CLEAR resets or other sources need a scan. Keep
+    // the old watermark and cover stamps published ahead of the global epoch.
+    if (indexed && mach_sources_empty && cached->mach_only &&
+        shared_state_->mach_queue_generation.latest(cached->dependencies) <= generation) {
+        workqueue_kevent_deferred_redrive_ = workqueue_kevent_queued_;
+        return true;
+    }
     struct Bucket {
         std::uint32_t id;
         const WorkqueueProcessors* processors;

@@ -33,6 +33,16 @@
 #include <unordered_set>
 #include <utility>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#if defined(__GNUC__) || defined(__clang__)
+#include <cpuid.h>
+#endif
+#if defined(__linux__)
+#include <cstdio>
+#endif
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wshadow"
@@ -168,6 +178,107 @@ namespace {
     constexpr std::size_t fast_dispatch_entry_bytes =
         sizeof(std::uint64_t) * 2U;
     constexpr std::size_t host_code_page_size = 4096U;
+
+    // Keep timestamps in the counter domain. Only scale differences, so a
+    // long host uptime never costs precision in a short execution sample.
+    [[nodiscard]] double jit_counter_scale() noexcept
+    {
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__GNUC__) || defined(__clang__)
+        unsigned eax, ebx, ecx, edx;
+        if (!__get_cpuid(0x80000007U, &eax, &ebx, &ecx, &edx) || !(edx & (1U << 8U)))
+            return 0; // No invariant TSC.
+#endif
+#if defined(__linux__)
+        // Only trust cross-CPU TSC synchronization when the kernel itself uses TSC.
+        std::array<char, 8> clocksource { };
+        if (auto* file = std::fopen("/sys/devices/system/clocksource/clocksource0/current_clocksource", "r")) {
+            const auto read = std::fread(clocksource.data(), 1, clocksource.size() - 1U, file);
+            std::fclose(file);
+            if (read < 3U || std::memcmp(clocksource.data(), "tsc", 3U) != 0)
+                return 0;
+        } else {
+            return 0;
+        }
+#endif
+        using Clock = std::chrono::steady_clock;
+        // Bracket each clock sample so a preemption between the two
+        // reads cannot silently skew every subsequent execution budget.
+        const auto sample = [](Clock::time_point& time) -> std::uint64_t {
+            for (unsigned i = 0; i < 4U; ++i) {
+                const auto before = __rdtsc();
+                time = Clock::now();
+                const auto span = __rdtsc() - before;
+                if (span <= 1024U)
+                    return before + span / 2U;
+            }
+            return 0;
+        };
+        std::array<double, 3> rates { };
+        for (auto& rate : rates) {
+            Clock::time_point start, end;
+            const auto first = sample(start);
+            std::this_thread::sleep_for(std::chrono::microseconds { 500 });
+            const auto last = sample(end);
+            if (!first || !last || last <= first)
+                return 0;
+            const auto elapsed = std::chrono::duration<double, std::nano>(end - start).count();
+            if (elapsed <= 0.0)
+                return 0;
+            rate = static_cast<double>(last - first) / elapsed;
+            if (rate < 0.1 || rate > 10.0)
+                return 0;
+        }
+        std::sort(rates.begin(), rates.end());
+        return 1.0 / rates[1];
+#elif defined(__aarch64__)
+        std::uint64_t frequency;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+        return frequency ? 1e9 / static_cast<double>(frequency) : 0;
+#else
+        return 0;
+#endif
+    }
+
+    const double jit_ns_per_tick = jit_counter_scale();
+
+    [[nodiscard]] inline std::uint64_t jit_now() noexcept
+    {
+#if defined(__x86_64__) || defined(_M_X64)
+        if (jit_ns_per_tick != 0.0) {
+            // A worker migrating between cores must never gain slice time.
+            static thread_local std::uint64_t last;
+            last = std::max<std::uint64_t>(last, __rdtsc());
+            return last;
+        }
+#elif defined(__aarch64__)
+        if (jit_ns_per_tick != 0.0) {
+            std::uint64_t ticks;
+            asm volatile("isb; mrs %0, cntvct_el0" : "=r"(ticks) :: "memory");
+            return ticks;
+        }
+#endif
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+    [[nodiscard]] inline std::chrono::nanoseconds jit_elapsed_since(std::uint64_t start) noexcept
+    {
+        const auto now = jit_now();
+        if (jit_ns_per_tick == 0.0)
+            return std::chrono::nanoseconds { now >= start ? static_cast<std::int64_t>(now - start) : 0 };
+#if defined(__aarch64__)
+        const auto delta = (now - start) & ((UINT64_C(1) << 56U) - 1U);
+#else
+        const auto delta = now >= start ? now - start : 0U;
+#endif
+        const auto scaled = static_cast<double>(delta) * jit_ns_per_tick;
+        constexpr double limit = static_cast<double>(std::numeric_limits<std::int64_t>::max() - 1024);
+        return std::chrono::nanoseconds {
+            scaled >= limit ? std::numeric_limits<std::int64_t>::max() : static_cast<std::int64_t>(scaled)
+        };
+    }
+
     constexpr auto default_host_cooperative_slice_budget =
         std::chrono::milliseconds { 2 };
     constexpr std::uint32_t host_yield_initial_check_interval = 32U;
@@ -2113,11 +2224,10 @@ public:
         host_yield_checks_ = 0;
         host_yield_check_interval_ = host_yield_initial_check_interval;
         host_yield_tick_budget_ = host_yield_initial_tick_budget;
-        host_slice_deadline_ = cooperative_execution_
-                                   ? std::chrono::steady_clock::now() +
-                                         std::max(host_slice_budget,
-                                             std::chrono::nanoseconds::zero())
-                                   : std::chrono::steady_clock::time_point { };
+        if (cooperative_execution_) {
+            host_slice_started_ = jit_now();
+            host_slice_budget_ = host_slice_budget;
+        }
     }
 
     [[nodiscard]] bool can_resume_after_memory_pause(
@@ -2365,21 +2475,20 @@ private:
             host_yield_max_tick_budget, host_yield_tick_accumulator_ + ticks);
         const auto probe_count = ++host_yield_probe_count_;
         if (!force_clock_check && probe_count < host_yield_check_interval_ &&
-            host_yield_tick_accumulator_ < host_yield_tick_budget_) {
+            host_yield_tick_accumulator_ < host_yield_tick_budget_ &&
+            !execution::GuestCooperationScope::requested(std::memory_order_relaxed)) {
             return;
         }
         host_yield_probe_count_ = 0;
         host_yield_tick_accumulator_ = 0;
         ++host_yield_checks_;
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= host_slice_deadline_ || execution::GuestCooperationScope::requested()) {
+        const auto elapsed = jit_elapsed_since(host_slice_started_);
+        if (elapsed >= host_slice_budget_ || execution::GuestCooperationScope::requested()) {
             request_host_yield();
             return;
         }
 
-        const auto remaining =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                host_slice_deadline_ - now);
+        const auto remaining = host_slice_budget_ - elapsed;
         if (remaining <= host_yield_urgent_window) {
             host_yield_check_interval_ = host_yield_min_check_interval;
             host_yield_tick_budget_ = host_yield_min_tick_budget;
@@ -2743,7 +2852,8 @@ private:
     std::uint64_t host_yield_tick_budget_ { };
     std::uint64_t host_yield_checks_ { };
     bool translated_code_ { };
-    std::chrono::steady_clock::time_point host_slice_deadline_ { };
+    std::uint64_t host_slice_started_ { };
+    std::chrono::nanoseconds host_slice_budget_ { };
     bool record_translation_profile_ { };
     std::atomic<bool> translation_recorder_allocated_ { };
     std::unique_ptr<JitTranslationProfileRecorder> translation_recorder_;
@@ -3057,7 +3167,7 @@ public:
                     executor.jit_->HaltExecution(Dynarmic::HaltReason::UserDefined2);
                 }, this);
             memory_execution_scope_active_ = parallel_access.has_value();
-            const auto jit_started = std::chrono::steady_clock::now();
+            const auto jit_started = jit_now();
             Dynarmic::HaltReason reason { };
             bool memory_pause_seen { };
             for (JitCallbacks::MemoryScope memory_scope { *callbacks_ };;) {
@@ -3072,8 +3182,7 @@ public:
                     cpu.requested_halt_reason_ != Dynarmic::HaltReason { } ||
                     execution_context_->cache_invalidation_epoch() !=
                         observed_invalidation_epoch_ ||
-                    std::chrono::steady_clock::now() - jit_started >=
-                        effective_host_slice_budget)
+                    jit_elapsed_since(jit_started) >= effective_host_slice_budget)
                     break;
                 // The native boundary has released the lease. Resume the
                 // saved PC after pending writers publish their changes, within
@@ -3084,9 +3193,7 @@ public:
             }
             parallel_access.reset();
             memory_execution_scope_active_ = false;
-            const auto jit_elapsed =
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - jit_started);
+            const auto jit_elapsed = jit_elapsed_since(jit_started);
             if (portable_demand_provider_enabled)
                 set_portable_demand_provider(false);
             diagnostics.checkpoint(PerfLatencyKind::CpuRunExecute);
@@ -4653,14 +4760,13 @@ public:
         bool cooperative, std::chrono::nanoseconds host_budget)
     {
         const std::lock_guard slot_lock{*tiered_run_mutexes_[slot]};
-        const auto started = std::chrono::steady_clock::now();
+        const auto started = cooperative ? jit_now() : 0U;
         auto& native = executor(slot);
         CpuRunResult total;
         while (total.ticks_consumed < ticks) {
             auto budget = host_budget;
             if (cooperative) {
-                budget -= std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - started);
+                budget -= jit_elapsed_since(started);
                 if (budget <= std::chrono::nanoseconds::zero()) {
                     total.host_yielded = true;
                     break;
@@ -4771,7 +4877,7 @@ public:
         bool cooperative, std::chrono::nanoseconds host_budget)
     {
         const std::lock_guard slot_lock{*tiered_run_mutexes_[slot]};
-        const auto started = std::chrono::steady_clock::now();
+        const auto started = cooperative ? jit_now() : 0U;
         auto& native = executor(slot);
         auto& interpreter = *tiered_executors_[slot];
         CpuRunResult total;
@@ -4779,7 +4885,7 @@ public:
         while (total.ticks_consumed < ticks) {
             auto budget = host_budget;
             if (cooperative) {
-                budget -= std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-started);
+                budget -= jit_elapsed_since(started);
                 if (budget <= std::chrono::nanoseconds::zero()) {
                     total.host_yielded = true;
                     break;

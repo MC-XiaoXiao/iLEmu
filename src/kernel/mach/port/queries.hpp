@@ -47,9 +47,9 @@ public:
         std::span<const std::byte> captured = {})
     {
         using namespace xnu::mig::mach_port;
-        const auto capacity =
-            identifier == id(Routine::mach_port_names) ? 76U :
-            identifier == id(Routine::mach_port_get_set_status) ? 60U : 48U;
+        const auto capacity = mach_ipc::rpc_reply_size(state, registers,
+            identifier == id(Routine::mach_port_names) ? 68U :
+            identifier == id(Routine::mach_port_get_set_status) ? 52U : 40U);
         if (!memory.accessible(registers[0], capacity, MemoryPermission::Write))
             return std::nullopt;
         std::array<std::byte, 40> storage;
@@ -67,12 +67,12 @@ public:
         if (is_array_query(identifier) && result.error == 0U) {
             auto reply = make_array_reply(result, identifier);
             return mach_ipc::copyout_kernel_reply_locked(memory, state,
-                registers[0], reply_name, destination->reply_object,
+                registers[0], registers, destination->reply_object,
                 identifier, reply.payload(), true, reply.memory);
         }
         const std::array<std::uint32_t, 4> payload { 0U, 1U, result.error, result.value };
         return mach_ipc::copyout_kernel_reply_locked(memory, state,
-            registers[0], reply_name, destination->reply_object, identifier,
+            registers[0], registers, destination->reply_object, identifier,
             std::span { payload }.first(result.error == 0U ? 4U : 3U));
     }
 

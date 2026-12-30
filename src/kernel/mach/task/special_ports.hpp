@@ -18,11 +18,12 @@ public:
         std::uint32_t receive_address)
     {
         // Faulting buffers retain ordinary IPC copyout and cleanup semantics.
-        if (!memory.accessible(receive_address, 48U, MemoryPermission::Write))
+        const auto capacity = mach_ipc::rpc_reply_size(state, registers, 40U);
+        if (!memory.accessible(receive_address, capacity, MemoryPermission::Write))
             return std::nullopt;
         std::optional<std::uint32_t> status;
         mach_ipc::try_task_rpc_locked(memory, state, process, registers, bits,
-            reply_name, 36U, 48U,
+            reply_name, 36U, capacity,
             [&](std::uint32_t object, KernelSharedState::MachMessage& request)
                 -> std::optional<std::uint32_t> {
                 const auto which =
@@ -34,7 +35,7 @@ public:
                     const std::array<std::uint32_t, 3> payload { 0U, 1U,
                         result.error };
                     status = mach_ipc::copyout_kernel_reply_locked(memory,
-                        state, receive_address, reply_name,
+                        state, receive_address, registers,
                         *request.reply_object, identifier, payload);
                 } else {
                     auto name = result.port;
@@ -52,7 +53,7 @@ public:
                     const std::array<std::uint32_t, 4> payload { 1U, name, 0U,
                         17U << 16U };
                     status = mach_ipc::copyout_kernel_reply_locked(memory,
-                        state, receive_address, reply_name,
+                        state, receive_address, registers,
                         *request.reply_object, identifier, payload, true);
                 }
                 return status;

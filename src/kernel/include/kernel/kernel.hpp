@@ -49,6 +49,7 @@
 #include "foundation/dyld_shared_cache.hpp"
 #include "foundation/output.hpp"
 #include "foundation/host_process_image.hpp"
+#include "foundation/rootfs_path_resolver.hpp"
 #include "foundation/scene_coordinator.hpp"
 #include "foundation/system_button_input.hpp"
 #include "foundation/touch_input.hpp"
@@ -953,6 +954,10 @@ private:
     void dispatch_bsd_lseek(Cpu& cpu);
     void dispatch_bsd_readlink(Cpu& cpu, const std::string& path);
     bool try_lane_filesystem(Cpu& cpu, std::uint32_t number);
+    bool try_lane_getattrlist(Cpu& cpu);
+    void dispatch_bsd_statfs_locked(Cpu& cpu, std::uint32_t number,
+        const std::string& path, bool virtual_path);
+    bool open_vnode_locked(Cpu& cpu, std::filesystem::path host, std::uint32_t flags, bool lane);
     void open_simple_device(Cpu& cpu, std::string_view kind, std::uint32_t flags);
     std::filesystem::path resolve_read_path(const Cpu& cpu, const std::string& path,
         bool follow, bool ordinary = false) const;
@@ -1114,6 +1119,8 @@ private:
     [[nodiscard]] bool dispatch_bsd_directory(Cpu& cpu, std::uint32_t number);
     [[nodiscard]] std::optional<std::string> read_guest_path_at(
         Cpu& cpu, std::uint32_t directory_fd, std::uint32_t path_address);
+    [[nodiscard]] std::optional<std::string> guest_path_at(
+        Cpu& cpu, std::uint32_t directory_fd, std::string path);
     // The caller holds shared_state_->filesystem_mutex.
     void persist_hfs_metadata(
         const hfs::Metadata& metadata, hfs::MetadataOverride& update);
@@ -1144,6 +1151,8 @@ private:
         std::uint32_t source, std::uint32_t destination);
     [[nodiscard]] std::shared_ptr<bsd::RegularFileOpenDescription>
     ensure_regular_file_open_description(std::uint32_t fd);
+    [[nodiscard]] std::shared_ptr<bsd::RegularFileOpenDescription>
+    open_file_description_locked(const std::filesystem::path& path, std::uint32_t access);
     bool write_guest_stat(std::uint32_t address, const hfs::Metadata& metadata);
     bool write_guest_device_stat(
         std::uint32_t address, std::uint32_t minor, bool character_device,
@@ -1610,6 +1619,7 @@ private:
     AddressSpace& memory_;
     Output& output_;
     std::filesystem::path rootfs_;
+    const RootfsPathResolver path_resolver_ { rootfs_ };
     std::shared_ptr<const DyldSharedCache> dyld_shared_cache_;
     std::filesystem::path dyld_shared_cache_path_;
     bool dyld_shared_cache_attempted_ { };
@@ -1662,6 +1672,7 @@ private:
         xnu::ipc::ReceiveQueueGeneration::DependencyMask dependencies;
         bool nested_mach { };
         bool busy_mach { };
+        bool mach_only { true };
         std::uint64_t local_generation { };
         std::uint8_t interest { };
         std::uint64_t scoped_generation { };
@@ -1824,6 +1835,14 @@ private:
     std::uint64_t random_state_ { 0x69a5'1e8d'4c3b'2701ULL };
     std::shared_ptr<KernelSharedState> shared_state_ {
         std::make_shared<KernelSharedState>()
+    };
+    struct ThreadEntryRoutes {
+        bool kdebug, thread_self_id, signal_mask;
+    } entry_routes_ {
+        shared_state_->bsd_dispatch_table.has_direct_handler(180),
+        shared_state_->bsd_dispatch_table.has_direct_handler(372),
+        shared_state_->bsd_dispatch_table.has_direct_handler(48) &&
+            shared_state_->bsd_dispatch_table.has_direct_handler(329)
     };
     std::shared_ptr<TaskSyscallCounters> task_syscalls_;
     std::shared_ptr<TaskVmEvents> task_vm_events_;

@@ -60,6 +60,7 @@
 #include "thread/policy.hpp"
 #include "thread/info_server.hpp"
 #include "transport/copyin_cleanup.hpp"
+#include "transport/kernel_reply.hpp"
 #include "transport/message_qos.hpp"
 #include "transport/message_importance.hpp"
 #include "mach/device_mig_ids.hpp"
@@ -177,15 +178,13 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(
     Cpu& cpu, std::uint32_t trap, bool allow_vm_mutations)
 {
     using namespace darwin::mach_message;
-    constexpr auto allowed = option_send | option_receive | option_send_timeout |
-        option_receive_timeout | option_receive_large;
     const auto& r = cpu.registers();
     const bool receiving = (r[1] & option_receive) != 0U;
-    if (!(r[1] & option_send) || (r[1] & ~allowed) ||
+    if (!(r[1] & option_send) || (r[1] & ~mach_ipc::rpc_options) ||
         (!receiving && (r[1] & (option_receive_timeout | option_receive_large))) ||
         r[2] < darwin::mig_wire::message_header_size || r[2] > 256U || (r[2] % 4U) != 0U ||
-        // A simple status reply plus trailer is 44 bytes. Each server
-        // validates its exact capacity before committing any rights.
+        // Minimum status reply. Each server checks the complete trailer
+        // and its own payload before committing any rights.
         (receiving && (r[3] < 44U || r[3] > 4096U)) ||
         !memory_.private_anonymous_range(r[0], r[2]) ||
         !memory_.accessible(r[0], r[2], MemoryPermission::Read) ||
@@ -196,9 +195,7 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(
                 process_.pid, cpu.processor_id(), shared_state_->clock.now())))
         return false;
     const auto receive_address = trap == 32U && r[8] ? r[8] : r[0];
-    if (receiving && (!memory_.private_anonymous_range(receive_address, r[3]) ||
-        !memory_.accessible(receive_address, r[3], MemoryPermission::Write) ||
-        memory_.has_executable_pages(receive_address, r[3])))
+    if (receiving && !memory_.writable_private_data_range(receive_address, r[3]))
         return false;
     std::array<std::byte, 256> storage;
     const auto bytes = std::span { storage }.first(r[2]);
@@ -210,7 +207,9 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(
     const bool inserting = identifier == xnu::mig::mach_port::id(
         xnu::mig::mach_port::Routine::mach_port_insert_right);
     const bool mapping = identifier == mach_vm_support::mach_vm_map_identifier;
-    if (mapping && (!receiving || !allow_vm_mutations || receive_address != r[0]))
+    // The legacy in-place map provider does not format extended trailers.
+    if (mapping && (!receiving || !allow_vm_mutations || receive_address != r[0] ||
+            (r[1] & 0xff00'0000U)))
         return false;
     if (bits != darwin::mig_wire::message_bits(darwin::mig_wire::disposition_copy_send,
             darwin::mig_wire::disposition_make_send_once, inserting || mapping))
@@ -464,7 +463,7 @@ bool CompatibilityKernel::try_simple_mach_send(Cpu& cpu)
     const auto port = state.mach_port_objects.lookup(*object);
     if (!port || port->kernel_owned || !port->receive_owner ||
         state.mach_message_count_locked(*object) >= port->queue_limit ||
-        state.mach_receive_waiters.first(*object))
+        state.preferred_mach_receive_waiter_locked(*object))
         return false;
     std::optional<std::uint32_t> reply_object;
     if (with_reply) {
@@ -480,11 +479,6 @@ bool CompatibilityKernel::try_simple_mach_send(Cpu& cpu)
             state.mach_dead_name_notifications.contains({ process_.pid, remote_name }))
             return false;
     }
-    if (const auto links = state.mach_port_set_links_by_member.find(*object);
-        links != state.mach_port_set_links_by_member.end())
-        for (const auto& link : links->second)
-            if (state.mach_receive_waiters.first(link.set_object))
-                return false;
     if (const auto sender = state.processes.find(process_.pid);
         sender != state.processes.end() && sender->second.core_animation_remote_abi) {
         const auto& profile = *sender->second.core_animation_remote_abi;

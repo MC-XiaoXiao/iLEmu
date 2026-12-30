@@ -321,6 +321,17 @@ CompatibilityKernel::ensure_regular_file_open_description(std::uint32_t fd)
                                  ? file_status_flags_.at(fd)
                                  : darwin::open_flag::read_only;
     const auto access = guest_flags & darwin::open_flag::access_mode;
+    const std::shared_lock lock { shared_state_->filesystem_mutex };
+    auto description = open_file_description_locked(file->second, access);
+    if (description)
+        regular_file_open_descriptions_.emplace(fd, description);
+    return description;
+}
+
+std::shared_ptr<bsd::RegularFileOpenDescription>
+CompatibilityKernel::open_file_description_locked(
+    const std::filesystem::path& host, std::uint32_t access)
+{
     const auto host_access = access == darwin::open_flag::write_only ? O_WRONLY
                              : access == darwin::open_flag::read_write
                                  ? O_RDWR
@@ -332,27 +343,28 @@ CompatibilityKernel::ensure_regular_file_open_description(std::uint32_t fd)
             if (descriptor >= 0)
                 ::close(descriptor);
         }
-    } file_handle { ::open(file->second.c_str(), host_access | O_CLOEXEC) };
+    } file_handle { ::open(host.c_str(), host_access | O_CLOEXEC) };
     if (file_handle.descriptor < 0)
         return { };
     // Resolve catalog identity on the opened vnode. A rename between a
     // path lookup and open must not associate its locks with a replacement.
-    const auto metadata = query_hfs_metadata(file->second, true, false,
+    auto metadata = hfs_metadata_.query(host, true, false,
         file_handle.descriptor, hfs::MetadataQueryFields::Identity);
     if (!metadata)
         return { };
+    apply_volume_metadata_locked(*metadata);
     auto description = shared_state_->advisory_file_locks->open(
         metadata->permanent_id, file_handle.descriptor);
     file_handle.descriptor = -1;
     description->set_volume_identity(metadata->device_number, metadata->filesystem_type);
     description->set_close_owner(process_.pid);
     if (description->is_regular_file() && access == darwin::open_flag::read_only)
-        bind_open_path(description->host_descriptor(), rootfs_, file->second,
+        bind_open_path(description->host_descriptor(), rootfs_, host,
             metadata->host_identity[0], metadata->host_identity[1]);
     if (description->is_regular_file() && access != darwin::open_flag::read_only)
         description->set_final_close_handler(
         [weak_state = std::weak_ptr { shared_state_ }, root = rootfs_,
-            fallback = file->second, provider = hfs_metadata_,
+            fallback = host, provider = hfs_metadata_,
             device = metadata->device_number,
             filesystem_type = metadata->filesystem_type](
             int descriptor, std::uint32_t pid) {
@@ -394,7 +406,7 @@ CompatibilityKernel::ensure_regular_file_open_description(std::uint32_t fd)
             if (!vnode)
                 return;
             {
-                const std::lock_guard lock { state->filesystem_mutex };
+                const std::shared_lock lock { state->filesystem_mutex };
                 if (const auto update = state->hfs_metadata_overrides.find(vnode->host_identity);
                     update != state->hfs_metadata_overrides.end())
                     hfs::MetadataProvider::apply_override(*vnode, update->second);
@@ -406,7 +418,6 @@ CompatibilityKernel::ensure_regular_file_open_description(std::uint32_t fd)
             publish_fsevent_record(*state, root, FseventType::ContentModified,
                 pid, path, {}, make_fsevent_file_info(*vnode));
         });
-    regular_file_open_descriptions_[fd] = description;
     return description;
 }
 

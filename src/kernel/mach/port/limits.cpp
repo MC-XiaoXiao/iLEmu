@@ -131,17 +131,17 @@ std::optional<Attributes::SynchronousReply> Attributes::try_synchronous_locked(
         return std::nullopt;
     const auto identifier = read_little_word(bytes, 20U);
     const auto flavor = read_little_word(bytes, 36U);
-    const auto capacity =
+    const auto capacity = mach_ipc::rpc_reply_size(state, registers,
         identifier == id(Routine::mach_port_get_attributes)
-            ? (flavor == 2U ? 88U
+            ? (flavor == 2U ? 80U
                   : flavor == 3U
-                      ? 48U + 4U * std::min(read_little_word(bytes, 40U),
+                      ? 40U + 4U * std::min(read_little_word(bytes, 40U),
                                        (state.darwin_version >=
                                            DarwinGeneration::Ios7)
                                            ? 17U
                                            : 10U)
-                      : 52U)
-            : 44U;
+                      : 44U)
+            : 36U);
     const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
         process, registers, bits, reply_name, size, capacity, false, bytes);
     if (!destination)
@@ -151,11 +151,12 @@ std::optional<Attributes::SynchronousReply> Attributes::try_synchronous_locked(
     // Raising a limit may wake blocked senders or produce SEND_POSSIBLE on
     // this reply port. Preserve their order by falling back to its queue.
     const auto queue = state.mach_queues.find(destination->reply_object);
-    const auto output_size = 32U + static_cast<std::uint32_t>(result.payload().size_bytes());
+    const auto output_size = mach_ipc::rpc_reply_size(state, registers,
+        24U + static_cast<std::uint32_t>(result.payload().size_bytes()));
     if (queue != state.mach_queues.end() && queue->second.empty() &&
         memory.accessible(receive_address, output_size, MemoryPermission::Write)) {
         return SynchronousReply { mach_ipc::copyout_kernel_reply_locked<21>(
-            memory, state, receive_address, reply_name, destination->reply_object,
+            memory, state, receive_address, registers, destination->reply_object,
             identifier, result.payload()) };
     }
     KernelSharedState::MachMessage request;

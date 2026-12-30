@@ -95,7 +95,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sandbox_extension(
         std::string canonical;
         std::filesystem::path host;
         {
-            const std::lock_guard lock { shared_state_->filesystem_mutex };
+            const std::shared_lock lock { shared_state_->filesystem_mutex };
             if (const auto denied = check_assumed_guest_search_locked(*requested_path))
                 return ReturnValue::failure(denied);
             host = resolve_guest_path(*requested_path);

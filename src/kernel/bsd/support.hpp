@@ -8,6 +8,7 @@
 #pragma once
 
 #include "filesystem/hfs_metadata.hpp"
+#include "foundation/rootfs_path_resolver.hpp"
 #include "foundation/virtual_clock.hpp"
 
 #include <array>
@@ -22,7 +23,7 @@ namespace ilemu::bsd_support {
 
 [[nodiscard]] bool is_virtual_character_device(std::string_view descriptor_kind);
 [[nodiscard]] std::filesystem::path resolve_guest_path(
-    const std::filesystem::path& root, const std::filesystem::path& directory,
+    const RootfsPathResolver& resolver, const std::filesystem::path& directory,
     std::string_view path, bool follow_final_symlink);
 
 inline constexpr std::uint32_t carry_flag = 1U << 29U;

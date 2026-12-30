@@ -1370,7 +1370,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 bsd_success(cpu, 0);
                 return;
             }
-            const std::lock_guard filesystem_lock {
+            const std::shared_lock filesystem_lock {
                 shared_state_->filesystem_mutex
             };
             const auto found = shared_state_->hfs_metadata_overrides.find(

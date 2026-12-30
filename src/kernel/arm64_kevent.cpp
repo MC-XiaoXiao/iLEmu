@@ -1022,7 +1022,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                     break;
                 }
                 if (const auto& watch = file->second.description->fsevent_watch()) {
-                    const std::scoped_lock lock { shared_state_->filesystem_mutex };
+                    const std::shared_lock lock { shared_state_->filesystem_mutex };
                     data = static_cast<std::int64_t>(watch->queue.size() + watch->dropped);
                     ready = data != 0;
                     source_generation = watch->generation;
@@ -1328,7 +1328,7 @@ std::optional<bool> Arm64DarwinKernel::select_ready(int fd,
         if (file->second.description->hfs_device_offset.has_value())
             return interest != SelectInterest::Exception;
         if (const auto& watch = file->second.description->fsevent_watch()) {
-            const std::scoped_lock lock { shared_state_->filesystem_mutex };
+            const std::shared_lock lock { shared_state_->filesystem_mutex };
             return interest == SelectInterest::Read && (watch->dropped || !watch->queue.empty());
         }
         constexpr std::array<short, 3> poll_interests { POLLIN, POLLOUT, POLLPRI };

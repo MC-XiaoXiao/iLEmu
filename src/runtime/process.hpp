@@ -175,7 +175,9 @@ struct Runtime {
     bool reported_low_address_assist { };
     bool reported_native_runner { };
     bool event_delivery_pending {};
-    // The control owner releases occupied virtual processors on collection.
+    // All JIT workers of a VM use the same memory mode until the last
+    // processor is released. An exclusive turn cannot be upgraded in flight.
+    bool shared_jit_lanes {};
     std::uint64_t worker_processors {};
     std::array<std::uint8_t, maximum_guest_threads> empty_cooperations {};
     static constexpr std::uint8_t initial_compute_credit = 1;
@@ -185,6 +187,12 @@ struct Runtime {
         return credits;
     }();
     std::uint32_t last_native_runner_pid { };
+
+    [[nodiscard]] bool can_share_jit() const
+    {
+        return (!worker_processors || shared_jit_lanes) && !pending_exec &&
+            !event_delivery_pending && precompile_tasks.empty();
+    }
 
     // Called by the coordinator between execution windows. Live promotions
     // retain the preparation token and activation hold for normal completion.

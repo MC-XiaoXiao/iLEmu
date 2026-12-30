@@ -15,8 +15,9 @@ std::optional<Notifications::SynchronousReply> Notifications::try_synchronous_lo
     std::uint32_t reply_name, std::uint32_t receive_address)
 {
     std::optional<SynchronousReply> reply;
+    const auto capacity = mach_ipc::rpc_reply_size(state, registers, 40U);
     mach_ipc::try_task_rpc_locked(memory, state, process, registers,
-        bits, reply_name, 60U, 48U,
+        bits, reply_name, 60U, capacity,
         [&](std::uint32_t object, KernelSharedState::MachMessage& request)
             -> std::optional<std::uint32_t> {
             if (read_little_word(request.bytes, 16U) != 0U ||
@@ -52,7 +53,7 @@ std::optional<Notifications::SynchronousReply> Notifications::try_synchronous_lo
             // the RPC reply. Only bypass receive when neither can intervene.
             if (!cleanup_to_reply && queue != state.mach_queues.end() &&
                 queue->second.empty() &&
-                memory.accessible(receive_address, 48U, MemoryPermission::Write)) {
+                memory.accessible(receive_address, capacity, MemoryPermission::Write)) {
                 std::optional<std::uint32_t> previous { result.previous };
                 if (result.error == 0U && result.previous != 0U)
                     previous = mach_transport::PortCopyout { state, process.pid }(
@@ -67,7 +68,7 @@ std::optional<Notifications::SynchronousReply> Notifications::try_synchronous_lo
                     request.reply_right.reset();
                     discard_mach_message_rights_locked(state, request);
                     const auto status = mach_ipc::copyout_kernel_reply_locked(
-                        memory, state, receive_address, reply_name, receive,
+                        memory, state, receive_address, registers, receive,
                         identifier,
                         std::span { payload }.first(result.error == 0U ? 4U : 3U),
                         result.error == 0U);

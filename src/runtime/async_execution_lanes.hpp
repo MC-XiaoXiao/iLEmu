@@ -8,6 +8,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -102,6 +103,8 @@ class AsyncExecutionLanes {
             if (lane.dispatch.timing)
                 native_.report_turn(lane.slice->scheduled.thread.process, lane.slice->execution);
         } else {
+            if (!vm.worker_processors)
+                vm.shared_jit_lanes = false;
             lane.slice->execution.cpu->set_parallel_svc_handler({});
             if (!lane.slice->execution.skipped_before_entry)
                 vm.jit_cache_activity.note_execution(now);
@@ -211,7 +214,8 @@ public:
         if (!outstanding_)
             return true;
         if (!native_mode_)
-            return !vm.worker_processors;
+            return !vm.worker_processors || (vm.can_share_jit() &&
+                std::cmp_less(std::popcount(vm.worker_processors), scheduler_.processor_count()));
         // An idle VM's mappings are stable until the next control
         // operation. With no shared aliases it cannot conflict with any
         // worker. Active siblings still need the same-VM checks below.
@@ -279,20 +283,20 @@ public:
         pending_suspend_quiesces_.clear();
     }
 
-    // A JIT VM owns its cluster's slot zero independently of the host
-    // channel and virtual processor assigned to this reservation. Track
-    // virtual processor ownership on the control owner so ARM exclusive
-    // reservations invalidate on cross-VM preemption or processor migration.
+    // JIT slots are local to the cluster. Keep virtual processor ownership
+    // on the control thread across VMs; Dynarmic also clears the local
+    // monitor on a slot change, including transitions to/from slot zero.
     void configure_jit(PreparedGuestSlice& slice, Cpu::ParallelSvcCallback svc = {})
     {
         auto& request = slice.execution;
-        request.execution_slot = 0;
+        const auto& vm = *slice.runtime;
+        const auto processor = slice.scheduled.processor;
+        request.execution_slot = vm.shared_jit_lanes ? processor : 0;
         request.scheduled_processor.reset();
-        request.exclusive_memory = slice.runtime->precompile_tasks.empty()
-            ? slice.runtime->memory.get() : nullptr;
+        request.exclusive_memory = !vm.shared_jit_lanes && vm.precompile_tasks.empty()
+            ? vm.memory.get() : nullptr;
         auto& cpu = *request.cpu;
-        if (!slice.runtime->pending_exec) {
-            const auto processor = slice.scheduled.processor;
+        if (!vm.pending_exec) {
             const auto incarnation = cpu.execution_incarnation();
             if (cpu.last_scheduled_processor() != processor ||
                 processor_owners_[processor] != incarnation) {
@@ -301,7 +305,7 @@ public:
             }
             processor_owners_[processor] = incarnation;
         }
-        cpu.set_parallel_memory_allowed(false);
+        cpu.set_parallel_memory_allowed(vm.shared_jit_lanes);
         cpu.set_svc_dispatch_mode(slice.deferred_svc
             ? SvcDispatchMode::Deferred : SvcDispatchMode::Immediate);
         cpu.set_parallel_svc_handler(svc);

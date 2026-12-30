@@ -46,8 +46,9 @@ std::optional<Membership::SynchronousReply> Membership::try_synchronous_locked(
     const ProcessContext& process, std::span<const std::uint32_t> registers,
     std::uint32_t bits, std::uint32_t reply_name, std::uint32_t receive_address)
 {
+    const auto capacity = mach_ipc::rpc_reply_size(state, registers, 36U);
     const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
-        process, registers, bits, reply_name, 40U, 44U);
+        process, registers, bits, reply_name, 40U, capacity);
     if (!destination)
         return std::nullopt;
     std::array<std::byte, 40> bytes;
@@ -61,9 +62,9 @@ std::optional<Membership::SynchronousReply> Membership::try_synchronous_locked(
     const auto queue = state.mach_queues.find(destination->reply_object);
     if (queue != state.mach_queues.end() && queue->second.empty() &&
         !state.mach_port_set_links_by_member.contains(destination->reply_object) &&
-        memory.accessible(receive_address, 44U, MemoryPermission::Write)) {
+        memory.accessible(receive_address, capacity, MemoryPermission::Write)) {
         return SynchronousReply { mach_ipc::copyout_kernel_reply_locked<3>(
-            memory, state, receive_address, reply_name, destination->reply_object,
+            memory, state, receive_address, registers, destination->reply_object,
             read_little_word(bytes, 20U), payload) };
     }
     KernelSharedState::MachMessage request;

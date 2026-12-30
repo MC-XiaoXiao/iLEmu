@@ -148,6 +148,14 @@ static inline bool publish_frame(IlemuA32FrameSlot *slot, uint32_t size)
 
 static inline uint32_t take_frame(IlemuA32FrameSlot *slot)
 {
+    // Only this receiver can reopen a committed slot. Clearing it also
+    // tells the request probe that the client has consumed the reply.
+    const uint32_t length = frame_state(slot);
+    if (length > ILEMU_A32_WAITING) {
+        __atomic_store_n(&slot->state, ILEMU_A32_STREAM, __ATOMIC_RELAXED);
+        return length;
+    }
+    // Withdrawal must still arbitrate atomically with a late publisher.
     const uint32_t state = __atomic_exchange_n(&slot->state, ILEMU_A32_STREAM, __ATOMIC_ACQUIRE);
     return state == ILEMU_A32_LISTENING ? (uint32_t)ILEMU_A32_STREAM : state;
 }

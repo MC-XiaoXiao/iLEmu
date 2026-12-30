@@ -8,6 +8,7 @@
 #include "foundation/address_space.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
+#include "kernel/kernel_mach_ipc.hpp"
 #include "mach/mig_wire_abi.hpp"
 #include "memory_copyout.hpp"
 #include <algorithm>
@@ -19,6 +20,23 @@
 #include <vector>
 
 namespace ilemu::mach_ipc {
+inline constexpr auto rpc_options = darwin::mach_message::option_send |
+    darwin::mach_message::option_receive | darwin::mach_message::option_send_timeout |
+    darwin::mach_message::option_receive_timeout | darwin::mach_message::option_receive_large |
+    darwin::mach_message::option_send_override | darwin::mach_message::option_receive_voucher |
+    0xff00'0000U;
+
+// Direct MIG replies are word-aligned. Charge the requested trailer before
+// committing any rights, using the same ABI as a queued receive.
+inline std::uint32_t rpc_reply_size(const KernelSharedState& state,
+    std::span<const std::uint32_t> registers, std::size_t message_size)
+{
+    if (!(registers[1] & 0xff00'0000U))
+        return static_cast<std::uint32_t>(message_size) + darwin::mig_wire::trailer_minimum_size;
+    return static_cast<std::uint32_t>(
+        receive_buffer_size(message_size, registers[1], state.darwin_version));
+}
+
 struct TaskRpcDestination {
     std::uint32_t task_object;
     std::uint32_t reply_object;
@@ -55,15 +73,11 @@ inline std::optional<TaskRpcDestination> validate_kernel_rpc_locked(
     using namespace mach_support;
     constexpr auto send_receive = darwin::mach_message::option_send |
                                   darwin::mach_message::option_receive;
-    constexpr auto options = send_receive |
-                             darwin::mach_message::option_send_timeout |
-                             darwin::mach_message::option_receive_timeout |
-                             darwin::mach_message::option_receive_large;
     if (bits != (darwin::mig_wire::disposition_copy_send |
                     (darwin::mig_wire::disposition_make_send_once << 8U) |
                     (complex ? darwin::mig_wire::message_complex_bit : 0U)) ||
         (registers[1] & send_receive) != send_receive ||
-        (registers[1] & ~options) != 0U || registers[2] != request_size ||
+        (registers[1] & ~rpc_options) != 0U || registers[2] != request_size ||
         registers[3] < minimum_reply_size || registers[4] != reply_name)
         return std::nullopt;
     const auto target = captured.empty() ? memory.read32(registers[0] + 8U)
@@ -133,27 +147,35 @@ bool try_task_rpc_locked(AddressSpace& memory, KernelSharedState& state,
 }
 
 // Direct handoff of an uncontended COPY_SEND/MAKE_SEND_ONCE RPC.
-// The caller validates the rights, empty receive queue and default trailer.
+// The caller validates the rights, empty receive queue and full receive capacity.
 template <std::size_t MaximumPayloadWords = 11U>
 inline std::uint32_t copyout_kernel_reply_locked(AddressSpace& memory,
-    KernelSharedState& state, std::uint32_t address, std::uint32_t receive_name,
+    KernelSharedState& state, std::uint32_t address, std::span<const std::uint32_t> registers,
     std::uint32_t receive_object, std::uint32_t identifier,
     std::span<const std::uint32_t> payload, bool complex = false,
     std::span<const KernelSharedState::MachMessage::OolPayload> buffers = { })
 {
     assert(payload.size() <= MaximumPayloadWords);
     state.mach_port_objects.release_send_once(receive_object);
-    std::array<std::uint32_t, MaximumPayloadWords + 8U> words { };
+    std::array<std::uint32_t, 6U + MaximumPayloadWords + 15U> words { };
     const auto size = 24U + static_cast<std::uint32_t>(payload.size_bytes());
     words[0] =
         (18U << 8U) | (complex ? darwin::mig_wire::message_complex_bit : 0U);
     words[1] = size;
-    words[3] = receive_name;
+    words[3] = registers[4];
     words[5] = identifier + 100U;
     std::copy(payload.begin(), payload.end(), words.begin() + 6);
-    words[size / 4U + 1U] = darwin::mig_wire::trailer_minimum_size;
-    static_cast<void>(
-        state.mach_port_objects.increment_sequence_number(receive_object));
+    const auto total = rpc_reply_size(state, registers, size);
+    const auto sequence = state.mach_port_objects.fetch_increment_sequence_number(receive_object);
+    const auto trailer_size = total - size;
+    if (trailer_size == darwin::mig_wire::trailer_minimum_size) {
+        words[size / 4U + 1U] = trailer_size;
+    } else {
+        const auto context = state.mach_port_contexts.find(receive_object);
+        const auto trailer = format_zero_trailer({}, sequence, trailer_size,
+            context == state.mach_port_contexts.end() ? 0U : context->second);
+        std::copy_n(trailer.begin(), trailer_size / 4U, words.begin() + size / 4U);
+    }
     for (const auto& buffer : buffers) {
         assert(buffer.descriptor_offset % 4U == 0U &&
                buffer.descriptor_offset + 4U <= size);
@@ -162,9 +184,9 @@ inline std::uint32_t copyout_kernel_reply_locked(AddressSpace& memory,
             return darwin::mach_message::receive_invalid_data;
         words[buffer.descriptor_offset / 4U] = *copied;
     }
-    if (!memory.accessible(address, size + 8U, MemoryPermission::Write) ||
+    if (!memory.accessible(address, total, MemoryPermission::Write) ||
         !memory.copy_in(
-            address, std::as_bytes(std::span { words }).first(size + 8U)))
+            address, std::as_bytes(std::span { words }).first(total)))
         return darwin::mach_message::receive_invalid_data;
     return darwin::mach::success;
 }

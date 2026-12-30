@@ -580,6 +580,7 @@ private:
         bool boot_working_set { };
         alignas(std::atomic_ref<bool>::required_alignment) mutable bool retention_checked { };
         alignas(std::atomic_ref<bool>::required_alignment) mutable bool recently_used { };
+        bool unpersisted { };
         std::size_t resident_bytes { };
         std::uint64_t benefit_generation { };
         std::uint64_t benefit_hits { };
@@ -743,16 +744,24 @@ private:
     public:
         struct alignas(64) Shard {
             std::shared_mutex mutex;
-            // Writers serialize under both locks. Zero alone lets a reader
-            // skip the lock; slot and bucket access still requires it.
-            alignas(64) std::atomic<Index> resident_count {};
-            std::vector<Entry> slots;
+            alignas(64) std::vector<Entry> slots;
             std::vector<Bucket> buckets;
             Index free = none;
             [[nodiscard]] static Index tag(std::size_t hash) noexcept
             {
                 return static_cast<Index>(hash / shard_count);
             }
+            // One bit per hash group, independent of rehashing. Only a
+            // clear bit bypasses the shard lock. Writers hold both locks.
+            static constexpr Index group_count = 1024;
+            alignas(64) std::array<std::atomic<std::uint64_t>, group_count / 64> groups {};
+            [[nodiscard]] bool may_contain(std::size_t hash) const noexcept
+            {
+                const auto group = tag(hash) % group_count;
+                return (groups[group / 64].load(std::memory_order_acquire) &
+                    (std::uint64_t { 1 } << (group % 64))) != 0;
+            }
+            void update_group(std::size_t hash, bool present) noexcept;
             void insert_index(Index id) noexcept;
             void erase_index(std::size_t hash, Index id) noexcept;
             [[nodiscard]] Entry* find(const ResidentKey& key) noexcept
@@ -793,6 +802,8 @@ private:
         Index newest_ = none;
         Index first_boot_ = none;
         std::size_t size_ {};
+        std::size_t unpersisted_ {};
+        std::size_t unpersisted_boot_ {};
 
         [[nodiscard]] Index index(const Entry* entry) const noexcept
         {
@@ -833,6 +844,9 @@ private:
         }
         [[nodiscard]] bool contains(const ResidentKey& key) noexcept { return find(key); }
         [[nodiscard]] bool contains(const JitArtifactKey* key) noexcept { return find(key); }
+        [[nodiscard]] std::size_t unpersisted() const noexcept { return unpersisted_; }
+        [[nodiscard]] std::size_t unpersisted_boot() const noexcept { return unpersisted_boot_; }
+        void set_unpersisted(iterator entry, bool value) noexcept;
         iterator insert_absent(ResidentKey key, ArtifactRecord record);
         void erase(iterator entry) noexcept;
         void touch(iterator entry) noexcept;
@@ -907,6 +921,7 @@ private:
         JitArtifactKey key, JitArtifactRetention retention) noexcept;
     [[nodiscard]] bool queue_background_prepare_locked(
         const JitArtifactKey& key, JitArtifactRetention retention) const;
+    void refresh_resident_backing_locked() const noexcept;
     void merge_disk_record_locked(
         const JitArtifactKey& key, DiskArtifactRecord record) const;
     [[nodiscard]] bool sync_writer_generation(const std::filesystem::path& path,
@@ -924,7 +939,7 @@ private:
     [[nodiscard]] bool load_coordinated(
         const std::filesystem::path& path) const noexcept;
     [[nodiscard]] AppendResult append_new_artifacts(
-        const std::filesystem::path& path) const noexcept;
+        const std::filesystem::path& path, bool hotset_only) const noexcept;
     [[nodiscard]] bool save_full(
         const std::filesystem::path& path) const noexcept;
     [[nodiscard]] bool save_full(const std::filesystem::path& path,

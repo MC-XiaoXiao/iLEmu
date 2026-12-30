@@ -48,14 +48,23 @@ namespace {
 std::optional<std::string> CompatibilityKernel::read_guest_path_at(
     Cpu& cpu, std::uint32_t directory_fd, std::uint32_t path_address)
 {
-    const auto path = memory_.read_c_string(path_address);
-    if (!path || path->empty()) {
-        bsd_error(
-            cpu, path ? darwin::error::no_entry : bsd_support::bad_address);
+    auto path = memory_.read_c_string(path_address);
+    if (!path) {
+        bsd_error(cpu, bsd_support::bad_address);
+        return std::nullopt;
+    }
+    return guest_path_at(cpu, directory_fd, std::move(*path));
+}
+
+std::optional<std::string> CompatibilityKernel::guest_path_at(
+    Cpu& cpu, std::uint32_t directory_fd, std::string path)
+{
+    if (path.empty()) {
+        bsd_error(cpu, darwin::error::no_entry);
         return std::nullopt;
     }
     constexpr auto at_fdcwd = static_cast<std::uint32_t>(-2);
-    if (path->front() == '/' || directory_fd == at_fdcwd)
+    if (path.front() == '/' || directory_fd == at_fdcwd)
         return path;
     if (const auto duplicate = duplicated_descriptors_.find(directory_fd);
         duplicate != duplicated_descriptors_.end())
@@ -75,7 +84,7 @@ std::optional<std::string> CompatibilityKernel::read_guest_path_at(
         bsd_error(cpu, bsd_support::bad_file_descriptor);
         return std::nullopt;
     }
-    return (std::filesystem::path { "/" } / directory / *path).generic_string();
+    return (std::filesystem::path { "/" } / directory / path).generic_string();
 }
 
 bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
@@ -274,7 +283,7 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
             if (!work->persisting) {
                 auto& metadata = *work->metadata;
                 {
-                    const std::lock_guard lock { state->filesystem_mutex };
+                    const std::shared_lock lock { state->filesystem_mutex };
                     if (const auto previous = state->hfs_metadata_overrides.find(
                             metadata.host_identity);
                         previous != state->hfs_metadata_overrides.end()) {

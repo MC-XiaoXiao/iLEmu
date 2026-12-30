@@ -149,7 +149,7 @@ void CompatibilityKernel::complete_bsd_mapping(
                 const auto source_descriptor = description->host_descriptor();
                 std::shared_ptr<HostFileMappingPreparer> preparer;
                 {
-                    const std::lock_guard lock { shared_state_->filesystem_mutex };
+                    const std::shared_lock lock { shared_state_->filesystem_mutex };
                     preparer = shared_state_->file_mapping_preparer;
                 }
                 if (preparer) {

@@ -16,13 +16,13 @@ static void lock_word(uint32_t *word)
 {
     for (unsigned i = 0; i < 32; ++i) {
         uint32_t expected = 0;
-        if (__atomic_compare_exchange_n(word, &expected, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        if (__atomic_compare_exchange_n(word, &expected, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
             return;
 #if defined(__arm__) || defined(__aarch64__)
         __asm__ volatile("yield");
 #endif
     }
-    while (__atomic_exchange_n(word, 2, __ATOMIC_ACQUIRE))
+    while (__atomic_exchange_n(word, 2, __ATOMIC_SEQ_CST))
         wait_private(word, 2);
 }
 
@@ -39,15 +39,36 @@ static bool quiescing(void)
     return __atomic_load_n(&runner_locks[QUIESCE_REQUESTED], __ATOMIC_SEQ_CST);
 }
 
-static void leave_vm(void)
+static void release_vm_user(void)
 {
     if (!__atomic_sub_fetch(&runner_locks[ACTIVE_VM_USERS], 1, __ATOMIC_SEQ_CST) && quiescing())
         wake_private(&runner_locks[ACTIVE_VM_USERS], 1);
 }
 
-// Take the reference before dropping vm_op_lock. A mapper holding that
-// lock can now rely on a zero user count until it publishes the final
-// permissions. Never wait for the quiescer while holding its VM lock.
+static void leave_vm(void)
+{
+    __atomic_sub_fetch(&runner_locks[ADMITTED_VM_USERS], 1, __ATOMIC_RELAXED);
+    release_vm_user();
+}
+
+// In the SC order either our increment precedes the writer's user-count
+// check, or we see its closed gate/held lock and back out before touching
+// the VM. Check both: a quiescer drops the lock to drain existing users,
+// and a mapper can install a temporary RW mapping without quiescing.
+static bool try_enter_vm(const struct AsyncState *state)
+{
+    __atomic_add_fetch(&runner_locks[ACTIVE_VM_USERS], 1, __ATOMIC_SEQ_CST);
+    if (!quiescing() && !__atomic_load_n(&runner_locks[VM_OP_LOCK], __ATOMIC_SEQ_CST) &&
+        (!(state->request.reserved & ILEMU_A32_KERNEL_ENTRY) ||
+         __atomic_load_n(&state->view_current, __ATOMIC_RELAXED))) {
+        __atomic_add_fetch(&runner_locks[ADMITTED_VM_USERS], 1, __ATOMIC_RELAXED);
+        return true;
+    }
+    release_vm_user();
+    return false;
+}
+
+// Never wait for the quiescer while holding its VM lock.
 static void enter_vm_locked(void)
 {
     while (quiescing()) {
@@ -60,14 +81,15 @@ static void enter_vm_locked(void)
         vm_op_lock();
     }
     __atomic_add_fetch(&runner_locks[ACTIVE_VM_USERS], 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&runner_locks[ADMITTED_VM_USERS], 1, __ATOMIC_RELAXED);
     vm_op_unlock();
 }
 
 static void begin_quiesce(void)
 {
     lock_word(&runner_locks[QUIESCE_MUTEX]);
-    // Close admission under the same lock as the reference increment.
-    // Existing users may need the VM lock to complete a fault and leave.
+    // Serialize with locked admissions. Fast admissions recheck this
+    // gate after incrementing, even while we drop the lock to drain.
     vm_op_lock();
     __atomic_store_n(&runner_locks[QUIESCE_REQUESTED], 1, __ATOMIC_SEQ_CST);
     uint32_t users = __atomic_load_n(&runner_locks[ACTIVE_VM_USERS], __ATOMIC_SEQ_CST);

@@ -85,17 +85,17 @@ std::optional<std::uint32_t> Context::try_synchronous_locked(
         state.darwin_version)
                            .address_size();
     const auto request_size = get ? 36U : 36U + width;
-    const auto reply_capacity = get ? 44U + width : 44U;
+    const auto reply_capacity = mach_ipc::rpc_reply_size(state, registers, get ? 36U + width : 36U);
     const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
         process, registers, bits, reply_name, request_size, reply_capacity, false, bytes, !captured.empty());
     if (!destination ||
         !memory.accessible(receive_address, reply_capacity, MemoryPermission::Write))
         return std::nullopt;
     // No state changes precede the last fallback check. Non-default headers,
-    // trailers, small/read-only output or queued replies use normal IPC.
+    // small/read-only output or queued replies use normal IPC.
     state.mach_port_objects.make_send_once(destination->reply_object);
     const auto result = evaluate_locked(state, destination->task_object, bytes);
     return mach_ipc::copyout_kernel_reply_locked<5>(memory, state, receive_address,
-        reply_name, destination->reply_object, identifier, result.payload());
+        registers, destination->reply_object, identifier, result.payload());
 }
 } // namespace ilemu::port_mig

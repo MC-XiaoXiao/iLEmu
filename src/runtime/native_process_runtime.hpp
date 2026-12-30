@@ -197,9 +197,17 @@ public:
             preferred = policy.choose_native_thread(scheduler, observation);
         }
         static_assert(maximum_virtual_processors == 64);
+        // Every session CpuCluster and its monitor range are constructed
+        // with this same processor count. A free bit is a free JIT slot.
         const auto processors = processor_threads_.size();
         const auto all_processors = UINT64_MAX >> (maximum_virtual_processors - processors);
-        constexpr unsigned required = 2; // Initial credit alone is not evidence of compute.
+        const auto needs_recovery = [native_mode](const Runtime& vm, XnuThreadId thread) {
+            return !native_mode && vm.empty_cooperations[thread.thread] >= 3;
+        };
+        const auto has_credit = [native_mode](const Runtime& vm, XnuThreadId thread) {
+            // Initial credit alone is not evidence of sustained compute.
+            return vm.native_compute_credits[thread.thread] >= (native_mode ? 2U : 3U);
+        };
         const auto better = [&](const AsyncCandidate& a, const AsyncCandidate& b) {
             if ((a.queue.thread == preferred) != (b.queue.thread == preferred))
                 return a.queue.thread == preferred;
@@ -231,7 +239,10 @@ public:
                 state.occupied = all_processors;
                 return async_vms_.size() - 1;
             }
-            state.shareable = native_mode && !vm->pending_exec && !vm->event_delivery_pending;
+            state.shareable = native_mode
+                ? !vm->pending_exec && !vm->event_delivery_pending
+                : processors > 1 && vm->can_share_jit();
+            state.occupied = vm->worker_processors;
             if constexpr (std::is_invocable_v<Busy&, const Runtime&, std::size_t>) {
                 // Retain the per-processor predicate interface for callers
                 // without a precomputed mask, including an empty function.
@@ -245,7 +256,7 @@ public:
                         if (busy(*vm, i))
                             state.occupied |= std::uint64_t { 1 } << i;
             } else if constexpr (!std::is_same_v<std::remove_cvref_t<Busy>, std::nullptr_t>) {
-                state.occupied = busy(*vm) & all_processors;
+                state.occupied |= busy(*vm) & all_processors;
             }
             return async_vms_.size() - 1;
         };
@@ -259,15 +270,14 @@ public:
                 return;
             selected[count++] = vm;
             state.occupied |= std::uint64_t { 1 } << slice.processor;
-            if (state.shareable && vm->native_compute_credits[slice.thread.thread] < required)
+            if (!native_mode && (vm->pending_exec || needs_recovery(*vm, slice.thread)))
+                return;
+            if (!has_credit(*vm, slice.thread))
                 state.shareable = false;
         }
 
         const bool single_reservation = batch.empty() && (native_mode ? !free_lanes : free_lanes == 1);
         const bool single_jit = single_reservation && !native_mode;
-        const auto needs_recovery = [native_mode](const Runtime& vm, XnuThreadId thread) {
-            return !native_mode && vm.empty_cooperations[thread.thread] >= 3;
-        };
         const auto reserve = [&](std::size_t queue_limit) {
             independent_.clear();
             siblings_.clear();
@@ -284,27 +294,34 @@ public:
                 // Only the image owner may consume the synthetic exec boundary.
                 if (vm->pending_exec && (!free_lanes || vm->pending_exec->processor != queue.thread.thread))
                     return false;
-                // An occupied VM can only supply a compute sibling on a free
+                // Let existing workers drain instead of refilling around a
+                // sibling waiting for a serial progress step.
+                if (needs_recovery(*vm, queue.thread))
+                    state.shareable = false;
+                // An occupied VM can only supply a sibling on a free
                 // processor. Defer the lane walk and task policy until then.
                 if (state.occupied && (!state.shareable ||
-                        vm->native_compute_credits[queue.thread.thread] < required ||
+                        !has_credit(*vm, queue.thread) ||
                         (bound && (state.occupied & (std::uint64_t { 1 } << *bound))) ||
-                        std::popcount(state.occupied) >= 8))
+                        (native_mode && std::popcount(state.occupied) >= 8)))
                     return false;
                 if (!state.ranked) {
                     if (!eligible(*vm)) {
                         state.runtime = nullptr;
                         return false;
                     }
-                    // The preferred thread wins every comparison. Only native
-                    // dispatch also uses its rank for the background flag.
-                    if (native_mode || (max_peer_rank && queue.thread != preferred))
+                    // The preferred thread wins every comparison. Its rank
+                    // still matters for siblings and the native background flag.
+                    const auto rank_siblings = [&] {
+                        return state.shareable && !single_jit && scheduler.process_runnable_count(state.pid) > 1;
+                    };
+                    if (native_mode || (max_peer_rank && (queue.thread != preferred || rank_siblings())))
                         state.rank = score(*vm);
                     state.ranked = true;
                 }
                 AsyncCandidate candidate { queue, i, bound, state.rank };
                 // An idle VM can win only once in the independent pass. Keep
-                // displaced compute threads for the spare-lane pass below.
+                // displaced threads for the spare-lane pass below.
                 if (!state.occupied) {
                     if (state.leader == SIZE_MAX) {
                         state.leader = independent_.size();
@@ -327,8 +344,10 @@ public:
                     auto& leader = independent_[state.leader];
                     if (better(candidate, leader))
                         std::swap(candidate, leader);
+                    if (single_jit)
+                        return false;
                 }
-                if (state.shareable && vm->native_compute_credits[candidate.queue.thread.thread] >= required)
+                if (state.shareable && has_credit(*vm, candidate.queue.thread))
                     siblings_.push_back(candidate);
                 return false;
             }, queue_limit, preferred);
@@ -341,14 +360,12 @@ public:
                     std::erase_if(independent_, [&](const auto& candidate) {
                         return needs_recovery(*async_vms_[candidate.vm].runtime, candidate.queue.thread);
                     });
-                if (independent_.empty())
-                    return;
-                independent_.front() = *std::max_element(independent_.begin(), independent_.end(), worse);
-                independent_.resize(1);
+                if (independent_.size() > 1) {
+                    independent_.front() = *std::max_element(independent_.begin(), independent_.end(), worse);
+                    independent_.resize(1);
+                }
             }
             for (bool fill_siblings : { false, true }) {
-                if (fill_siblings && !native_mode)
-                    break;
                 auto& candidates = fill_siblings ? siblings_ : independent_;
                 // Heapify once, then consume just the winning prefix plus any
                 // conflicts. The queues themselves stay untouched until reserve.
@@ -361,7 +378,7 @@ public:
                     candidates.pop_back();
                     auto& state = async_vms_[candidate.vm];
                     if (fill_siblings && (!state.shareable || !state.occupied ||
-                            std::popcount(state.occupied) >= 8))
+                            (native_mode && std::popcount(state.occupied) >= 8)))
                         continue;
                     const auto available = all_processors & ~state.occupied;
                     if (!available || (candidate.bound &&
@@ -377,9 +394,9 @@ public:
                     if (!native_mode && !batch.empty() && vm->pending_exec)
                         continue;
                     const auto* memory = vm->memory.get();
-                    if (std::ranges::any_of(selected.first(count), [&](const auto* other) {
+                    if (native_mode && std::ranges::any_of(selected.first(count), [&](const auto* other) {
                             return memory == other->memory.get() ? !fill_siblings
-                                : native_mode && memory->native_shared_conflicts_with(*other->memory);
+                                : memory->native_shared_conflicts_with(*other->memory);
                         }))
                         continue;
                     // Preserve round-robin placement, wrapping only if no free
@@ -391,12 +408,16 @@ public:
                             candidate.rank == 0 && !candidate.queue.realtime, native_mode))
                         continue;
                     state.occupied |= std::uint64_t { 1 } << processor;
-                    if (state.shareable && vm->native_compute_credits[thread.thread] < required)
+                    if (!has_credit(*vm, thread))
                         state.shareable = false;
                     if (thread == handoff)
                         handoff.reset();
                     selected[count++] = vm;
-                    if (fill_siblings) {
+                    if (fill_siblings && !native_mode) {
+                        // Configure the entire VM, including its leader, before
+                        // the first request of this batch is published.
+                        vm->shared_jit_lanes = true;
+                    } else if (fill_siblings) {
                         // dispatch_ contains only this call's new reservations.
                         for (std::size_t i = prefix; i < count; ++i)
                             if (selected[i]->memory.get() == memory)

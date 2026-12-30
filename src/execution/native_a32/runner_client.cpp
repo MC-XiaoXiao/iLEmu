@@ -197,20 +197,26 @@ IlemuA32ThreadView thread_view(const IlemuKernelView& view)
     return { view.thread_self_id, view.signal_mask, view.has_signal_mask, 0 };
 }
 
-void export_run(IlemuA32RunRequest& request, const CpuThreadState& thread,
+// The async wire body after a 20-byte header can be only word-aligned.
+// Write the fields in place without forming an unaligned request object.
+void export_run(void* destination, const CpuThreadState& thread,
     std::uint32_t timeout_ms, std::uint32_t flags, IlemuA32ThreadView view)
 {
-    static_assert(sizeof(request.state.regs) == sizeof(thread.registers));
-    std::memcpy(request.state.regs, thread.registers.data(), sizeof(request.state.regs));
-    request.state.cpsr = thread.cpsr;
-    request.state.fpscr = thread.fpscr;
-    static_assert(sizeof(request.state.d) == sizeof(thread.extension_registers));
-    std::memcpy(request.state.d, std::data(thread.extension_registers), sizeof(request.state.d));
-    request.state.thread_pointer_read_only = thread.cthread_self.value_or(0);
-    request.state.thread_pointer_user_rw = thread.thread_pointer_user_rw;
-    request.timeout_ms = timeout_ms;
-    request.reserved = flags;
-    request.thread = view;
+    const auto put = [out = static_cast<std::byte*>(destination)](std::size_t offset, const auto& value) {
+        std::memcpy(out + offset, &value, sizeof(value));
+    };
+    static_assert(offsetof(IlemuA32RunRequest, state) == 0);
+    static_assert(sizeof(IlemuA32State::regs) == sizeof(thread.registers));
+    static_assert(sizeof(IlemuA32State::d) == sizeof(thread.extension_registers));
+    put(offsetof(IlemuA32State, regs), thread.registers);
+    put(offsetof(IlemuA32State, cpsr), thread.cpsr);
+    put(offsetof(IlemuA32State, fpscr), thread.fpscr);
+    put(offsetof(IlemuA32State, d), thread.extension_registers);
+    put(offsetof(IlemuA32State, thread_pointer_read_only), thread.cthread_self.value_or(0));
+    put(offsetof(IlemuA32State, thread_pointer_user_rw), thread.thread_pointer_user_rw);
+    put(offsetof(IlemuA32RunRequest, timeout_ms), timeout_ms);
+    put(offsetof(IlemuA32RunRequest, reserved), flags);
+    put(offsetof(IlemuA32RunRequest, thread), view);
 }
 
 bool spin_for_reply([[maybe_unused]] IlemuA32FrameSlot& reply,
@@ -848,9 +854,6 @@ RunnerClient::RunOutcome RunnerClient::run_async(AsyncChannel& channel, const Cp
     std::uint32_t timeout, bool background, const IlemuKernelView* view, Repair* repair, Clock::time_point)
 {
     auto& frames = exchange_->async(channel.index);
-    IlemuA32RunRequest request;
-    export_run(request, thread, timeout, slot_flags(channel.mach_slot, channel.host_background) |
-        (view ? ILEMU_A32_KERNEL_ENTRY : 0U), view ? thread_view(*view) : IlemuA32ThreadView {});
     IlemuA32Header header { ILEMU_A32_MAGIC, ILEMU_A32_VERSION,
         repair ? ILEMU_A32_RUN_AFTER_REPAIR : ILEMU_A32_RUN_GUARDED, 0, 0 };
     auto* cursor = frames.request_bytes + sizeof(header);
@@ -870,7 +873,9 @@ RunnerClient::RunOutcome RunnerClient::run_async(AsyncChannel& channel, const Cp
         if (repair->operation == ILEMU_A32_REPAIR_MAP_RANGE)
             append(repair->count);
     }
-    append(request);
+    export_run(cursor, thread, timeout, slot_flags(channel.mach_slot, channel.host_background) |
+        (view ? ILEMU_A32_KERNEL_ENTRY : 0U), view ? thread_view(*view) : IlemuA32ThreadView {});
+    cursor += sizeof(IlemuA32RunRequest);
     if (repair && !repair->data.empty()) {
         if (repair->data.size() > ILEMU_A32_SLOT_EXTENSION)
             protocol_error("oversized async repair");
@@ -880,13 +885,13 @@ RunnerClient::RunOutcome RunnerClient::run_async(AsyncChannel& channel, const Cp
     const auto size = static_cast<std::uint32_t>(cursor - frames.request_bytes);
     header.payload_size = static_cast<std::uint32_t>(size - sizeof(header));
     std::memcpy(frames.request_bytes, &header, sizeof(header));
-    // The request release publishes this hint. Older helpers ignore it.
+    // The request release publishes both the hint and the generation.
     frames.flags = channel.direct ? 0U : unsigned(ILEMU_A32_ASYNC_WORKER);
     {
         std::lock_guard publication(channel.publication);
         if (!++channel.generation)
             ++channel.generation;
-        __atomic_store_n(&frames.run_gen, channel.generation, __ATOMIC_RELEASE);
+        __atomic_store_n(&frames.run_gen, channel.generation, __ATOMIC_RELAXED);
         if (channel.cancelled)
             __atomic_store_n(&frames.interrupt_gen, channel.generation, __ATOMIC_RELEASE);
     }
@@ -1529,7 +1534,7 @@ std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
         if (thread_slots_supported_ ? slot == 0 : i == 0)
             set_leader_background(background);
         const auto entry = thread.view ? run_slot_flags_ & ILEMU_A32_KERNEL_ENTRY : 0U;
-        export_run(requests[i], *thread.state, timeout_ms,
+        export_run(&requests[i], *thread.state, timeout_ms,
             slot_flags(slot, background) | entry,
             entry ? thread_view(*thread.view) : IlemuA32ThreadView {});
     }
@@ -1592,7 +1597,7 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     // A singleton can silently fall back to the owner if creation fails.
     if (!active_slots_[ilemu_a32_run_slot(run_slot_flags_)])
         ++layout_generation_;
-    export_run(request, thread, timeout_ms, run_slot_flags_, thread_view_);
+    export_run(&request, thread, timeout_ms, run_slot_flags_, thread_view_);
     if (batch)
         batch->completed = 0;
     if (svc_batch)

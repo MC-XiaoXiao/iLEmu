@@ -5521,6 +5521,7 @@ void CompatibilityKernel::inherit_process_state(
     // Retain the independent-root entry path for callers joining a boot here.
     if (shared_state_ != parent.shared_state_) {
         shared_state_ = parent.shared_state_;
+        entry_routes_ = parent.entry_routes_;
         hfs_metadata_ = parent.hfs_metadata_;
         memory_.share_file_page_cache(parent.memory_);
         display_state_ = parent.display_state_;
@@ -5749,9 +5750,8 @@ void CompatibilityKernel::prepare_thread_entry_locked(const Cpu& cpu,
         !can_continue_thread(cpu))
         return;
     auto& view = entry.view.emplace(kernel_bsd::identity_view(process_));
-    const auto& routes = shared_state_->bsd_dispatch_table;
-    view.kdebug_disabled = routes.has_direct_handler(180);
-    if (routes.has_direct_handler(372)) {
+    view.kdebug_disabled = entry_routes_.kdebug;
+    if (entry_routes_.thread_self_id) {
         // Only the owner or the serialized task entry can update this cache.
         // A concurrent slot mutation publishes its generation after rebinding.
         const auto slot = cpu.processor_id();
@@ -5762,22 +5762,25 @@ void CompatibilityKernel::prepare_thread_entry_locked(const Cpu& cpu,
             identity = { generation, slot, process_.pid, thread_object_for_processor(slot).value_or(0) };
         view.thread_self_id = identity.object;
     }
-    view.has_signal_mask = routes.has_direct_handler(48) && routes.has_direct_handler(329);
+    view.has_signal_mask = entry_routes_.signal_mask;
     view.signal_mask = signal_state_.mask(cpu.processor_id());
     // A clock advanced beyond host time must keep its monotonic floor.
     // Only cache the translation once the host has caught up with it.
-    const auto origin = shared_state_->clock.counter_origin();
+    const auto& clock = shared_state_->clock;
+    const auto origin = clock.counter_origin();
     if (!origin || origin->host_ns < origin->value_ns)
         return;
-    if (origin->host_ns > shared_state_->clock.last_verified_host_ns() &&
-        origin->host_ns > shared_state_->clock.sample_host_ns())
+    if (origin->host_ns > clock.last_verified_host_ns() &&
+        origin->host_ns > clock.sample_host_ns())
         return;
     view.boot_host_ns = origin->host_ns - origin->value_ns;
-    const auto wall = shared_state_->clock.wall_time_origin();
-    if (wall && wall->host_ns == origin->host_ns && wall->value_ns >= origin->value_ns) {
+    // boot_time reads the calendar offset directly. The runner saturates
+    // the sum. A clamped negative offset still needs the owner.
+    const auto offset = clock.boot_time();
+    if (offset || clock.wall_time_origin()) {
         view.register_timeofday = shared_state_->darwin_version < DarwinGeneration::Ios10
             ? ILEMU_TIMEOFDAY_REGISTERS : ILEMU_TIMEOFDAY_COPYOUT;
-        view.wall_offset_ns = wall->value_ns - origin->value_ns;
+        view.wall_offset_ns = offset;
     }
 }
 
@@ -6117,7 +6120,11 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                             state.mach_memory_entries.contains(member))) ||
                     !message.port_transfers.empty() ||
                     !message.ool_payloads.empty() || !message.ool_port_arrays.empty() ||
-                    !message.receive_pointer_fixups.empty() || message.sender_pid == 1 ||
+                    !message.receive_pointer_fixups.empty() ||
+                    // A simple launchd send-once reply has no service right
+                    // to publish. Normal receive still retires its lookup.
+                    (message.sender_pid == 1 && (!message.destination_send_once_object ||
+                        message.reply_object)) ||
                     message.graphics_input_sequence || message.display_vsync_connection_object ||
                     graphics_services_input::event_type(message.bytes))
                     return false;
@@ -6184,7 +6191,7 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
         case 41: case darwin::syscall::duplicate_to:
         case 58: case 470:
         case 6: case 399: case 33: case 338: case 340: case 199: case 336: case 381:
-        case 158: case 346:
+        case 157: case 158: case 220: case 345: case 346:
         case 188: case 189: case 190: case 339: case 341: case 342: case 343:
         case darwin::syscall::poll: case 417:
         case darwin::syscall::posix_semaphore_wait: case 420:
@@ -6258,7 +6265,7 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
             }
             case darwin::syscall::open: case 398:
             case 58: case 470:
-            case 158: case 346: case 188: case 190: case 341: case 342:
+            case 157: case 158: case 220: case 345: case 346: case 188: case 190: case 341: case 342:
             case 6: case 399: case 33: case 338: case 340: case 199:
                 if (!try_lane_filesystem(cpu, canonical))
                     return false;
@@ -6426,11 +6433,11 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                 if (!virtual_fd) {
                     const auto file = regular_file_open_descriptions_.find(target);
                     if (file == regular_file_open_descriptions_.end() ||
-                        !file_descriptors_.contains(target) || !file->second->is_regular_file() ||
+                        !file_descriptors_.contains(target) ||
                         file->second->posix_shared_memory || fsevent_descriptors_.contains(fd) ||
                         !file_rename_effects_.empty())
                         return false;
-                    const std::lock_guard filesystem_lock { shared_state_->filesystem_mutex };
+                    const std::shared_lock filesystem_lock { shared_state_->filesystem_mutex };
                     if (shared_state_->shared_file_writer->pending() ||
                         !shared_state_->file_io.empty() ||
                         shared_state_->filesystem_renames_pending.load(std::memory_order_acquire))
@@ -7144,7 +7151,7 @@ std::filesystem::path CompatibilityKernel::resolve_guest_path(
     std::optional<std::size_t> processor) const
 {
     return bsd_support::resolve_guest_path(
-        rootfs_, working_directory(processor), path, follow_final_symlink);
+        path_resolver_, working_directory(processor), path, follow_final_symlink);
 }
 
 std::optional<hfs::Metadata> CompatibilityKernel::query_hfs_metadata(
@@ -7156,7 +7163,7 @@ std::optional<hfs::Metadata> CompatibilityKernel::query_hfs_metadata(
         path, follow_symlink, include_directory_entry_count, host_descriptor, fields);
     if (!metadata)
         return std::nullopt;
-    const std::lock_guard filesystem_lock { shared_state_->filesystem_mutex };
+    const std::shared_lock filesystem_lock { shared_state_->filesystem_mutex };
     apply_volume_metadata_locked(*metadata);
     return metadata;
 }
@@ -7178,7 +7185,7 @@ CompatibilityKernel::query_hfs_named_attribute(
     const hfs::Metadata& metadata, bool follow_symlink, std::string_view name) const
 {
     {
-        const std::lock_guard filesystem_lock {
+        const std::shared_lock filesystem_lock {
             shared_state_->filesystem_mutex
         };
         if (const auto inode =
@@ -7204,7 +7211,7 @@ std::vector<std::string> CompatibilityKernel::query_hfs_named_attributes(
         names.emplace(std::move(name));
     }
     {
-        const std::lock_guard filesystem_lock {
+        const std::shared_lock filesystem_lock {
             shared_state_->filesystem_mutex
         };
         if (const auto inode =

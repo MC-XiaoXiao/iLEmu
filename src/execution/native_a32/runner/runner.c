@@ -83,9 +83,10 @@ struct Carrier {
     uint32_t index; // Physical mailbox, independent of the leased Mach slot.
     int policy;
     uint32_t running;
-    // Each pthread installs its own seccomp filter. Keep the ARM EABI
-    // clock destination private even while several guests read the clock.
-    struct { int32_t seconds, nanoseconds; } monotonic_stamp;
+    // Only this carrier samples its clock. The seccomp filter pins the
+    // ARM timespec destination, which also holds the last returned time.
+    struct ClockParts monotonic_stamp, clock_anchor;
+    uint64_t anchor_ticks;
     uintptr_t host_tls_read_only;
     uint32_t host_tls_user_rw;
     mcontext_t host_context;
@@ -119,7 +120,8 @@ static struct Carrier *last_pair_peer;
 static unsigned pair_reuses;
 // Any slot can own the command stream. The last mailbox belongs to the
 // pthread creator, which never executes guest instructions.
-enum { QUIESCE_MUTEX, QUIESCE_REQUESTED, ACTIVE_VM_USERS, VM_OP_LOCK, LOCK_COUNT };
+enum { QUIESCE_MUTEX, QUIESCE_REQUESTED, ACTIVE_VM_USERS, ADMITTED_VM_USERS, VM_OP_LOCK, LOCK_COUNT };
+static uint64_t shared_guest_monotonic_ns;
 static uint32_t worker_states[carrier_count + 1 + LOCK_COUNT];
 static uint32_t *const runner_locks = worker_states + carrier_count + 1;
 static uint32_t *const creator_state = &worker_states[carrier_count];
@@ -346,7 +348,7 @@ static int set_tls(uintptr_t read_only, uint32_t user_rw)
 {
     const int error = read_tls_read_only() == read_only ? 0 :
         syscall_error(CALL(__ARM_NR_set_tls, read_only, 0, 0));
-    if (!error)
+    if (!error && read_tls_user_rw() != user_rw)
         __asm__ volatile("mcr p15, 0, %0, c13, c0, 2" : : "r"(user_rw) : "memory");
     return error;
 }
@@ -437,7 +439,8 @@ static int set_timer(struct Carrier *carrier, uint32_t timeout_ms)
         const uint64_t deadline = now + (uint64_t)timeout_ms * 1000000U;
         const uint64_t armed = __atomic_load_n(&carrier->watchdog_deadline_ns, __ATOMIC_RELAXED);
         const uint32_t slot = ilemu_a32_run_slot(carrier->request->reserved);
-        const bool reuse = carrier->watchdog_slot == slot && reuse_watchdog(armed, now, deadline);
+        const bool reuse = carrier->watchdog_slot == slot && reuse_watchdog(armed, now, deadline) &&
+            armed >= deadline - 490000U && armed <= deadline + 490000U;
         carrier->watchdog_slot = slot;
         if (carrier->async)
             carrier->async->run_deadline_ns = reuse ? armed : deadline;
@@ -1148,12 +1151,54 @@ static bool sample_svc(mcontext_t *context)
 
 static bool read_monotonic(struct Carrier *carrier, uint64_t *now)
 {
-    const long status = CALL(__NR_clock_gettime, CLOCK_MONOTONIC, &carrier->monotonic_stamp, 0);
-    const int32_t seconds = carrier->monotonic_stamp.seconds;
-    const uint32_t ns = (uint32_t)carrier->monotonic_stamp.nanoseconds;
-    if (status || seconds < 0 || ns >= 1000000000U)
+    const struct ClockParts previous = carrier->monotonic_stamp;
+    const uint64_t ticks = runner_frequency ? runner_cntvct() : 0;
+    const uint64_t delta = ticks - carrier->anchor_ticks;
+    struct ClockParts stamp;
+    if (carrier->anchor_ticks && ticks >= carrier->anchor_ticks && delta < runner_frequency) {
+        stamp = carrier->clock_anchor;
+        stamp.nanoseconds += tick_nanoseconds((uint32_t)delta, runner_tick_scale);
+        if (stamp.nanoseconds >= 1000000000U) {
+            stamp.nanoseconds -= 1000000000U;
+            ++stamp.seconds;
+        }
+    } else {
+        const long status = CALL(__NR_clock_gettime, CLOCK_MONOTONIC, &carrier->monotonic_stamp, 0);
+        const uint64_t end = runner_frequency ? runner_cntvct() : 0;
+        stamp = carrier->monotonic_stamp;
+        if (status || stamp.seconds > INT32_MAX || stamp.nanoseconds >= 1000000000U) {
+            carrier->monotonic_stamp = previous;
+            carrier->anchor_ticks = 0;
+            return false;
+        }
+        // Pair the kernel sample with the midpoint of the call. A preempted
+        // sample (> ~8 us) is useful now but too imprecise to extrapolate.
+        const uint64_t span = end - ticks;
+        carrier->anchor_ticks = span <= (runner_frequency >> 17) ? ticks + (span >> 1) : 0;
+        carrier->clock_anchor = stamp;
+    }
+    // CLOCK_MONOTONIC can slew behind the counter. Keep the raw anchor
+    // so a correction never accumulates across successive seconds.
+    if (stamp.seconds < previous.seconds ||
+        (stamp.seconds == previous.seconds && stamp.nanoseconds < previous.nanoseconds))
+        stamp = previous;
+    carrier->monotonic_stamp = stamp;
+    *now = (uint64_t)stamp.seconds * 1000000000U + stamp.nanoseconds;
+    return true;
+}
+
+static bool read_guest_monotonic(struct Carrier *carrier, uint64_t *now)
+{
+    uint64_t value;
+    if (!read_monotonic(carrier, &value))
         return false;
-    *now = (uint64_t)seconds * 1000000000U + ns;
+    uint64_t floor = __atomic_load_n(&shared_guest_monotonic_ns, __ATOMIC_RELAXED);
+    while (value > floor) {
+        if (__atomic_compare_exchange_n(&shared_guest_monotonic_ns, &floor, value, true,
+                __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            break;
+    }
+    *now = value < floor ? floor : value;
     return true;
 }
 
@@ -1173,7 +1218,7 @@ static bool sample_clock(struct Carrier *carrier, mcontext_t *context)
 {
     const uint32_t number = context->arm_ip;
     uint64_t now;
-    if ((number != 0U - 3U && number != 116U) || !read_monotonic(carrier, &now))
+    if ((number != 0U - 3U && number != 116U) || !read_guest_monotonic(carrier, &now))
         return false;
     const IlemuA32ClockOrigin *origin = &run_request.inline_data.results.origin;
     uint64_t host, value;
@@ -1244,7 +1289,7 @@ static bool enter_thread_kernel(struct Carrier *carrier, mcontext_t *context)
         context->arm_r1 = 0;
     } else if (number == 0U - 3U || (number == 116U && view->register_timeofday)) {
         uint64_t now;
-        if (view->boot_host_ns == UINT64_MAX || !read_monotonic(carrier, &now) ||
+        if (view->boot_host_ns == UINT64_MAX || !read_guest_monotonic(carrier, &now) ||
             now < view->boot_host_ns)
             return false;
         now -= view->boot_host_ns;
@@ -2169,9 +2214,9 @@ static int push_private_range(const IlemuA32Range *range, const uint8_t *data)
 
 static int map_data(const IlemuA32Range *range, const uint8_t *data, bool concurrent)
 {
-    // Async admission takes vm_op_lock before incrementing ACTIVE_VM_USERS.
-    // A zero count stays zero throughout this copy, even on an open VM.
-    if (concurrent && __atomic_load_n(&runner_locks[ACTIVE_VM_USERS], __ATOMIC_ACQUIRE))
+    // Pair with try_enter_vm: after observing zero under vm_op_lock,
+    // no new carrier can reach the temporary RW mapping.
+    if (concurrent && __atomic_load_n(&runner_locks[ACTIVE_VM_USERS], __ATOMIC_SEQ_CST))
         return stage_mapping(range, data);
     // A fresh, stopped mapping cannot contain aliases or immutable pages.
     // Publish its flags and occupancy once, after final protection succeeds.
@@ -2213,7 +2258,7 @@ static void handle_range(const IlemuA32Header *header, bool stopped)
 
     bool downgrade = false;
     if (async_open && !stopped && opcode == ILEMU_A32_PROTECT && valid_range(&range) &&
-        __atomic_load_n(&runner_locks[ACTIVE_VM_USERS], __ATOMIC_ACQUIRE)) {
+        __atomic_load_n(&runner_locks[ACTIVE_VM_USERS], __ATOMIC_SEQ_CST)) {
         for (uint32_t i = 0; i < range.size; i += ILEMU_A32_PAGE_SIZE)
             downgrade |= (native_protection(page_flags(range.address + i)) &
                           ~native_protection(range.protection)) != 0;
@@ -3351,6 +3396,10 @@ static _Noreturn void command_loop(struct Carrier *owner)
             const uint32_t next = kernel_view_idx ^ 1;
             kernel_views[next] = kernel_view;
             __atomic_store_n(&kernel_view_idx, next, __ATOMIC_RELEASE);
+            // A running carrier owns its snapshot until the next RUN.
+            // Refill under vm_op_lock only after a task-wide change.
+            for (unsigned i = 0; i < ILEMU_A32_MAX_ASYNC_CHANNELS; ++i)
+                __atomic_store_n(&async_states[i].view_current, false, __ATOMIC_RELAXED);
             reply(header.opcode, 0, NULL, 0);
             break;
         }

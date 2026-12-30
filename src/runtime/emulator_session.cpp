@@ -587,10 +587,11 @@ void EmulatorSession::run()
         guest_processor_count > 1 && !gdb_enabled && !options.executor_factory && !tiered_execution;
     const bool async_execution = async_native || async_jit;
     const bool synchronous_jit = !native_a32 && !async_execution;
+    // JIT batches run entirely on workers, including on dual-core hosts.
     const auto execution_channel_count = async_native
         ? std::min<std::size_t>(host_concurrency - 1, NativeProcessRuntime::max_host_lanes - 1)
         : async_jit
-            ? std::min<std::size_t>(host_concurrency - 1,
+            ? std::min<std::size_t>(std::max(2U, host_concurrency - 1),
                 std::min<std::size_t>(std::max<std::size_t>(guest_processor_count, host_concurrency / 2), 4U))
             : (native_a32 ? 1U : guest_processor_count);
     auto guest_execution_coordinator =
@@ -3857,7 +3858,7 @@ void EmulatorSession::run()
 
     const JitSliceAccounting jit_accounting { scheduler, guest_execution_policy,
         guest_parallelism_policy, guest_dispatch_policy };
-    // Profile publication is safe once the VM's sole JIT lane returns.
+    // Publish profile changes only at a VM-wide execution boundary.
     const auto observe_jit_entry = [&](const PreparedGuestSlice& prepared) {
         if (scheduler_handoff_thread == prepared.scheduled.thread)
             scheduler_handoff_thread.reset();
@@ -3876,15 +3877,24 @@ void EmulatorSession::run()
                 static_cast<std::uint64_t>(std::chrono::nanoseconds { JitLanePolicy::late }.count()))
             runtime.peer_translation_cooldown =
                 std::chrono::steady_clock::now() + JitLanePolicy::cooldown;
-        // Faults can install a new exception continuation.
-        if (prepared.execution.error != nullptr ||
+        const bool faulted = prepared.execution.error != nullptr ||
             slice_result.file_page_fault.has_value() ||
             slice_result.fault.has_value() ||
             slice_result.architectural_exception.has_value() ||
             !slice_result.exception.empty() ||
-            slice_result.debug_breakpoint.has_value()) {
-            runtime.kernel->invalidate_event_poll();
+            slice_result.debug_breakpoint.has_value();
+        if (runtime.shared_jit_lanes) {
+            // A quantum or host checkpoint can retire independently. Join
+            // only this VM before a deferred trap or other kernel boundary.
+            using Reason = Dynarmic::HaltReason;
+            if (!faulted && !slice_result.svc &&
+                !(slice_result.reason & ~(Reason::UserDefined2 | Reason::CacheInvalidation)))
+                return;
+            lanes.quiesce_all_lanes(runtime);
         }
+        // Faults can install a new exception continuation.
+        if (faulted)
+            runtime.kernel->invalidate_event_poll();
         const auto generation =
             runtime.memory->translation_profile_mapping_generation();
         if (generation != runtime.translation_profile_mapping_generation) {
@@ -3960,6 +3970,16 @@ void EmulatorSession::run()
                 credit = NativeProcessRuntime::compute_credit(credit, native_dispatch.watchdog_expired,
                     prepared.execution.result.host_execution_ns, native_dispatch.svc_exits,
                     prepared.execution.result.svc.has_value());
+            } else if (async_jit) {
+                const auto slot = scheduled->thread.thread;
+                auto& credit = runtime.native_compute_credits[slot];
+                const auto& r = prepared.execution.result;
+                const bool pure_compute = !r.svc && !r.fault && !r.file_page_fault &&
+                    !r.architectural_exception && r.exception.empty() &&
+                    (r.host_yielded || r.ticks_consumed >= prepared.execution.tick_budget);
+                credit = pure_compute && r.host_execution_ns >= 1'000'000
+                    ? std::min<std::uint8_t>(3, static_cast<std::uint8_t>(credit + 1))
+                    : 0;
             }
             const auto index = prepared.thread_index;
             const bool single_step = prepared.execution.single_step;
@@ -4029,9 +4049,9 @@ void EmulatorSession::run()
                 // dispatch represents the guest thread's scheduler state here.
                 result.reason = cpu.consume_requested_halt_reason();
             }
-            if (const auto handoff =
-                    runtime.kernel->consume_scheduler_handoff(index)) {
-                scheduler_handoff_thread = *handoff;
+            if (!runtime.shared_jit_lanes) {
+                if (const auto handoff = runtime.kernel->consume_scheduler_handoff(index))
+                    scheduler_handoff_thread = *handoff;
             }
             scheduler_round_ticks =
                 std::max(scheduler_round_ticks, result.ticks_consumed);
@@ -4438,24 +4458,26 @@ void EmulatorSession::run()
             ? poll_dirty->page_completions.load(std::memory_order_acquire) : 0U;
         auto& poll_kernel = *initial_runtime->kernel;
         auto loop_host_now = native_a32 ? poll_kernel.sample_host_time() : std::chrono::steady_clock::now();
-        const auto loop_guest_now_est = realtime_pacer
-            ? realtime_pacer->device_time_at(loop_host_now) : poll_kernel.current_absolute_time();
-        const auto vsync_deadline_now = poll_kernel.next_display_vsync_deadline();
-        const auto host_ctrl_deadline_now = next_host_control_deadline();
         // A whole batch may finish together. Keep its refill window open
         // while there is runnable work, but always poll fully before idle.
-        bool fast_refill = async_jit && indexed_polling &&
+        const bool refill_candidate = async_jit && indexed_polling &&
             (lanes.outstanding() || (refill_workers && scheduler.runnable_count())) &&
             loop_host_now < next_async_housekeeping() && previous_poll_epoch &&
             !poll_reindex && indexed_runtime_count == runtimes.size() &&
             runtimes.size() <= PollDirtySet::capacity &&
             pending_control_commands.empty() && !quit_after_snapshots &&
-            (!host_ctrl_deadline_now || loop_host_now < *host_ctrl_deadline_now) &&
             input_observed == last_input_observed &&
             display_state->presented_frames() == observed_display_submissions &&
             (!next_retirement || loop_host_now < *next_retirement) &&
             !poll_dirty->exits_pending.load(std::memory_order_acquire) &&
-            !poll_dirty->waits_pending.load(std::memory_order_acquire) &&
+            !poll_dirty->waits_pending.load(std::memory_order_acquire);
+        // Full turns sample the clock and deadlines after host service.
+        const auto loop_guest_now_est = !refill_candidate ? 0U : realtime_pacer
+            ? realtime_pacer->device_time_at(loop_host_now) : poll_kernel.current_absolute_time();
+        const auto vsync_deadline_now = refill_candidate ? poll_kernel.next_display_vsync_deadline() : std::nullopt;
+        const auto host_ctrl_deadline_now = refill_candidate ? next_host_control_deadline() : std::nullopt;
+        bool fast_refill = refill_candidate &&
+            (!host_ctrl_deadline_now || loop_host_now < *host_ctrl_deadline_now) &&
             (!local_timer_deadline_observed || loop_guest_now_est < *local_timer_deadline_observed) &&
             (!vsync_deadline_now || loop_guest_now_est < *vsync_deadline_now) &&
             (!next_sibling_local_timer_deadline || loop_guest_now_est < *next_sibling_local_timer_deadline) &&
@@ -6150,13 +6172,13 @@ void EmulatorSession::run()
                 return rank || (peer.spawn_boost_until && dispatch_now < *peer.spawn_boost_until) ? 1U : 0U;
             };
             if (async_execution) {
-                // A running JIT VM cannot also supply a peer. Outside a UI
-                // or IPC handoff leave ordinary boot work in XNU order.
+                // Count runnable siblings of shared JIT workers in the rank
+                // bound. Exclusive workers cannot supply a peer.
                 const auto ready_peer = [&](std::optional<std::uint32_t> pid) {
                     if (!runnable(pid))
                         return false;
                     const auto* vm = runtime_index.find(*pid);
-                    return vm && !lanes.has_active_lane(*vm);
+                    return vm && lanes.eligible(*vm);
                 };
                 const auto max_peer_rank = [&]() -> unsigned {
                     if (live_rank || jit_classes_dirty || ready_peer(active_process) ||
@@ -6170,11 +6192,11 @@ void EmulatorSession::run()
                         return 2;
                     return 0;
                 };
-                native_process_runtime.admit_async(scheduler, scheduler_handoff_thread,
-                    guest_dispatch_policy, dispatch_observation, runtime_index, scheduled_batch,
-                    lanes.available(), [&](const Runtime& vm) { return lanes.eligible(vm); }, peer_rank,
-                    [](const Runtime& vm) { return vm.worker_processors; }, reserved_runtimes, native_a32,
-                    lanes.outstanding() == 0, max_peer_rank());
+                if (scheduler.runnable_count() && (native_a32 || lanes.available()))
+                    native_process_runtime.admit_async(scheduler, scheduler_handoff_thread,
+                        guest_dispatch_policy, dispatch_observation, runtime_index, scheduled_batch,
+                        lanes.available(), [&](const Runtime& vm) { return lanes.eligible(vm); }, peer_rank,
+                        nullptr, reserved_runtimes, native_a32, lanes.outstanding() == 0, max_peer_rank());
             } else {
                 const bool near_deadline = guest_processor_count > 1 &&
                     lane_deadline != JitLanePolicy::Clock::time_point::max() &&
@@ -6362,7 +6384,7 @@ void EmulatorSession::run()
         }
 
         std::optional<std::uint64_t> display_vsync_tick_budget;
-        if (!native_a32 && display_vsync_deadline) {
+        if (!native_a32 && !scheduled_batch.empty() && display_vsync_deadline) {
             const auto now = lane_policy.host_mapped
                 ? initial_runtime->kernel->current_absolute_time() : dispatch_guest_now;
             if (*display_vsync_deadline > now) {

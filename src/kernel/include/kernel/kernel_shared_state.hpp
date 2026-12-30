@@ -66,6 +66,7 @@
 #include <new>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -1557,7 +1558,7 @@ struct KernelSharedState {
     std::deque<RouteSocketMessage> route_socket_messages;
     [[nodiscard]] std::vector<MountEntry> mount_snapshot() const
     {
-        const std::lock_guard lock { filesystem_mutex };
+        const std::shared_lock lock { filesystem_mutex };
         return mounts;
     }
     std::vector<MountEntry> mounts { { "hfs", "/", "/dev/disk0s1",
@@ -2907,7 +2908,9 @@ struct KernelSharedState {
     std::shared_ptr<HostSharedFileWriter> shared_file_writer {
         std::make_shared<HostSharedFileWriter>()
     };
-    mutable std::mutex filesystem_mutex;
+    // Readers pin the namespace, mounts and metadata overrides. Namespace
+    // mutations and rename admission take exclusive ownership.
+    mutable std::shared_mutex filesystem_mutex;
     std::shared_ptr<HostFileRenamer> file_renamer;
     std::atomic<std::size_t> filesystem_renames_pending { 0 };
     // Completion survives the originating thread/process, including slot reuse.

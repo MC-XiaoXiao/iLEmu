@@ -60,7 +60,7 @@ std::optional<std::uint32_t> Allocation::try_synchronous_locked(
         identifier == 4800U, state.darwin_version)
                            .address_size();
     const auto request_size = 36U + 2U * width;
-    const auto reply_with_trailer = 44U + width;
+    const auto reply_with_trailer = mach_ipc::rpc_reply_size(state, registers, 36U + width);
     const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
         process, registers, bits, reply_name, request_size, reply_with_trailer);
     if (!destination || !memory.accessible(
@@ -78,7 +78,7 @@ std::optional<std::uint32_t> Allocation::try_synchronous_locked(
         memory, state, process.pid, destination->task_object, bytes);
     state.mach_port_objects.make_send_once(destination->reply_object);
     return mach_ipc::copyout_kernel_reply_locked<5>(memory, state,
-        receive_address, reply_name, destination->reply_object,
+        receive_address, registers, destination->reply_object,
         identifier, result.payload());
 }
 } // namespace ilemu::vm_mig
