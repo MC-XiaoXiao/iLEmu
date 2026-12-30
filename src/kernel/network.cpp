@@ -1434,7 +1434,7 @@ const SocketPairEndpoint::ReadObservation& CompatibilityKernel::observe_pair_rea
 
 bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
     std::uint64_t* read_generation, bool listening, std::uint32_t* available,
-    const HostSocket** host_socket) const
+    const HostSocket** host_socket, const KqueueReadPath* path) const
 {
     // Only kevent requests a byte count. It already sampled listener
     // shutdown and handled terminal accept backlogs before reaching here.
@@ -1555,7 +1555,13 @@ bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
         *read_generation = queue->second.front().timer->deadline().value_or(0U);
     // The zero-capacity probe shares kevent's filter and EV_CLEAR rules. It
     // updates readiness observations without copying out or consuming events.
-    return kernel.collect_ready_kevents(0, queue, 0, 0) == 1U;
+    // Skip back edges only. A sibling may still observe a distinct ready
+    // knote on a shared child. The active path borrows the callers' frames.
+    for (auto* active = path; active; active = active->parent)
+        if (active->fd == fd)
+            return false;
+    return kernel.collect_ready_kevents(0, queue, 0, 0, darwin::kqueue::WireFormat::Legacy32,
+        false, nullptr, nullptr, std::nullopt, nullptr, path) == 1U;
 }
 
 bool CompatibilityKernel::descriptor_writable(std::uint32_t fd,
@@ -2089,13 +2095,30 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
     bool waking_blocked_receiver, WorkqueueQosProbe* qos_probe,
     KeventDataBuffer* data_buffer,
     std::optional<std::uint32_t> required_qos_bucket,
-    std::optional<std::uint64_t>* guest_time)
+    std::optional<std::uint64_t>* guest_time, const KqueueReadPath* parent)
 {
     if (queue == kqueues_.end())
         return std::nullopt;
     if (queue->second.empty())
         return 0U;
     const auto queue_fd = queue->first;
+    // Cache only complete negative scans of ordinary queues. Descriptor
+    // backends, EV_CLEAR resets and workqueue QoS need their own live probes.
+    auto& empty = empty_kqueues_[queue_fd % empty_kqueues_.size()];
+    bool cacheable = queue_fd != darwin::kqueue::workqueue_descriptor && !qos_probe && !required_qos_bucket;
+    EmptyKqueue observed;
+    if (cacheable) {
+        observed.entries = queue->second.data();
+        observed.count = queue->second.size();
+        observed.generation = queue_deadline_generation_;
+        observed.mach = shared_state_->mach_queue_generation_snapshot();
+        observed.process = shared_state_->io_generations->process.load(std::memory_order_acquire);
+        if (empty.generation == observed.generation && empty.entries == observed.entries &&
+            empty.count == observed.count && empty.mach == observed.mach && empty.process == observed.process &&
+            (!empty.timer || shared_state_->clock.now() < *empty.timer))
+            return 0U;
+        empty.generation = 0;
+    }
     bool mutated = false;
     const auto mark_workqueue_mutated = [&] {
         if (!mutated && queue_fd == darwin::kqueue::workqueue_descriptor) {
@@ -2142,6 +2165,8 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         if (mach_lock.owns_lock() && (registration->filter != darwin::kqueue::filter_mach_port ||
                 registration->deferred_delete))
             mach_lock.unlock();
+        if (cacheable && (registration->clear_delivered || registration->deferred_delete))
+            cacheable = false;
         // These negatives need neither a QoS calculation nor source state.
         // Keep deferred deletes and the first negative after EV_CLEAR on the
         // normal path so they still update the knote.
@@ -2165,6 +2190,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             if (ready_mach_name && !event_count)
                 return 1U;
             if (!ready_mach_name && !registration->clear_delivered) {
+                cacheable &= registration->empty_mach_queue_generation != 0;
                 ++registration;
                 continue;
             }
@@ -2252,6 +2278,8 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             const auto deadline = registration->timer->deadline();
             const bool due = deadline && *deadline <= *sampled_guest_time;
             if (!due && !registration->clear_delivered) {
+                if (cacheable && deadline && (!observed.timer || *deadline < *observed.timer))
+                    observed.timer = deadline;
                 ++registration;
                 continue;
             }
@@ -2261,6 +2289,10 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             (registration->filter != darwin::kqueue::filter_read || has_fsevents_or_necp)) {
             source = kevent_source_state(*registration, sampled_guest_time);
         }
+        // Inactive user/signal knotes and future timers continued above.
+        // The process epoch covers the remaining retained process filters.
+        if (registration->filter != darwin::kqueue::filter_process)
+            cacheable = false;
         auto source_state = source.value_or(KeventSourceState { });
         auto filter_flags = source_state.filter_flags;
         auto available = source_state.available;
@@ -2310,10 +2342,12 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 ready = false;
             else if (terminal_listener_pending)
                 ready = *terminal_listener_pending != 0;
-            else if (!source)
+            else if (!source) {
                 // kevent_source_state already checked FSEvents and NECP.
+                const KqueueReadPath path { queue_fd, parent };
                 ready = descriptor_backend_readable(descriptor, &source_state.generation,
-                    listening, &available, &socket);
+                    listening, &available, &socket, &path);
+            }
         } else if (registration->filter == darwin::kqueue::filter_write) {
             ready = descriptor_writable(descriptor, &write_pair, &socket);
         }
@@ -2470,7 +2504,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             else {
                 // A readable child can supply the workqueue's earliest timer.
                 workqueue_timer_snapshot_.reset();
-                note_timer_deadline_transition();
+                note_queue_deadline_transition();
                 // Only a previously suppressed EV_CLEAR parent needs to
                 // observe a drain. A still-active parent will rearm this bit.
                 if (suppressed_kqueue_read_) {
@@ -2533,6 +2567,8 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             ++registration;
         }
     }
+    if (cacheable && !written)
+        empty = observed;
     return qos_probe && qos_probe->selected_bucket() ? 1U : written;
 }
 

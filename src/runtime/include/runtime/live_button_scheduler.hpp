@@ -26,6 +26,7 @@ public:
         std::chrono::milliseconds hold);
     void schedule_clicks(SystemButton button, std::size_t count);
     [[nodiscard]] std::vector<SystemButtonInput> poll();
+    void poll(std::vector<SystemButtonInput>& result);
     [[nodiscard]] bool empty() const { return events_.empty(); }
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
     next_deadline() const;

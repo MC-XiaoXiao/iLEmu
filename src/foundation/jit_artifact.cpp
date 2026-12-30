@@ -2589,7 +2589,9 @@ JitArtifactStore::JitArtifactStore(
         else
             native_portable_reservation_ = JitNativeCache::reserve_portable_namespace(native_cache_namespace_);
         if (native_persistent_cache_) {
-            limits_.bound_native_residency(native_persistent_cache_->indexed_records());
+            const auto records = native_persistent_cache_->indexed_records();
+            has_native_pack_records_ = records != 0;
+            limits_.bound_native_residency(records);
             std::fprintf(stderr, "[jit-native-cache] resident-budget=%zu session-budget=%zu\n",
                 limits_.resident_bytes, limits_.native_session_bytes);
         }
@@ -2639,6 +2641,27 @@ JitArtifactStore::~JitArtifactStore()
 #endif
 }
 
+void JitArtifactStore::note_artifact_pc_locked(std::uint32_t pc) const noexcept
+{
+    const auto index = pc_index(pc);
+    auto& word = artifact_pcs_[index / 64U];
+    const auto bits = word.load(std::memory_order_relaxed);
+    const auto bit = std::uint64_t { 1 } << (index % 64U);
+    if (!(bits & bit))
+        word.store(bits | bit, std::memory_order_release);
+}
+
+bool JitArtifactStore::has_external_native_records() const noexcept
+{
+    // The pack's startup index is immutable. An open writer alone cannot
+    // supply a template, but a retained session can gain entries on eviction.
+#if defined(__ANDROID__)
+    if (native_session_pool_ && native_session_pool_->available())
+        return true;
+#endif
+    return has_native_pack_records_;
+}
+
 JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
     JitArtifactRetention retention, bool allow_disk_payload) const
 {
@@ -2650,6 +2673,8 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
     const std::shared_ptr<JitArtifactLookupToken>& receipt,
     bool admit_native_pack_to_resident) const
 {
+    if (reject_absent_pc(key.guest_pc))
+        return {};
     return lookup_hashed(key, JitArtifactKeyHash {}(key), retention, allow_disk_payload,
         receipt, admit_native_pack_to_resident);
 }
@@ -2684,17 +2709,15 @@ JitArtifactLookup JitArtifactStore::lookup_hashed(const JitArtifactKey& key,
             fallback = LookupFallback::Resident;
         }
     }
-    // Portable probes only need the disk catalog when it has records.
-    // Native probes can still promote a disk record into the boot set.
+    // A clear group or an exact miss under the shard lock rules out RAM.
+    // Check queued ownership before disk membership across writeback handoff,
+    // and re-check the shard mask after observing clear disk/writeback flags
+    // so a concurrent promotion into RAM cannot slip through.
     if (fallback == LookupFallback::Catalog && !allow_disk_payload &&
         !has_pending_writebacks_.load(std::memory_order_acquire) &&
         (!boot || !has_disk_records_.load(std::memory_order_acquire)) &&
         !shard.may_contain(hash)) {
-        if (native_persistent_cache_
-#if defined(__ANDROID__)
-            || (native_session_pool_ && native_session_pool_->available())
-#endif
-        ) {
+        if (has_external_native_records()) {
             fallback = LookupFallback::Native;
         } else {
             artifacts_.local_counters().misses.fetch_add(1, std::memory_order_relaxed);
@@ -2774,7 +2797,7 @@ JitArtifactLookup JitArtifactStore::lookup_slow(const ResidentKey& resident_key,
             }
         }
 #endif
-        if (native_persistent_cache_) {
+        if (has_native_pack_records_) {
             auto artifact = native_persistent_cache_->lookup(key, resident_key.hash());
             if (artifact) {
                 const std::unique_lock admission { mutex_ };
@@ -3564,6 +3587,7 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::insert_absent_locked(
     const bool retention_checked = retention == JitArtifactRetention::BootWorkingSet ||
         (native_only && (disk_artifacts_.empty() || !disk_artifacts_.contains(resident_key)) &&
             (pending_writebacks_.empty() || !pending_writebacks_.contains(resident_key)));
+    note_artifact_pc_locked(key.guest_pc);
     auto* iterator = artifacts_.insert_absent(resident_key,
         ArtifactRecord { std::move(artifact), loaded_from_disk, startup_prefetched, false,
             boot_working_set, retention_checked, false, false, resident_bytes, benefit_generation,
@@ -3604,6 +3628,7 @@ bool JitArtifactStore::enqueue_absent_writeback_locked(
         writeback_order_.erase(queue_position);
         throw;
     }
+    note_artifact_pc_locked(artifact->key.guest_pc);
     if (pending_writebacks_.size() == 1U)
         has_pending_writebacks_.store(true, std::memory_order_release);
     pending_writeback_bytes_ += serialized_bytes;
@@ -4568,6 +4593,7 @@ void JitArtifactStore::merge_disk_record_locked(
     if (!record.boot_working_set && resident != artifacts_.end())
         resident->second.set_retention_ready(false);
     record.generation = next_disk_generation_locked();
+    note_artifact_pc_locked(key.guest_pc);
     const auto [disk, inserted] = disk_artifacts_.try_emplace(key, record);
     bool was_boot = false;
     if (inserted) {
@@ -5004,6 +5030,7 @@ bool JitArtifactStore::load_coordinated(
                 resident->second.set_retention_ready(false);
         }
         for (auto& entry : loaded_index) {
+            note_artifact_pc_locked(entry.first.guest_pc);
             entry.second.generation = next_disk_generation_locked();
         }
         disk_artifacts_ = std::move(loaded_index);
@@ -5993,6 +6020,7 @@ bool JitArtifactStore::save_full(const std::filesystem::path& path,
             temporary_cleanup.release();
             std::uint64_t disk_boot_count = 0;
             for (auto& entry : output_index) {
+                note_artifact_pc_locked(entry.first.guest_pc);
                 const auto current_disk = disk_artifacts_.find(entry.first);
                 const auto resident = artifacts_.find(entry.first);
                 const auto pending = pending_writebacks_.find(entry.first);

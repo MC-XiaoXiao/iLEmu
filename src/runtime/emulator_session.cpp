@@ -92,7 +92,6 @@
 #include "device_state/network_preferences.hpp"
 #include "foundation/address_space.hpp"
 #include "foundation/cpu.hpp"
-#include "foundation/deadline_queue.hpp"
 #include "foundation/device_model.hpp"
 #include "foundation/executable_catalog.hpp"
 #include "foundation/firmware_prepare.hpp"
@@ -2852,44 +2851,20 @@ void EmulatorSession::run()
         scheduled_snapshots;
     SessionSnapshots snapshots { gles_renderer, output };
     bool quit_after_snapshots = false;
-    enum class HostDeadlineSource : std::uint8_t {
-        TouchReplay,
-        LiveButton,
-        LiveTouch,
-        Snapshot,
-    };
-    DeadlineQueue<HostDeadlineSource, std::chrono::steady_clock::time_point>
-        host_deadlines;
-    const auto refresh_host_deadlines = [&]() {
-        if (touch_replay) {
-            if (const auto deadline = touch_replay->next_deadline())
-                host_deadlines.upsert(
-                    HostDeadlineSource::TouchReplay, *deadline);
-            else
-                host_deadlines.erase(HostDeadlineSource::TouchReplay);
-        } else {
-            host_deadlines.erase(HostDeadlineSource::TouchReplay);
-        }
-        if (const auto deadline = live_button_scheduler.next_deadline())
-            host_deadlines.upsert(HostDeadlineSource::LiveButton, *deadline);
-        else
-            host_deadlines.erase(HostDeadlineSource::LiveButton);
-        if (const auto deadline = live_touch_scheduler.next_deadline())
-            host_deadlines.upsert(HostDeadlineSource::LiveTouch, *deadline);
-        else
-            host_deadlines.erase(HostDeadlineSource::LiveTouch);
+    // Only frontend service mutates these four queues. Keep their minimum
+    // through pacing, dispatch, worker refills and idle waits.
+    std::optional<std::chrono::steady_clock::time_point> host_control_deadline;
+    const auto refresh_host_control_deadline = [&] {
+        host_control_deadline = live_button_scheduler.next_deadline();
+        const auto include = [&](std::optional<std::chrono::steady_clock::time_point> deadline) {
+            if (deadline && (!host_control_deadline || *deadline < *host_control_deadline))
+                host_control_deadline = deadline;
+        };
+        include(live_touch_scheduler.next_deadline());
+        if (touch_replay)
+            include(touch_replay->next_deadline());
         if (!scheduled_snapshots.empty())
-            host_deadlines.upsert(HostDeadlineSource::Snapshot,
-                scheduled_snapshots.front().first);
-        else
-            host_deadlines.erase(HostDeadlineSource::Snapshot);
-    };
-    const auto next_host_control_deadline = [&]() {
-        if (!touch_replay && live_button_scheduler.empty() && live_touch_scheduler.empty() &&
-            scheduled_snapshots.empty())
-            return std::optional<std::chrono::steady_clock::time_point> {};
-        refresh_host_deadlines();
-        return host_deadlines.next_deadline();
+            include(scheduled_snapshots.front().first);
     };
     std::uint64_t polled_host_activity_generation;
     polled_host_activity_generation = host_activity_generation.load(std::memory_order_acquire);
@@ -3145,14 +3120,14 @@ void EmulatorSession::run()
                 return;
             jit_classes_dirty = false;
         }
-        const auto active_process =
-            initial_runtime->kernel->active_client_process_id();
+        std::optional<std::uint32_t> active_process, transition_destination;
         // Display stability is observational; live launch ownership controls
         // retention until native role/visibility policy takes over.
-        const auto foreground = initial_runtime->kernel->foreground_activity();
-        const auto transition_destination = foreground.transitioning
-            ? foreground.process : std::nullopt;
         if (!native_a32) {
+            active_process = initial_runtime->kernel->active_client_process_id();
+            const auto foreground = initial_runtime->kernel->foreground_activity();
+            if (foreground.transitioning)
+                transition_destination = foreground.process;
             // Only arm a newly observed transition here. Dispatch owns the
             // time limit even if the launch remains pending indefinitely.
             observe_transition(foreground);
@@ -3168,8 +3143,10 @@ void EmulatorSession::run()
             last_classes = current;
             sample_input_owners();
         }
-        const auto now = std::chrono::steady_clock::now();
-        const auto large = jit_code_cache_governor.shared_capacity(JitSlabSize::Large);
+        const auto now = native_a32 ? std::chrono::steady_clock::time_point {}
+                                    : std::chrono::steady_clock::now();
+        const auto large = quota_sample
+            ? jit_code_cache_governor.shared_capacity(JitSlabSize::Large) : std::nullopt;
         foreground_processes.clear();
         visible_processes.clear();
         for (auto& runtime : runtimes) {
@@ -3182,10 +3159,12 @@ void EmulatorSession::run()
                 scheduler.set_task_qos_policy(process_id, policy.qos_policy());
             if (policy.role() == DarwinProcessRole::FocalUi)
                 foreground_processes.push_back(process_id);
+            if (native_a32)
+                continue;
             const bool interactive = active_process == process_id ||
                 transition_destination == process_id;
-            if (!native_a32 && (interactive || runtime->image_activation_pending ||
-                    policy.visible().value_or(false) || owns_input(process_id)))
+            if (interactive || runtime->image_activation_pending ||
+                policy.visible().value_or(false) || owns_input(process_id))
                 visible_processes.push_back(process_id);
             if (!lanes.has_active_lane(*runtime)) {
                 bool eviction = false;
@@ -3366,7 +3345,6 @@ void EmulatorSession::run()
     std::uint64_t guest_timer_overshoot_total_nanoseconds { };
     std::uint64_t guest_timer_overshoot_max_nanoseconds { };
     std::optional<std::uint64_t> observed_guest_timer_deadline;
-    DeadlineQueue<std::uint32_t, std::uint64_t> guest_deadlines;
     if (device_time_policy == DeviceTimePolicy::HostMappedInteractive) {
         realtime_pacer.emplace(
             initial_runtime->kernel->current_absolute_time(),
@@ -3530,27 +3508,53 @@ void EmulatorSession::run()
         scheduler.synchronize_time(scheduler_time);
         scheduler.set_realtime_clock_ticks(scheduler_time);
     };
-    const auto jit_work_observation_due =
-        [&](std::chrono::steady_clock::time_point now, bool guest_quiet) {
-            const auto activity = jit_work_signal->snapshot();
-            return jit_work_scheduler.observation_due(
-                JitWorkObservationGateRequest { now, activity.generation,
-                    guest_quiet, activity.activation_pending,
-                    activity.worker_active });
-        };
-    std::vector<JitWorkCandidate> candidates;
-    const auto schedule_jit_profile_work = [&](JitWorkObservation observation,
-                                               std::optional<
-                                                   HostResourceController::
-                                                       Clock::time_point>
-                                                   host_compile_deadline,
-                                               bool guest_quiet) {
-        if (!profile_background_warming_enabled || interaction_throttle_active)
-            return;
-        if (!jit_work_observation_due(
-                std::chrono::steady_clock::now(), guest_quiet)) {
-            return;
+    auto last_interactive_host_activity = std::chrono::steady_clock::now();
+    // The control owner is the sole publisher. Avoid locking the worker
+    // queue again while the same display/control deadline remains in force.
+    std::optional<HostResourceController::Clock::time_point> published_deadline;
+    const auto publish_host_deadline = [&](auto deadline) {
+        if (published_deadline != deadline) {
+            published_deadline = deadline;
+            host_resources.set_next_deadline(deadline);
         }
+    };
+    std::vector<JitWorkCandidate> candidates;
+    const auto schedule_jit_profile_work = [&](
+        std::optional<HostResourceController::Clock::time_point> host_compile_deadline,
+        bool realtime_pending, bool guest_quiet, std::optional<std::uint64_t> guest_deadline = {}) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto activity = jit_work_signal->snapshot();
+        if (!jit_work_scheduler.observation_due({ now, activity.generation,
+                guest_quiet, activity.activation_pending, activity.worker_active }))
+            return;
+
+        JitWorkObservation observation;
+        observation.memory_pressure = jit_cache_pressure;
+        observation.realtime_work_pending = realtime_pending;
+        observation.display_started = observed_display_submissions != 0U;
+        if (now >= last_display_submission)
+            observation.display_quiet_for = now - last_display_submission;
+        if (now >= last_interactive_host_activity)
+            observation.interaction_quiet_for = now - last_interactive_host_activity;
+        if (guest_quiet) {
+            if (guest_idle_since && now >= *guest_idle_since)
+                observation.guest_idle_for = now - *guest_idle_since;
+            if (realtime_pacer) {
+                auto available = guest_deadline ? realtime_pacer->delay_until(*guest_deadline)
+                    : std::chrono::nanoseconds::max();
+                available = realtime_pacer->limit_delay(available, host_control_deadline);
+                if (available != std::chrono::nanoseconds::max())
+                    observation.deadline_remaining = available;
+            }
+        } else if (host_compile_deadline) {
+            observation.deadline_remaining = *host_compile_deadline > now
+                ? std::chrono::duration_cast<std::chrono::nanoseconds>(*host_compile_deadline - now)
+                : std::chrono::nanoseconds::zero();
+        }
+        observation.block_compile_p95_nanoseconds =
+            performance_counters().jit_block_compile_p95_nanoseconds();
+        observation.block_compile_p99_nanoseconds =
+            performance_counters().jit_block_compile_p99_nanoseconds();
         const auto transition_destination =
             initial_runtime->kernel->foreground_application_process_id();
         const auto active_process =
@@ -3724,7 +3728,6 @@ void EmulatorSession::run()
     };
     auto last_input_dispatch = dispatch_clock();
     auto last_frame_dispatch = last_input_dispatch;
-    auto last_interactive_host_activity = std::chrono::steady_clock::now();
     std::uint64_t interaction_generation { };
     std::optional<std::uint32_t> input_receiver_process;
     const auto cancel_idle_purge = [&] {
@@ -3774,10 +3777,16 @@ void EmulatorSession::run()
     std::optional<XnuThreadId> deferred_same_vm_thread;
     unsigned deferred_same_vm_skips = 0;
     std::vector<PreparedGuestSlice> prepared_slices;
-    prepared_slices.reserve(execution_channel_count + async_execution);
+    if (!async_execution)
+        prepared_slices.reserve(execution_channel_count);
     std::vector<GuestExecutionRequest*> execution_requests;
-    execution_requests.reserve(execution_channel_count);
+    if (synchronous_jit)
+        execution_requests.reserve(execution_channel_count);
     std::vector<XnuThreadId> input_receivers;
+    std::uint32_t receiver_pid {};
+    const std::function<void(std::size_t)> collect_input_receiver = [&](std::size_t processor) {
+        input_receivers.push_back({ receiver_pid, static_cast<std::uint32_t>(processor) });
+    };
     std::vector<std::uint32_t> providers;
     // Poll active lanes using the most recent dispatch's IPC priorities.
     std::optional<XnuThreadId> ipc_dependency_thread;
@@ -3807,14 +3816,17 @@ void EmulatorSession::run()
     // Retain the type-erased callback as well as the batch buffers. Converting
     // its captured references to std::function on every run allocates a new
     // callback object at each CPU channel handoff.
+    const auto collect_control_commands = [&] {
+        for (auto& command : live_control->poll())
+            pending_control_commands.push_back(std::move(command));
+    };
     const auto collect_host_events = [&] {
         // The active window owns Guest state. Collect host events only;
         // Guest injection and commands wait until that ownership returns.
         if (display_presenter && !display_presenter->poll_events())
             hard_stop = true;
         if (live_control)
-            for (auto& command : live_control->poll())
-                pending_control_commands.push_back(std::move(command));
+            collect_control_commands();
     };
     // An empty callback also disables the coordinator's per-window clock
     // samples and timed frontend polls in headless sessions.
@@ -3822,6 +3834,9 @@ void EmulatorSession::run()
         ? std::function<void()> { std::cref(collect_host_events) } : std::function<void()> {};
 
     std::vector<std::uint32_t> active_ui;
+    std::vector<LiveControlCommand> commands;
+    std::vector<TouchInput> scheduled_touches;
+    std::vector<SystemButtonInput> scheduled_buttons;
     host.run_guest_control(!native_a32, [&](bool independent_event_owner) {
         control_owner = true;
         name_runtime_thread("ilemu-control");
@@ -3853,8 +3868,10 @@ void EmulatorSession::run()
         } else if (independent_event_owner) {
             output.marker("[execution] separate-event-owner singleton-on-control=1 multi-control-lane=1");
         }
-        if (touch_replay)
+        if (touch_replay) {
             touch_replay->start();
+            refresh_host_control_deadline();
+        }
 
     const JitSliceAccounting jit_accounting { scheduler, guest_execution_policy,
         guest_parallelism_policy, guest_dispatch_policy };
@@ -3985,7 +4002,7 @@ void EmulatorSession::run()
             const bool single_step = prepared.execution.single_step;
             auto& cpu = *prepared.execution.cpu;
             auto quantum_ticks = quantum_elapsed_ticks(prepared.execution);
-            auto result = std::move(prepared.execution.result);
+            auto& result = prepared.execution.result;
             auto host_execution_ns = result.host_execution_ns;
             if (prepared.host_tick_budget_limited &&
                 result.ticks_consumed >= prepared.execution.tick_budget)
@@ -4416,6 +4433,7 @@ void EmulatorSession::run()
         std::uint32_t pid;
         DisplaySnapshot display;
     };
+    boost::container::small_vector<ProcessDisplaySnapshot, 4> display_snapshots;
     CompatibilityKernel::ForegroundActivity foreground;
     std::optional<std::uint32_t> active_process;
     bool dispatch_context_dirty = true;
@@ -4475,9 +4493,8 @@ void EmulatorSession::run()
         const auto loop_guest_now_est = !refill_candidate ? 0U : realtime_pacer
             ? realtime_pacer->device_time_at(loop_host_now) : poll_kernel.current_absolute_time();
         const auto vsync_deadline_now = refill_candidate ? poll_kernel.next_display_vsync_deadline() : std::nullopt;
-        const auto host_ctrl_deadline_now = refill_candidate ? next_host_control_deadline() : std::nullopt;
         bool fast_refill = refill_candidate &&
-            (!host_ctrl_deadline_now || loop_host_now < *host_ctrl_deadline_now) &&
+            (!host_control_deadline || loop_host_now < *host_control_deadline) &&
             (!local_timer_deadline_observed || loop_guest_now_est < *local_timer_deadline_observed) &&
             (!vsync_deadline_now || loop_guest_now_est < *vsync_deadline_now) &&
             (!next_sibling_local_timer_deadline || loop_guest_now_est < *next_sibling_local_timer_deadline) &&
@@ -4579,7 +4596,7 @@ void EmulatorSession::run()
                 }
             }
             if (ui_refill && live_control)
-                pending_control_commands = live_control->poll();
+                collect_control_commands();
             if (host_phase_ran || !pending_control_commands.empty())
                 fast_refill = false;
         }
@@ -4591,7 +4608,8 @@ void EmulatorSession::run()
                     enqueue_sampled_touch(input);
                 }
             }
-            for (const auto& input : live_touch_scheduler.poll()) {
+            live_touch_scheduler.poll(scheduled_touches);
+            for (const auto& input : scheduled_touches) {
                 host_phase_ran = true;
                 note_interactive_host_activity();
                 enqueue_sampled_touch(input);
@@ -4601,7 +4619,8 @@ void EmulatorSession::run()
                 mark_transition_input_complete(*pending_touch_input_completion);
                 pending_touch_input_completion.reset();
             }
-            for (const auto& input : live_button_scheduler.poll()) {
+            live_button_scheduler.poll(scheduled_buttons);
+            for (const auto& input : scheduled_buttons) {
                 host_phase_ran = true;
                 note_interactive_host_activity();
                 initial_runtime->kernel->enqueue_system_button(input);
@@ -4627,11 +4646,9 @@ void EmulatorSession::run()
             }
             serial_phase.detail("catalog");
             if (live_control && !quit_after_snapshots) {
-                auto commands = std::move(pending_control_commands);
-                pending_control_commands.clear();
                 if (!ui_refill)
-                    for (auto& command : live_control->poll())
-                        commands.push_back(std::move(command));
+                    collect_control_commands();
+                commands.swap(pending_control_commands);
                 for (const auto& command : commands) {
                     host_phase_ran = true;
                     switch (command.kind) {
@@ -4673,7 +4690,8 @@ void EmulatorSession::run()
                         // followed by "lock" begins the touch before the button
                         // barrier even though the remainder of the gesture is paced
                         // over later host iterations.
-                        for (const auto& input : live_touch_scheduler.poll()) {
+                        live_touch_scheduler.poll(scheduled_touches);
+                        for (const auto& input : scheduled_touches) {
                             enqueue_sampled_touch(input);
                         }
                         output.marker("[control] gesture=" + command.message +
@@ -4989,6 +5007,7 @@ void EmulatorSession::run()
                     if (quit_after_snapshots)
                         break;
                 }
+                commands.clear();
                 if (hard_stop)
                     break;
             }
@@ -5003,6 +5022,7 @@ void EmulatorSession::run()
             }
             serial_phase.detail("snapshot-submit");
             if (host_phase_ran) {
+                refresh_host_control_deadline();
                 loop_host_now = initial_runtime->kernel->sample_host_time();
                 synchronize_turn();
             }
@@ -5210,8 +5230,6 @@ void EmulatorSession::run()
         const bool host_io_changed =
             current_host_activity != polled_host_activity_generation ||
             current_page_completions != polled_page_completions;
-        const bool service_async_shared = host_io_changed || retry_async_shared ||
-            (fast_refill && poll_kernel.poll_epoch().io != previous_poll_epoch->io);
         polled_host_activity_generation = current_host_activity;
         polled_page_completions = current_page_completions;
         bool poll_complete = false;
@@ -5242,17 +5260,14 @@ void EmulatorSession::run()
             bool file_changed = false;
             bool hid_changed = false;
             bool graphics_changed = false;
+            bool service_async_shared = false;
             if (fast_refill) {
                 // Only advance the two interests serviced here. A deferred
                 // VM republishes its dirty bit when its last worker returns.
                 const bool probe_due = EventPollGate::host_ns(loop_host_now) >= poll_index.next_host_deadline() ||
                     loop_guest_now_est >= poll_index.next_guest_deadline();
-                if (!service_async_shared && !probe_due &&
-                    !poll_index.has_dirty(*poll_dirty, polled_runtime_count)) {
-                    serial_phase.checkpoint(PerfLatencyKind::RuntimePacing);
-                    poll_complete = true;
-                    break;
-                }
+                service_async_shared = host_io_changed || retry_async_shared ||
+                    poll_kernel.poll_epoch().io != previous_poll_epoch->io;
                 bool io_changed = false;
                 if (service_async_shared) {
                     poll_kernel.service_shared_events();
@@ -5260,8 +5275,16 @@ void EmulatorSession::run()
                     io_changed = std::exchange(previous_poll_epoch->io, epoch.io) != epoch.io;
                     file_changed = std::exchange(previous_poll_epoch->file, epoch.file) != epoch.file;
                 }
-                poll_index.begin(*poll_dirty, false, io_changed, false, file_changed,
-                    false, false, false, false, false, polled_runtime_count);
+                if (io_changed || file_changed || probe_due) {
+                    poll_index.begin(*poll_dirty, false, io_changed, false, file_changed,
+                        false, false, false, false, false, polled_runtime_count);
+                    if (probe_due)
+                        poll_index.include_deadlines(loop_guest_now_est, EventPollGate::host_ns(loop_host_now));
+                } else if (!poll_index.begin_dirty(*poll_dirty, polled_runtime_count) && !service_async_shared) {
+                    serial_phase.checkpoint(PerfLatencyKind::RuntimePacing);
+                    poll_complete = true;
+                    break;
+                }
             } else if (indexed_polling) {
                 // Sample before service so changes during the traversal remain pending.
                 full_poll = full_poll || poll_kernel.mach_topology_changed_since(previous_mach_poll);
@@ -5298,9 +5321,8 @@ void EmulatorSession::run()
             }
             if (full_poll)
                 poll_index.selections.full += polled_runtime_count;
-            else
-                poll_index.include_deadlines(fast_refill ? loop_guest_now_est : poll_kernel.last_absolute_time(),
-                    EventPollGate::host_ns(loop_host_now));
+            else if (!fast_refill)
+                poll_index.include_deadlines(poll_kernel.last_absolute_time(), EventPollGate::host_ns(loop_host_now));
             const auto first_slot = full_poll ? 0 : poll_index.next();
             for (auto runtime_slot = first_slot;
                 runtime_slot < polled_runtime_count;
@@ -5390,7 +5412,7 @@ void EmulatorSession::run()
                           initial_runtime->kernel->current_absolute_time());
             if (guest_ahead_delay > std::chrono::nanoseconds::zero()) {
                 const auto sleep_delay = realtime_pacer->limit_delay(
-                    guest_ahead_delay, fast_refill ? host_ctrl_deadline_now : next_host_control_deadline());
+                    guest_ahead_delay, host_control_deadline);
                 if (sleep_delay > std::chrono::nanoseconds::zero()) {
                     if (lanes.outstanding()) {
                         lanes.wait(std::chrono::steady_clock::now() + sleep_delay);
@@ -5542,7 +5564,6 @@ void EmulatorSession::run()
                     }
                     // drain_all_and_commit above joined every lane.
                     account_runtime_jit_memory(**runtime);
-                    guest_deadlines.erase((*runtime)->kernel->process().pid);
                     runtime_index.erase(**runtime);
                     std::erase(precompiling_runtimes, runtime->get());
                     std::erase(preparing_runtimes, runtime->get());
@@ -5580,7 +5601,7 @@ void EmulatorSession::run()
         std::optional<XnuThreadId> display_inflight_callback_thread;
         std::optional<XnuThreadId> frame_continuation_thread;
         const auto frame_now = dispatch_host_now;
-        boost::container::small_vector<ProcessDisplaySnapshot, 4> display_snapshots;
+        display_snapshots.clear();
         const auto display_snapshot = [&](Runtime& runtime) -> const DisplaySnapshot& {
             const auto pid = runtime.kernel->process().pid;
             if (display_urgent_process == pid)
@@ -5706,12 +5727,8 @@ void EmulatorSession::run()
         if (!input_preferred_thread && (hid_pending || callbacks)) {
             input_receivers.clear();
             const auto visit = [&](Runtime& runtime) {
-                runtime.kernel->visit_interactive_input_processors(
-                    [&input_receivers, process = runtime.kernel->process().pid](
-                        std::size_t processor) {
-                        input_receivers.push_back({ process,
-                            static_cast<std::uint32_t>(processor) });
-                    });
+                receiver_pid = runtime.kernel->process().pid;
+                runtime.kernel->visit_interactive_input_processors(collect_input_receiver);
             };
             // Native queues have exactly one consumer and no observers. In
             // the serial dispatch phase we can resolve that task directly.
@@ -5959,11 +5976,11 @@ void EmulatorSession::run()
             // original enqueue time bounds the preference across reschedules,
             // coalescing and switches of foreground owner.
             const auto scanout = panel_owner->kernel->process().pid;
-            // A non-urgent panel lives in the growable client cache. Only
-            // that case needs a copy across subsequent client insertions.
-            const auto panel_copy = display_urgent_process == scanout
-                ? std::nullopt : std::optional { display_snapshot(*panel_owner) };
-            const auto& panel = panel_copy ? *panel_copy : display_dispatch_snapshot;
+            // Keep the panel reference stable while adding the active client
+            // and at most one snapshot per foreground process.
+            display_snapshots.reserve(display_snapshots.size() + foreground_processes.size() + 2);
+            const auto& panel = display_urgent_process == scanout
+                ? display_dispatch_snapshot : display_snapshot(*panel_owner);
             const auto prefer = [&](std::uint32_t pid, std::optional<std::size_t> processor) {
                 if (!processor || frame_preference)
                     return;
@@ -6140,7 +6157,6 @@ void EmulatorSession::run()
         // matching runtime and a pending VSync receive.
         const auto display_vsync_deadline = fast_refill
             ? vsync_deadline_now : initial_runtime->kernel->next_display_vsync_deadline();
-        const auto host_control_deadline = fast_refill ? host_ctrl_deadline_now : next_host_control_deadline();
         const auto selection_time = synchronous_jit && lane_policy.host_mapped
             ? std::chrono::steady_clock::now() : dispatch_host_now;
         const auto panel_host_deadline = realtime_pacer && display_vsync_deadline
@@ -6181,6 +6197,8 @@ void EmulatorSession::run()
                     return vm && lanes.eligible(*vm);
                 };
                 const auto max_peer_rank = [&]() -> unsigned {
+                    if (async_jit && scheduler.runnable_count() == 1)
+                        return 0;
                     if (live_rank || jit_classes_dirty || ready_peer(active_process) ||
                         ready_peer(display_urgent_process) || ready_peer(foreground.process) ||
                         ready_peer(input_receiver_process) ||
@@ -6616,8 +6634,9 @@ void EmulatorSession::run()
                     selected_runtime->kernel->process().pid);
                 continue;
             }
-            auto& storage = direct && i == 0 ? lanes.ready : prepared_slices;
-            prepare_guest_slice(storage.emplace_back(), scheduled_value, selected_runtime);
+            auto& prepared = !async_execution ? prepared_slices.emplace_back()
+                : direct && i == 0 ? lanes.ready.emplace_back() : lanes.stage();
+            prepare_guest_slice(prepared, scheduled_value, selected_runtime);
         }
 
         // Serial selection can stop after its first lane. Bound that lane too,
@@ -6705,6 +6724,9 @@ void EmulatorSession::run()
                 NativeProcessRuntime::has_runnable_peer(scheduler, dispatch_observation);
         };
         bool panel_deferred = false;
+        // Native peers are configured together before any channel is published.
+        const auto native_batch_now = async_native && !scheduled_batch.empty()
+            ? std::chrono::steady_clock::now() : dispatch_host_now;
         const auto configure_slice = [&](PreparedGuestSlice& prepared, bool worker) {
             auto& cpu = *prepared.execution.cpu;
             if (!native_a32) {
@@ -6756,7 +6778,7 @@ void EmulatorSession::run()
                 prepared.deferred_svc ? SvcDispatchMode::Deferred
                                      : SvcDispatchMode::Immediate);
             if (native_a32) {
-                const auto now = std::chrono::steady_clock::now();
+                const auto now = async_native ? native_batch_now : std::chrono::steady_clock::now();
                 const auto panel = panel_host_deadline.value_or(std::chrono::steady_clock::time_point {});
                 // Recheck after preparation, before switching the UP context.
                 if (native_up && native_process_runtime.defer_for_panel(scheduler,
@@ -6817,11 +6839,14 @@ void EmulatorSession::run()
                 prepared.execution.continuation = &*prepared.host_continuation;
             }
         };
-        if (!async_jit) {
+        if (async_native) {
             if (direct)
                 configure_slice(lanes.ready.front(), false);
+            for (std::size_t i = 0; i < lanes.staged_count(); ++i)
+                configure_slice(lanes.staged(i), true);
+        } else if (!async_jit) {
             for (auto& prepared : prepared_slices) {
-                configure_slice(prepared, direct);
+                configure_slice(prepared, false);
                 if (panel_deferred)
                     break;
             }
@@ -6836,9 +6861,8 @@ void EmulatorSession::run()
         if (direct) {
             lanes.set_direct_owner(lanes.ready.front().runtime);
             pending_kernel_entries = lanes.ready;
-            if (!prepared_slices.empty())
-                lanes.submit(prepared_slices, 1);
-            prepared_slices.clear();
+            if (scheduled_batch.size() > 1)
+                lanes.submit(1);
             configure_continuation(lanes.ready.front());
         } else if (!async_turn) {
             pending_kernel_entries = prepared_slices;
@@ -6854,8 +6878,7 @@ void EmulatorSession::run()
         };
         refill_workers = async_turn;
         if (async_turn) {
-            lanes.submit(prepared_slices);
-            prepared_slices.clear();
+            lanes.submit();
             lanes.try_collect();
             if (lanes.outstanding() && lanes.ready.empty()) {
                 auto deadline = std::min(lane_deadline, async_jit
@@ -6865,7 +6888,10 @@ void EmulatorSession::run()
                     auto guest_deadline = poll_index.next_guest_deadline();
                     if (next_sibling_local_timer_deadline)
                         guest_deadline = std::min(guest_deadline, *next_sibling_local_timer_deadline);
-                    if (const auto local_timer = initial_runtime->kernel->next_local_device_timer_deadline())
+                    const auto local_timer = async_jit &&
+                            poll_kernel.local_device_timer_generation_snapshot() == local_timer_gen_observed
+                        ? local_timer_deadline_observed : poll_kernel.next_local_device_timer_deadline();
+                    if (local_timer)
                         guest_deadline = std::min(guest_deadline, *local_timer);
                     if (const auto timer = initial_runtime->kernel->shared_timer_deadline_snapshot().deadline)
                         guest_deadline = std::min(guest_deadline, *timer);
@@ -7287,9 +7313,8 @@ void EmulatorSession::run()
                 execution_scope->on_idle();
         }
         if (ran_thread && profile_background_warming_enabled && !interaction_throttle_active) {
-            const auto now = std::chrono::steady_clock::now();
             std::optional<HostResourceController::Clock::time_point>
-                host_compile_deadline = next_host_control_deadline();
+                host_compile_deadline = host_control_deadline;
             if (realtime_pacer) {
                 const auto display_deadline =
                     initial_runtime->kernel->next_display_vsync_deadline();
@@ -7302,33 +7327,9 @@ void EmulatorSession::run()
                     }
                 }
             }
-            host_resources.set_next_deadline(host_compile_deadline);
-            JitWorkObservation observation;
-            observation.memory_pressure = jit_cache_pressure;
-            observation.realtime_work_pending =
-                display_callback_work_active || input_preferred_thread;
-            observation.display_started = observed_display_submissions != 0U;
-            if (now >= last_display_submission)
-                observation.display_quiet_for = now - last_display_submission;
-            if (host_compile_deadline) {
-                observation.deadline_remaining =
-                    *host_compile_deadline > now
-                        ? std::chrono::duration_cast<std::chrono::nanoseconds>(
-                              *host_compile_deadline - now)
-                        : std::chrono::nanoseconds::zero();
-            }
-            if (now >= last_interactive_host_activity) {
-                observation.interaction_quiet_for =
-                    now - last_interactive_host_activity;
-            }
-            observation.block_compile_p95_nanoseconds =
-                performance_counters().jit_block_compile_p95_nanoseconds();
-            observation.block_compile_p99_nanoseconds =
-                performance_counters().jit_block_compile_p99_nanoseconds();
-            // Guest-busy admission is intentionally role-only. Generic
-            // prediction and portable persistence remain idle-bound.
-            schedule_jit_profile_work(
-                observation, host_compile_deadline, false);
+            publish_host_deadline(host_compile_deadline);
+            schedule_jit_profile_work(host_compile_deadline,
+                display_callback_work_active || input_preferred_thread, false);
         }
         serial_phase.checkpoint(PerfLatencyKind::Count);
         if (!ran_thread) {
@@ -7365,36 +7366,19 @@ void EmulatorSession::run()
             std::optional<std::uint64_t> next_deadline;
             const auto shared_timer_deadline =
                 initial_runtime->kernel->shared_timer_deadline_snapshot();
+            // Every live task contributes a fresh snapshot on the idle pass.
+            // Fold the minimum here without maintaining a second timer index.
             for (const auto& runtime : runtimes) {
-                const auto process_id = runtime->kernel->process().pid;
-                // An exited Runtime may remain here while asynchronous image
-                // work drains. Its timers no longer have Guest-visible
-                // lifetime, so retire the keyed cache entry immediately rather
-                // than letting a past deadline spin the host loop.
-                if (runtime->kernel->process().exited) {
-                    guest_deadlines.erase(process_id);
+                if (runtime->kernel->process().exited)
                     continue;
-                }
-                const auto deadline =
-                    runtime->kernel->timer_deadline_snapshot(
-                        shared_timer_deadline);
-                if (!runtime->timer_deadline_observed ||
-                    runtime->timer_deadline != deadline.deadline) {
-                    if (deadline.deadline) {
-                        guest_deadlines.upsert(process_id, *deadline.deadline);
-                    } else {
-                        guest_deadlines.erase(process_id);
-                    }
-                    runtime->timer_deadline = deadline.deadline;
-                    runtime->timer_deadline_observed = true;
-                }
+                const auto deadline = runtime->kernel->timer_deadline_snapshot(shared_timer_deadline).deadline;
+                if (deadline && (!next_deadline || *deadline < *next_deadline))
+                    next_deadline = deadline;
             }
             // Device publications invalidate the whole batch before sleeping.
             if (initial_runtime->kernel->shared_timer_deadline_snapshot()
                     .generation != shared_timer_deadline.generation)
                 continue;
-            next_deadline = guest_deadlines.next_deadline();
-            const auto next_host_deadline = next_host_control_deadline();
             std::optional<HostResourceController::Clock::time_point>
                 host_compile_deadline;
             if (realtime_pacer && next_deadline) {
@@ -7404,16 +7388,15 @@ void EmulatorSession::run()
                         realtime_pacer->host_deadline_for(*next_deadline);
                 }
             }
-            if (next_host_deadline &&
-                (!host_compile_deadline ||
-                    *next_host_deadline < *host_compile_deadline)) {
-                host_compile_deadline = *next_host_deadline;
+            if (host_control_deadline &&
+                (!host_compile_deadline || *host_control_deadline < *host_compile_deadline)) {
+                host_compile_deadline = *host_control_deadline;
             }
             // Host maintenance remains deadline-aware even when profile warming
             // is disabled. The profile branch may submit optional compile work,
             // but it must not own publication of the deadline used by the
             // controller.
-            host_resources.set_next_deadline(host_compile_deadline);
+            publish_host_deadline(host_compile_deadline);
             const auto schedule_artifact_compaction = [&]() {
                 const auto now = std::chrono::steady_clock::now();
                 const auto input_deadline_pending =
@@ -7558,43 +7541,9 @@ void EmulatorSession::run()
                         1U, std::memory_order_relaxed);
                 }
             };
-            if (profile_background_warming_enabled && !interaction_throttle_active) {
-                const auto now = std::chrono::steady_clock::now();
-                JitWorkObservation observation;
-                observation.memory_pressure = jit_cache_pressure;
-                observation.realtime_work_pending =
-                    display_callback_work_active || input_preferred_thread;
-                observation.display_started =
-                    observed_display_submissions != 0U;
-                if (now >= last_display_submission) {
-                    observation.display_quiet_for =
-                        now - last_display_submission;
-                }
-                if (guest_idle_since && now >= *guest_idle_since) {
-                    observation.guest_idle_for = now - *guest_idle_since;
-                }
-                if (now >= last_interactive_host_activity) {
-                    observation.interaction_quiet_for =
-                        now - last_interactive_host_activity;
-                }
-                if (realtime_pacer) {
-                    auto available = std::chrono::nanoseconds::max();
-                    if (next_deadline) {
-                        available = realtime_pacer->delay_until(*next_deadline);
-                    }
-                    available = realtime_pacer->limit_delay(
-                        available, next_host_control_deadline());
-                    if (available != std::chrono::nanoseconds::max()) {
-                        observation.deadline_remaining = available;
-                    }
-                }
-                observation.block_compile_p95_nanoseconds =
-                    performance_counters().jit_block_compile_p95_nanoseconds();
-                observation.block_compile_p99_nanoseconds =
-                    performance_counters().jit_block_compile_p99_nanoseconds();
-                schedule_jit_profile_work(
-                    observation, host_compile_deadline, true);
-            }
+            if (profile_background_warming_enabled && !interaction_throttle_active)
+                schedule_jit_profile_work(host_compile_deadline,
+                    display_callback_work_active || input_preferred_thread, true, next_deadline);
             // Artifact maintenance is independent of profile warming.
             if (jit_artifacts)
                 schedule_artifact_compaction();
@@ -7631,7 +7580,7 @@ void EmulatorSession::run()
                     }
                     if (guest_ahead_delay > std::chrono::nanoseconds::zero()) {
                         const auto sleep_delay = realtime_pacer->limit_delay(
-                            guest_ahead_delay, next_host_control_deadline());
+                            guest_ahead_delay, host_control_deadline);
                         if (sleep_delay > std::chrono::nanoseconds::zero()) {
                             wait_for_host_activity(sleep_delay, true);
                         }
@@ -7695,7 +7644,7 @@ void EmulatorSession::run()
             // and mixed control sessions retain the bounded compatibility
             // fallback.
             auto delay = std::chrono::nanoseconds::max();
-            if (const auto deadline = next_host_control_deadline()) {
+            if (const auto deadline = host_control_deadline) {
                 const auto now = std::chrono::steady_clock::now();
                 if (*deadline > now) {
                     delay =
@@ -7711,7 +7660,7 @@ void EmulatorSession::run()
             }
             if (realtime_pacer)
                 delay = realtime_pacer->limit_delay(
-                    delay, next_host_control_deadline());
+                    delay, host_control_deadline);
             wait_for_host_activity(delay, true);
         }
     }

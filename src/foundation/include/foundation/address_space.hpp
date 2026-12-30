@@ -270,7 +270,8 @@ public:
             std::size_t size) const noexcept;
     };
     [[nodiscard]] std::optional<ImmutableExecutablePage>
-    pin_immutable_executable_page(std::uint32_t address, bool with_identity = false) const;
+    pin_immutable_executable_page(std::uint32_t address, bool with_identity = false,
+        const ExecutionMemoryContext* context = nullptr) const;
     [[nodiscard]] std::uint8_t** jit_read_page_table();
     [[nodiscard]] std::uint8_t** jit_write_page_table();
     // Returns a demand-paged 1-bit-per-page bitmap of private direct-writable
@@ -567,7 +568,10 @@ public:
     // Monotonic, lock-free content/mapping stamp for cheap JIT probe validity.
     // It changes on mapping mutations and writes to executable ranges; it is a
     // validity token only, never an artifact identity or a hash filter.
-    [[nodiscard]] std::uint64_t executable_content_generation() const noexcept;
+    [[nodiscard]] std::uint64_t executable_content_generation() const noexcept
+    {
+        return executable_content_generation_.load(std::memory_order_acquire);
+    }
     // Monotonic stamp for changes that can invalidate executable translations.
     // Unlike executable_content_generation(), ordinary mapping bookkeeping does
     // not advance this value.

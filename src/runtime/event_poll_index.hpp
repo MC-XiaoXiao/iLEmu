@@ -40,13 +40,22 @@ public:
         std::uint64_t repark { }, negative { }, topology { }, race { }, other { };
     } rearms;
 
-    [[nodiscard]] bool has_dirty(const DirtySet& dirty, std::size_t count) const
+    // No epoch fanout or expired deadline. Claim each published word on
+    // the first pass, skipping the clean prefix entirely in next().
+    [[nodiscard]] bool begin_dirty(DirtySet& dirty, std::size_t count)
     {
-        const auto words = active_words(count);
-        for (std::size_t w = 0; w < words; ++w)
-            if (dirty.words[w].load(std::memory_order_acquire))
-                return true;
-        return false;
+        active_words_ = active_words(count);
+        word_ = active_words_;
+        for (std::size_t w = 0; w < active_words_; ++w) {
+            auto& word = dirty.words[w];
+            if (word.load(std::memory_order_acquire)) {
+                word_ = std::min(word_, w);
+                ready_[w] = dirty_[w] = word.exchange(0, std::memory_order_acq_rel);
+            } else if (w > word_) {
+                ready_[w] = 0;
+            }
+        }
+        return word_ != active_words_;
     }
 
     void begin(DirtySet& dirty, bool full, bool io_changed, bool hid_changed,

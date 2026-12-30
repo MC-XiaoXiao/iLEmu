@@ -60,6 +60,7 @@ class AsyncExecutionLanes {
         ParallelSvcContext parallel_svc;
         std::optional<PreparedGuestSlice> slice;
         execution::NativeDispatch dispatch;
+        std::shared_ptr<execution::NativeInterrupt> idle_interrupt;
         execution::NativeTurnTiming timing;
     };
     GuestExecutionCoordinator& coordinator_;
@@ -69,6 +70,8 @@ class AsyncExecutionLanes {
     const bool native_mode_;
     std::vector<std::uint32_t> pending_suspend_quiesces_;
     std::vector<Lane> lanes_;
+    std::array<std::size_t, NativeProcessRuntime::max_host_lanes> staged_;
+    std::size_t staged_count_ {};
     std::vector<std::size_t> completed_;
     std::span<PreparedGuestSlice>& pending_;
     std::size_t outstanding_ {};
@@ -88,8 +91,10 @@ class AsyncExecutionLanes {
     {
         auto& lane = lanes_[index];
         auto& vm = *std::exchange(lane.owner, nullptr);
-        vm.worker_processors &= ~(std::uint64_t { 1 } << lane.slice->scheduled.processor);
-        if (vm.event_delivery_pending && poll_dirty_ && !has_active_lane(vm)) {
+        auto& slice = *lane.slice;
+        auto& request = slice.execution;
+        vm.worker_processors &= ~(std::uint64_t { 1 } << slice.scheduled.processor);
+        if (!vm.worker_processors && vm.event_delivery_pending && poll_dirty_) {
             const auto slot = vm.kernel->event_poll_slot();
             if (slot < PollDirtySet::capacity)
                 poll_dirty_->words[slot / 64].fetch_or(
@@ -99,14 +104,19 @@ class AsyncExecutionLanes {
         if (native_mode_) {
             vm.last_native_run = now;
             native_.completed(lane.dispatch);
-            native_.account_calls(*vm.kernel, lane.slice->execution);
+            native_.account_calls(*vm.kernel, request);
             if (lane.dispatch.timing)
-                native_.report_turn(lane.slice->scheduled.thread.process, lane.slice->execution);
+                native_.report_turn(slice.scheduled.thread.process, request);
+            // The coordinator has retired the turn. An interrupter that
+            // already took a reference must never see the next turn's hook.
+            auto& hook = lane.dispatch.interrupt_callback;
+            if (hook && hook.use_count() == 1)
+                lane.idle_interrupt = std::move(hook);
         } else {
             if (!vm.worker_processors)
                 vm.shared_jit_lanes = false;
-            lane.slice->execution.cpu->set_parallel_svc_handler({});
-            if (!lane.slice->execution.skipped_before_entry)
+            request.cpu->set_parallel_svc_handler({});
+            if (!request.skipped_before_entry)
                 vm.jit_cache_activity.note_execution(now);
         }
         append_ready(lane);
@@ -146,6 +156,7 @@ public:
         // during dispatch must never move a live request or continuation.
         ready.reserve(count * 8 + 1);
         completed_.reserve(count);
+        pending_suspend_quiesces_.reserve(count);
     }
 
     ~AsyncExecutionLanes()
@@ -312,14 +323,25 @@ public:
         cpu.clear_halt();
     }
 
-    void submit(std::span<PreparedGuestSlice> slices, std::size_t offset = 0)
+    // Build each request in its final channel. Staging is control-only and
+    // preserves reservation order until the entire batch is configured.
+    PreparedGuestSlice& stage()
     {
-        std::size_t index = 0;
-        for (auto& prepared : slices) {
-            while (lanes_[index].owner)
-                ++index;
+        auto index = staged_count_ ? staged_[staged_count_ - 1] + 1 : 0;
+        while (lanes_[index].owner)
+            ++index;
+        staged_[staged_count_++] = index;
+        return lanes_[index].slice.emplace();
+    }
+
+    std::size_t staged_count() const { return staged_count_; }
+    PreparedGuestSlice& staged(std::size_t i) { return *lanes_[staged_[i]].slice; }
+
+    void submit(std::size_t offset = 0)
+    {
+        for (const auto index : std::span(staged_).first(staged_count_)) {
             auto& lane = lanes_[index];
-            auto& slice = lane.slice.emplace(std::move(prepared));
+            auto& slice = *lane.slice;
             auto* vm = slice.runtime;
             auto& request = slice.execution;
             slice.deferred_svc = true;
@@ -338,7 +360,8 @@ public:
                 if (!dispatch.same_vm)
                     dispatch.slot = 0;
                 else
-                    dispatch.interrupt_callback = std::make_shared<execution::NativeInterrupt>();
+                    dispatch.interrupt_callback = lane.idle_interrupt
+                        ? std::move(lane.idle_interrupt) : std::make_shared<execution::NativeInterrupt>();
                 dispatch.entry.service = [&lane](std::uint32_t svc) {
                     return lane.parallel_svc.kernel->try_thread_dispatch(*lane.slice->execution.cpu,
                         svc, lane.parallel_svc.cached_qos());
@@ -373,8 +396,8 @@ public:
                     performance_counters().record_async_dispatch(
                         outstanding_ + (direct_owner_ ? 1U : 0U), outstanding_ > 1U || direct_owner_ != nullptr);
             }
-            ++index;
         }
+        staged_count_ = 0;
     }
 
     void try_collect()

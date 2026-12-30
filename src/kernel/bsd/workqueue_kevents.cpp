@@ -304,8 +304,7 @@ bool CompatibilityKernel::probe_workqueue_kevents_locked(
     const bool indexed = poll_gate_.attached();
     const bool same_queue = cached && cached->matches(registrations, workqueue_observation_generation_);
     const bool mach_current = same_queue && !(mach_start && cached->busy_mach) &&
-        ((!cached->busy_mach && cached->generation == generation) ||
-            !queues.dirty_since(workqueue_mach_subscription_, cached->generation));
+        !queues.dirty_since(workqueue_mach_subscription_, cached->generation);
     // A busy edge needs a QoS pass. A rearm has already run that pass.
     if (!mach_start && same_queue && cached->busy_mach && !mach_current)
         return true;
@@ -531,8 +530,9 @@ bool CompatibilityKernel::probe_workqueue_kevents_locked(
     for (const auto& registration : registrations) {
         if (!probe(registration))
             return true;
-        if (registration.workqueue_servicer || registration.clear_delivered ||
-            registration.deferred_delete || (registration.enabled &&
+        if (registration.workqueue_servicer || registration.clear_delivered || registration.deferred_delete)
+            candidate.reusable = false;
+        if (!candidate.reusable || (registration.enabled &&
                 registration.filter != darwin::kqueue::filter_mach_port &&
                 !(registration.filter == darwin::kqueue::filter_user && !registration.user_triggered)))
             candidate.mach_only = false;
@@ -600,7 +600,7 @@ void CompatibilityKernel::note_workqueue_kevent_transition()
 
 bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
 {
-    workqueue_kevent_redrive_ = false;
+    const bool redrive = std::exchange(workqueue_kevent_redrive_, false);
     const auto stamp = std::pair { host_poll_descriptor_generation_, host_sockets_generation_ };
     if (stamp != workqueue_socket_watch_stamp_) {
         auto& requests = workqueue_socket_requests_;
@@ -638,9 +638,24 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
                   workqueue_mach_subscription_, cached->generation)
             : shared_state_->mach_queue_generation.changed_since(
                   cached->generation, cached->dependencies, workqueue_mach_indices_.size())));
-    // No QoS overrides, EV_CLEAR resets or other sources need a scan. Keep
-    // the old watermark and cover stamps published ahead of the global epoch.
-    if (indexed && mach_sources_empty && cached->mach_only &&
+    // A completed negative probe also covers mixed queues until a producer,
+    // timer, host probe or worker transition can make a knote eligible.
+    // Busy buckets and servicers still need their live QoS pass.
+    const auto other_sources_empty = [&] {
+        if (cached->mach_only)
+            return true;
+        if (redrive || !cached->reusable || workqueue_kevent_queued_ || !workqueue_kevent_processors_.empty())
+            return false;
+        if (cached->host_probe != std::chrono::steady_clock::time_point::max() &&
+            std::chrono::steady_clock::now() >= cached->host_probe)
+            return false;
+        if (const auto deadline = workqueue_kevent_deadline(); deadline && shared_state_->clock.now() >= *deadline)
+            return false;
+        return cached->scoped_generation == scoped_io_generation_locked(cached->interest) - local_io_event_generation_ &&
+            shared_state_->io_object_generation->latest(cached->io_objects) <= cached->object_generation;
+    };
+    // Keep the old watermark and cover stamps published ahead of the global epoch.
+    if (indexed && mach_sources_empty && other_sources_empty() &&
         shared_state_->mach_queue_generation.latest(cached->dependencies) <= generation) {
         workqueue_kevent_deferred_redrive_ = workqueue_kevent_queued_;
         return true;
@@ -657,6 +672,9 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
     WorkqueueQosProbe qos_probe { workqueue_qos_buckets_, workqueue_qos_candidates_ };
     qos_probe.indexed = indexed;
     qos_probe.mach_sources_empty = mach_sources_empty;
+    // The I/O watermark must precede any negative process observation above
+    // the zero-capacity collection, just like mach_start covers Mach probes.
+    const auto before = indexed ? sample_io_locked() : IoSample {};
     const bool message_priorities = shared_state_->pthread_contract.priority_encoding !=
         PthreadPriorityEncoding::QueueIndex;
     std::unique_lock mach_lock { shared_state_->mach_mutex, std::defer_lock };
@@ -721,7 +739,9 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
         if (indexed && (registration.clear_delivered || (registration.enabled && !empty_port))) {
             const bool inactive = !registration.deferred_delete && !registration.clear_delivered &&
                 ((registration.filter == darwin::kqueue::filter_user && !registration.user_triggered) ||
-                    (registration.filter == darwin::kqueue::filter_signal && registration.data <= 0));
+                    (registration.filter == darwin::kqueue::filter_signal && registration.data <= 0) ||
+                    (registration.filter == darwin::kqueue::filter_process && registration.inactive_process_generation &&
+                        registration.inactive_process_generation == before.process));
             if (!inactive)
                 qos_probe.candidates.push_back(static_cast<std::size_t>(&registration - registrations.data()));
         }
@@ -745,9 +765,6 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
         workqueue_kevent_deferred_redrive_ = true;
         return true;
     }
-    IoSample before { };
-    if (indexed)
-        before = sample_io_locked(true);
     std::optional<std::uint64_t> now;
     const bool no_candidates = qos_probe.empty() || (indexed && qos_probe.candidates.empty());
     const auto ready = no_candidates ? std::optional { 0U } : collect_ready_kevents(0U,

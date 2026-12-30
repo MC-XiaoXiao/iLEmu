@@ -80,7 +80,8 @@ bool CompatibilityKernel::release_file_descriptor(std::uint32_t descriptor)
     // endpoints then close and clients observe the resulting stream state.
     unix_listener_states_.erase(descriptor);
     socket_pair_endpoints_.erase(descriptor);
-    kqueues_.erase(descriptor);
+    if (kqueues_.erase(descriptor) && !poll_gate_.attached())
+        note_queue_deadline_transition(false);
     bound_socket_names_.erase(descriptor);
     listening_sockets_.erase(descriptor);
     socket_options_.erase(descriptor);

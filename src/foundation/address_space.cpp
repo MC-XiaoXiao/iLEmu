@@ -3899,11 +3899,6 @@ bool AddressSpace::matches_immutable_file_data(std::uint32_t base,
     return true;
 }
 
-std::uint64_t AddressSpace::executable_content_generation() const noexcept
-{
-    return executable_content_generation_.load(std::memory_order_acquire);
-}
-
 std::uint64_t AddressSpace::executable_code_generation() const noexcept
 {
     return executable_code_generation_.load(std::memory_order_acquire);

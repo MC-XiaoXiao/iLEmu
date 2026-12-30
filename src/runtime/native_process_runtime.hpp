@@ -46,6 +46,11 @@ public:
     {
         if (!processor_count || processor_count > maximum_virtual_processors)
             throw std::invalid_argument { "invalid native processor count" };
+        const auto width = std::min(host_concurrency_, max_host_lanes);
+        dispatch_.reserve(width);
+        async_vms_.reserve(2 * width);
+        independent_.reserve(2 * width);
+        siblings_.reserve(2 * width);
     }
 
     // Return only an unactivated UP reservation. The next admit rebuilds
@@ -181,7 +186,8 @@ public:
         const auto prefix = batch.size();
         if (prefix >= max_host_lanes || ((prefix || !native_mode) && !free_lanes))
             return;
-        dispatch_.clear();
+        if (native_mode)
+            dispatch_.clear();
         if (!scheduler.runnable_count())
             return;
         // Independent VMs may share a processor. Return owners in batch order
@@ -298,6 +304,13 @@ public:
                 // sibling waiting for a serial progress step.
                 if (needs_recovery(*vm, queue.thread))
                     state.shareable = false;
+                // A preferred leader cannot be displaced. Without compute
+                // credit it also rules out every sibling in this batch.
+                if (!state.occupied && queue.thread == preferred && !has_credit(*vm, queue.thread))
+                    state.shareable = false;
+                if (!state.shareable && state.leader != SIZE_MAX &&
+                    independent_[state.leader].queue.thread == preferred)
+                    return false;
                 // An occupied VM can only supply a sibling on a free
                 // processor. Defer the lane walk and task policy until then.
                 if (state.occupied && (!state.shareable ||
@@ -402,8 +415,8 @@ public:
                     // Preserve round-robin placement, wrapping only if no free
                     // executor remains at or after the cursor.
                     const auto tail = available & (UINT64_MAX << next_processor_);
-                    const auto processor = candidate.bound.value_or(
-                        static_cast<std::size_t>(std::countr_zero(tail ? tail : available)));
+                    const auto processor = candidate.bound ? *candidate.bound : !state.occupied
+                        ? next_processor_ : static_cast<std::size_t>(std::countr_zero(tail ? tail : available));
                     if (!admit_one(scheduler, thread, batch, processor,
                             candidate.rank == 0 && !candidate.queue.realtime, native_mode))
                         continue;

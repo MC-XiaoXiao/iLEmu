@@ -1919,11 +1919,17 @@ struct KernelSharedState {
     // a new message source to publish data without also waking cached empty
     // receives on the next scheduler pass.
     std::optional<XnuThreadId> enqueue_mach_message_locked(
-        std::uint32_t destination, MachMessage message)
+        std::uint32_t destination, MachMessage&& message)
     {
         const auto receiver = handoff_mach_message_locked(destination, message);
-        if (receiver)
-            return receiver;
+        if (!receiver)
+            queue_mach_message_locked(destination, std::move(message));
+        return receiver;
+    }
+
+    // The caller has excluded direct and port-set waiters under mach_mutex.
+    void queue_mach_message_locked(std::uint32_t destination, MachMessage&& message)
+    {
         auto& queue = mach_queues[destination];
         const auto was_empty = queue.empty();
         if (message.graphics_input_sequence != 0U &&
@@ -1939,7 +1945,6 @@ struct KernelSharedState {
             older->qos.override_tier = message.qos.override_tier;
         queue.push_back(std::move(message));
         note_mach_queue_activity_locked(destination, was_empty);
-        return receiver;
     }
 
     // A newly exposed head can change the QoS bucket of a busy Mach knote.

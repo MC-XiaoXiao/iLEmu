@@ -867,6 +867,26 @@ private:
     };
 
     friend class JitCallbacks;
+    // One bit per folded PC, including portable and queued records. Even a
+    // native-only probe can promote a portable boot entry. Writers under
+    // mutex_ only set bits, so collisions and eviction cost an extra probe.
+    static constexpr unsigned pc_bits = 19;
+    mutable std::array<std::atomic<std::uint64_t>, (1U << pc_bits) / 64U> artifact_pcs_ {};
+    static constexpr std::uint32_t pc_index(std::uint32_t pc) noexcept
+    {
+        return (pc * 0x9e3779b9U) >> (32U - pc_bits);
+    }
+    void note_artifact_pc_locked(std::uint32_t pc) const noexcept;
+    [[nodiscard]] bool has_external_native_records() const noexcept;
+    [[nodiscard]] bool reject_absent_pc(std::uint32_t pc) const noexcept
+    {
+        const auto index = pc_index(pc);
+        if ((artifact_pcs_[index / 64U].load(std::memory_order_acquire) &
+                (std::uint64_t { 1 } << (index % 64U))) || has_external_native_records())
+            return false;
+        artifacts_.local_counters().misses.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__ANDROID__)
     // One bit per MiB of guest code. A clear bit rules out a RAM template
     // before constructing the key. Evictions can only cause extra probes.
@@ -1013,6 +1033,7 @@ private:
     mutable std::atomic<std::uint64_t> demand_emit_failed_ { };
     mutable std::atomic<bool> portable_artifacts_available_ { };
     std::shared_ptr<JitNativeCache> native_persistent_cache_;
+    bool has_native_pack_records_ {};
     std::filesystem::path native_cache_namespace_;
     mutable std::optional<std::shared_ptr<void>> native_portable_reservation_;
 };

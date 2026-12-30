@@ -570,7 +570,10 @@ public:
     // write generation. Later aliases then retain cross-address-space dirty
     // visibility without observing or copying each individual store.
     [[nodiscard]] bool enable_shared_write_tracking();
-    [[nodiscard]] bool shared_write_tracking_enabled() const;
+    [[nodiscard]] bool shared_write_tracking_enabled() const noexcept
+    {
+        return shared_write_tracking_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] static std::uint64_t shared_write_tracking_epoch();
     [[nodiscard]] std::uint64_t shared_write_generation() const;
     void enable_shared_execution_tracking();
@@ -950,20 +953,34 @@ private:
         friend bool operator==(const Key&, const Key&) = default;
     };
 
-    struct KeyHash {
-        [[nodiscard]] std::size_t operator()(const Key& key) const noexcept;
+    // Indices survive both vector growth and probe-chain relocation. Keep
+    // probes compact and the two recency lists in the records themselves.
+    using PageId = std::uint32_t;
+    static constexpr PageId no_page = UINT32_MAX;
+    struct PageBucket {
+        std::uint32_t hash {};
+        PageId id = no_page;
     };
-
-    struct PageRecord;
-    // Rehash preserves pointers to entries. Move a node between the two
-    // lists without copying the pathname or looking up the victim again.
-    using PageList = std::list<std::pair<const Key, PageRecord>*>;
     struct PageRecord {
+        Key key;
         std::shared_ptr<GuestPageBacking> page;
         std::weak_ptr<GuestPageBacking> backing;
-        PageList::iterator position;
-        std::size_t path_index {};
+        std::uint32_t hash;
+        PageId path_index;
+        PageId older = no_page;
+        PageId newer = no_page;
     };
+    struct PageList {
+        PageId first = no_page;
+        PageId last = no_page;
+        std::size_t size {};
+    };
+    [[nodiscard]] static std::uint32_t page_hash(const Key& key) noexcept;
+    [[nodiscard]] PageId page_id_locked(const Key& key) const noexcept;
+    void index_page_locked(PageBucket bucket) noexcept;
+    void erase_slot_locked(PageId id) noexcept;
+    void unlink_page_locked(PageList& list, PageId id) noexcept;
+    void append_page_locked(PageList& list, PageId id) noexcept;
 
     struct MutablePageKey {
         std::uint64_t device { };
@@ -995,7 +1012,7 @@ private:
     std::shared_ptr<GuestFileGenerationRegistry> generation_registry_;
     std::map<std::string, Identity> identities_;
     std::list<std::string> identity_lru_;
-    void erase_indexed_page_locked(PageList::value_type entry);
+    void erase_indexed_page_locked(PageId id);
     struct PathHash {
         using is_transparent = void;
         std::size_t operator()(std::string_view path) const noexcept
@@ -1003,9 +1020,11 @@ private:
             return std::hash<std::string_view> {}(path);
         }
     };
-    std::unordered_map<std::string, std::vector<PageList::value_type>,
+    std::unordered_map<std::string, std::vector<PageId>,
         PathHash, std::equal_to<>> pages_by_path_;
-    std::unordered_map<Key, PageRecord, KeyHash> pages_;
+    std::vector<PageBucket> page_index_ { 16U };
+    std::vector<PageRecord> pages_;
+    PageId free_page_ = no_page;
     PageList lru_;
     // Eviction drops only our strong reference. A live mapping can still
     // supply the original physical page for this exact generation.

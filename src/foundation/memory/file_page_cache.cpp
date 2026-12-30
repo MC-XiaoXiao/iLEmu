@@ -2223,11 +2223,6 @@ bool GuestPageBacking::enable_shared_write_tracking()
     return true;
 }
 
-bool GuestPageBacking::shared_write_tracking_enabled() const
-{
-    return shared_write_tracking_.load(std::memory_order_acquire);
-}
-
 std::uint64_t GuestPageBacking::shared_write_tracking_epoch()
 {
     return global_shared_write_tracking_epoch.load(std::memory_order_acquire);
@@ -2305,11 +2300,11 @@ std::optional<SharedMemoryIdentity> GuestPageBacking::shared_file_identity(
         file_offset_ + offset };
 }
 
-std::size_t FilePageCache::KeyHash::operator()(const Key& key) const noexcept
+std::uint32_t FilePageCache::page_hash(const Key& key) noexcept
 {
     // Offsets are usually page aligned. Spread their high bits across
     // buckets even on implementations that use a power-of-two table.
-    auto hash = ContentIdentityHash {}(key.content_identity);
+    std::uint64_t hash = ContentIdentityHash {}(key.content_identity);
     const auto mix = [&](std::uint64_t value) {
         hash ^= std::hash<std::uint64_t> {}(value) + 0x9e3779b9U + (hash << 6) + (hash >> 2);
     };
@@ -2318,7 +2313,76 @@ std::size_t FilePageCache::KeyHash::operator()(const Key& key) const noexcept
     mix(key.generation.inode);
     mix(key.generation_revision);
     mix(key.byte_count);
-    return hash;
+    return static_cast<std::uint32_t>(hash ^ (hash >> 32U));
+}
+
+FilePageCache::PageId FilePageCache::page_id_locked(const Key& key) const noexcept
+{
+    const auto hash = page_hash(key);
+    const auto mask = page_index_.size() - 1U;
+    for (auto i = hash & mask;; i = (i + 1U) & mask) {
+        const auto bucket = page_index_[i];
+        if (bucket.id == no_page)
+            return no_page;
+        if (bucket.hash == hash && pages_[bucket.id].key == key)
+            return bucket.id;
+    }
+}
+
+void FilePageCache::index_page_locked(PageBucket bucket) noexcept
+{
+    const auto mask = page_index_.size() - 1U;
+    auto i = bucket.hash & mask;
+    while (page_index_[i].id != no_page)
+        i = (i + 1U) & mask;
+    page_index_[i] = bucket;
+}
+
+void FilePageCache::erase_slot_locked(PageId id) noexcept
+{
+    auto& record = pages_[id];
+    const auto mask = page_index_.size() - 1U;
+    auto hole = record.hash & mask;
+    while (page_index_[hole].id != id)
+        hole = (hole + 1U) & mask;
+    // Shift only buckets whose probe crosses the hole, including wraparound.
+    for (auto i = (hole + 1U) & mask; page_index_[i].id != no_page; i = (i + 1U) & mask) {
+        const auto home = page_index_[i].hash & mask;
+        if (((hole - home) & mask) < ((i - home) & mask)) {
+            page_index_[hole] = page_index_[i];
+            hole = i;
+        }
+    }
+    page_index_[hole] = {};
+    record = {};
+    record.newer = std::exchange(free_page_, id);
+}
+
+void FilePageCache::unlink_page_locked(PageList& list, PageId id) noexcept
+{
+    const auto& record = pages_[id];
+    if (record.older == no_page)
+        list.first = record.newer;
+    else
+        pages_[record.older].newer = record.newer;
+    if (record.newer == no_page)
+        list.last = record.older;
+    else
+        pages_[record.newer].older = record.older;
+    --list.size;
+}
+
+void FilePageCache::append_page_locked(PageList& list, PageId id) noexcept
+{
+    auto& record = pages_[id];
+    record.older = list.last;
+    record.newer = no_page;
+    if (list.last == no_page)
+        list.first = id;
+    else
+        pages_[list.last].newer = id;
+    list.last = id;
+    ++list.size;
 }
 
 void FilePageCache::touch_identity_locked(
@@ -2375,23 +2439,23 @@ void FilePageCache::erase_path_locked(const std::string& path)
     const auto found = pages_by_path_.find(path);
     if (found == pages_by_path_.end())
         return;
-    for (auto* page : found->second) {
-        (page->second.page ? lru_ : evicted_).erase(page->second.position);
-        pages_.erase(page->first);
+    for (const auto id : found->second) {
+        unlink_page_locked(pages_[id].page ? lru_ : evicted_, id);
+        erase_slot_locked(id);
     }
     pages_by_path_.erase(found);
 }
 
-// Caller has unlinked the list node. Hash-table rehash preserves entry pointers.
-void FilePageCache::erase_indexed_page_locked(PageList::value_type entry)
+// Caller has already unlinked the record from its recency list.
+void FilePageCache::erase_indexed_page_locked(PageId id)
 {
-    const auto found = pages_by_path_.find(entry->first.path);
+    const auto found = pages_by_path_.find(pages_[id].key.path);
     auto& group = found->second;
-    const auto index = entry->second.path_index;
+    const auto index = pages_[id].path_index;
     group[index] = group.back();
-    group[index]->second.path_index = index;
+    pages_[group[index]].path_index = index;
     group.pop_back();
-    pages_.erase(entry->first);
+    erase_slot_locked(id);
     if (group.empty())
         pages_by_path_.erase(found);
 }
@@ -2405,15 +2469,15 @@ bool FilePageCache::release_idle_page(const std::shared_ptr<GuestPageBacking>& p
     const auto key = file_page_key(*page->file_writeback_, page->file_offset_,
         page->file_byte_count_, false);
     std::lock_guard lock { mutex_ };
-    const auto it = pages_.find(key);
-    if (it == pages_.end() || it->second.page != page || page.use_count() != 2)
+    const auto id = page_id_locked(key);
+    if (id == no_page || pages_[id].page != page || page.use_count() != 2)
         return false;
     // The caller is retiring the last private mapping of this immutable
     // page. Avoid retaining one expired weak record per idle eviction.
     if (!key.immutable_snapshot)
         return false;
-    lru_.erase(it->second.position);
-    erase_indexed_page_locked(&*it);
+    unlink_page_locked(lru_, id);
+    erase_indexed_page_locked(id);
     return true;
 }
 
@@ -2427,27 +2491,27 @@ void FilePageCache::evict_locked(std::size_t limit)
 {
     if (limits_.maximum_pages == 0U)
         return;
-    while (lru_.size() > limit) {
+    while (lru_.size > limit) {
         // Inspect at most two older weak entries per eviction. This keeps
         // up with insertion without a full sweep on a page fault.
-        const auto count = std::min<std::size_t>(2, evicted_.size());
+        const auto count = std::min<std::size_t>(2, evicted_.size);
         for (std::size_t i = 0; i < count; ++i) {
-            auto* entry = evicted_.front();
-            if (entry->second.backing.expired()) {
-                evicted_.pop_front();
+            const auto entry = evicted_.first;
+            unlink_page_locked(evicted_, entry);
+            if (pages_[entry].backing.expired()) {
                 erase_indexed_page_locked(entry);
             } else {
-                evicted_.splice(evicted_.end(), evicted_, evicted_.begin());
+                append_page_locked(evicted_, entry);
             }
         }
 
-        auto* victim = lru_.front();
-        victim->second.page.reset();
-        if (victim->second.backing.expired()) {
-            lru_.pop_front();
+        const auto victim = lru_.first;
+        unlink_page_locked(lru_, victim);
+        pages_[victim].page.reset();
+        if (pages_[victim].backing.expired()) {
             erase_indexed_page_locked(victim);
         } else {
-            evicted_.splice(evicted_.end(), lru_, lru_.begin());
+            append_page_locked(evicted_, victim);
         }
     }
 }
@@ -2464,21 +2528,23 @@ std::shared_ptr<GuestPageBacking> FilePageCache::find_page_locked(
             if (auto page = it->second.lock(); page && page->shared_vnode_)
                 return page;
     }
-    const auto cached = pages_.find(key);
-    if (cached == pages_.end())
+    const auto id = page_id_locked(key);
+    if (id == no_page)
         return {};
-    auto& record = cached->second;
+    auto& record = pages_[id];
     if (record.page) {
-        if (std::next(record.position) != lru_.end())
-            lru_.splice(lru_.end(), lru_, record.position);
+        if (id != lru_.last) {
+            unlink_page_locked(lru_, id);
+            append_page_locked(lru_, id);
+        }
     } else {
+        unlink_page_locked(evicted_, id);
         record.page = record.backing.lock();
         if (!record.page) {
-            evicted_.erase(record.position);
-            erase_indexed_page_locked(&*cached);
+            erase_indexed_page_locked(id);
             return {};
         }
-        lru_.splice(lru_.end(), evicted_, record.position);
+        append_page_locked(lru_, id);
         evict_locked(limits_.maximum_pages);
     }
     return record.page;
@@ -2497,40 +2563,46 @@ FilePageCache::Key FilePageCache::file_page_key(const GuestFileBacking& mapping,
 void FilePageCache::insert_page_locked(Key key,
     const std::shared_ptr<GuestPageBacking>& page)
 {
+    if (free_page_ == no_page) {
+        // All slots are live. Keep the probe table at most half full.
+        if (pages_.size() == page_index_.size() / 2U) {
+            std::vector<PageBucket> old(page_index_.size() * 2U);
+            page_index_.swap(old);
+            for (const auto bucket : old)
+                if (bucket.id != no_page)
+                    index_page_locked(bucket);
+        }
+        pages_.emplace_back();
+        free_page_ = static_cast<PageId>(pages_.size() - 1U);
+    }
+    const auto id = free_page_;
     // Intern once per path. Rehash preserves references to unordered_map keys.
     auto group = pages_by_path_.find(key.path);
     if (group == pages_by_path_.end())
         group = pages_by_path_.try_emplace(std::string { key.path }).first;
     key.path = group->first;
     auto& entries = group->second;
-    auto entry = pages_.end();
+    const auto path_index = static_cast<PageId>(entries.size());
     try {
-        entry = pages_.try_emplace(key).first;
-        auto& record = entry->second;
-        record.path_index = entries.size();
-        record.position = lru_.end();
-        entries.push_back(&*entry);
-        record.position = lru_.insert(lru_.end(), &*entry);
+        entries.push_back(id);
         page->reflects_file_writes_ = !key.immutable_snapshot;
         if (page->reflects_file_writes()) {
             mutable_pages_.emplace(MutablePageKey { key.generation.device,
                                        key.generation.inode, key.file_offset }, page);
             ++mutable_page_insertions_since_prune_;
         }
-        record.page = page;
-        record.backing = page;
     } catch (...) {
-        if (entry != pages_.end()) {
-            if (entry->second.position != lru_.end())
-                lru_.erase(entry->second.position);
-            if (entries.size() > entry->second.path_index)
-                entries.pop_back();
-            pages_.erase(entry);
-        }
+        if (entries.size() > path_index)
+            entries.pop_back();
         if (entries.empty())
             pages_by_path_.erase(group);
         throw;
     }
+    free_page_ = pages_[id].newer;
+    const auto hash = page_hash(key);
+    pages_[id] = PageRecord { key, page, page, hash, path_index };
+    index_page_locked({ hash, id });
+    append_page_locked(lru_, id);
 }
 
 void FilePageCache::maintain_pages_locked()
@@ -2549,10 +2621,10 @@ std::shared_ptr<GuestPageBacking> FilePageCache::try_resident_private_page(
     std::shared_lock cache_lock { mutex_, std::try_to_lock };
     if (!cache_lock)
         return {};
-    const auto entry = pages_.find(key);
-    if (entry == pages_.end() || !entry->second.page)
+    const auto id = page_id_locked(key);
+    if (id == no_page || !pages_[id].page)
         return {};
-    auto page = entry->second.page;
+    auto page = pages_[id].page;
     cache_lock.unlock();
 
     // A mapped file can require a lazy page-in. Heap snapshots, like
@@ -2584,11 +2656,11 @@ bool FilePageCache::needs_file_read(const std::shared_ptr<GuestFileBacking>& map
     const auto key = file_page_key(*mapping, file_offset, byte_count, shared_vnode);
     if (!shared_vnode) {
         std::shared_lock lock { mutex_ };
-        const auto cached = pages_.find(key);
-        if (cached == pages_.end())
+        const auto id = page_id_locked(key);
+        if (id == no_page)
             return true;
-        if (cached->second.page)
-            return cached->second.page->needs_file_read();
+        if (pages_[id].page)
+            return pages_[id].page->needs_file_read();
     }
     const std::unique_lock lock { mutex_ };
     auto page = find_page_locked(key);
@@ -3143,12 +3215,12 @@ std::shared_ptr<GuestPageBacking> FilePageCache::load_page(
     bool absent = false;
     if (!shared_vnode) {
         const std::shared_lock lock { mutex_ };
-        const auto cached = pages_.find(key);
-        absent = cached == pages_.end();
-        if (!absent && cached->second.page &&
-            (pages_.size() < limits_.maximum_pages - limits_.maximum_pages / 4U ||
-                std::next(cached->second.position) == lru_.end()))
-            return cached->second.page;
+        const auto id = page_id_locked(key);
+        absent = id == no_page;
+        if (!absent && pages_[id].page &&
+            (lru_.size + evicted_.size < limits_.maximum_pages - limits_.maximum_pages / 4U ||
+                id == lru_.last))
+            return pages_[id].page;
     }
     // Recheck EOF after publication, outside the cache lock. An old mapping
     // can win the insertion race even after a new generation has been opened.
@@ -3463,7 +3535,7 @@ bool native_tracked_writes(std::uint64_t from, std::uint64_t to,
 std::size_t FilePageCache::page_count() const
 {
     const std::shared_lock lock { mutex_ };
-    return lru_.size();
+    return lru_.size;
 }
 
 FilePageCacheStats FilePageCache::stats() const

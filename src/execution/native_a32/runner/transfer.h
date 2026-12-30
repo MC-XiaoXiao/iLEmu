@@ -1,15 +1,23 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #pragma once
 
-// Used with guest TLS installed. A single 4 KiB memcpy_inline expands to
-// hundreds of instructions at each call site on ARMv7. Keep the NEON copy
-// in a small loop and allow unaligned wire payloads in either direction.
-static inline void copy_page_bytes(uint8_t *destination, const uint8_t *source)
+#include <arm_neon.h>
+
+// Both ends can be unaligned wire data. Each pair of NEON loads/stores
+// moves a cache line, with no libc call even for a multi-page repair.
+static __attribute__((noinline)) void copy_page_bytes(uint8_t *destination, const uint8_t *source, size_t size)
 {
-    _Static_assert(ILEMU_A32_PAGE_SIZE % 128 == 0, "whole page copy");
+    _Static_assert(ILEMU_A32_PAGE_SIZE % 64 == 0, "whole page copy");
 #pragma clang loop unroll(disable)
-    for (unsigned i = 0; i < ILEMU_A32_PAGE_SIZE; i += 128)
-        __builtin_memcpy_inline(destination + i, source + i, 128);
+    do {
+        const uint8x16x2_t first = vld1q_u8_x2(source);
+        const uint8x16x2_t second = vld1q_u8_x2(source + 32);
+        vst1q_u8_x2(destination, first);
+        vst1q_u8_x2(destination + 32, second);
+        source += 64;
+        destination += 64;
+        size -= 64;
+    } while (size);
 }
 
 // The non-match skips exactly three REQUIRE_WORD sequences and ACCEPT.

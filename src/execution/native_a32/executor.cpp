@@ -328,7 +328,7 @@ struct CarrierTurn {
             throw std::runtime_error("native-a32 session was retired");
         if (dispatch && dispatch->same_vm && owner.runner.supports_async_channels()) {
             channel = &owner.runner.acquire_channel(dispatch->slot, dispatch->direct_owner,
-                dispatch->background);
+                dispatch->background, dispatch->entry.view ? &*dispatch->entry.view : nullptr);
             ++owner.active_carriers;
         }
     }
@@ -348,11 +348,8 @@ struct CarrierTurn {
         turn.session.runner.interrupt_channel(*turn.channel);
     }
 
-    auto run(const CpuThreadState& thread, std::uint32_t timeout, native_a32::RunnerClient::Repair& repair)
+    auto run(const CpuThreadState& thread, std::uint32_t timeout)
     {
-        session.runner.flush_restores();
-        if (repair.operation)
-            session.stage_async_grant(repair);
         std::shared_lock running(session.vm_quiesce_mutex_);
         memory.begin_carrier(interrupt, this);
         auto& hook = dispatch->interrupt_callback;
@@ -379,16 +376,13 @@ struct CarrierTurn {
         auto outcome = [&] {
             try {
                 return session.runner.run_async(*channel, thread, timeout, dispatch->background,
-                    dispatch->entry.view ? &*dispatch->entry.view : nullptr,
-                    repair.operation ? &repair : nullptr);
+                    dispatch->entry.view ? &*dispatch->entry.view : nullptr);
             } catch (...) {
                 rejoin();
                 throw;
             }
         }();
         rejoin();
-        if (repair.operation)
-            repair = {};
         if (session.retired)
             throw std::runtime_error("native-a32 sibling failed during execution");
         dispatch->concurrent_slots = std::max<unsigned>(dispatch->concurrent_slots,
@@ -420,8 +414,8 @@ GuestExit run_guest(CpuThreadState& thread,
     });
     if (refreshed != StopReason::None)
         return stopped(refreshed, entry);
-    auto& repair = session.scratch().repair;
-    auto* pending_repair = turn.channel ? nullptr : &repair;
+    // Async mappings are installed under metadata before releasing the lease.
+    auto* pending_repair = turn.channel ? nullptr : &session.scratch().repair;
     auto* const dispatch = turn.dispatch;
     if (const auto entry_page = session.lookup_page(entry, NativeAccess::Execute);
         !entry_page.permits(NativeAccess::Execute)) {
@@ -435,6 +429,8 @@ GuestExit run_guest(CpuThreadState& thread,
             ? pending_repair : nullptr;
         const auto loaded = measure(timing, &NativeTurnTiming::refresh,
             [&] { return session.load(memory, entry, NativeAccess::Execute, entry_page, fetch_repair); });
+        if (loaded.restored && turn.channel)
+            session.runner.flush_restores();
         if (loaded.fault)
             return memory_fault(entry, NativeAccess::Execute, *loaded.fault);
         if (session.requires_assist(entry))
@@ -466,12 +462,12 @@ GuestExit run_guest(CpuThreadState& thread,
         const auto mapping_epoch = session.mapping_epoch;
         const auto outcome = measure(timing, &NativeTurnTiming::run_ipc, [&] {
             if (turn.channel)
-                return turn.run(thread, timeout_ms, repair.command);
+                return turn.run(thread, timeout_ms);
             if (attempts == 1 && dispatch && !dispatch->peers.empty() && !svc_batch && !calls) {
                 if (auto group = run_peers(session, thread, *dispatch, timeout_ms))
                     return *group;
             }
-            return session.run(thread, timeout_ms, repair,
+            return session.run(thread, timeout_ms, *pending_repair,
                 std::exchange(svc_batch, nullptr), std::exchange(calls, nullptr), checked_at);
         });
         if (dispatch) {
@@ -622,6 +618,8 @@ GuestExit run_guest(CpuThreadState& thread,
             // for observe_guarded_exclusive, even before the next RUN.
             const auto loaded = session.load(memory, result.fault_address, access, lookup,
                 check_exclusive ? nullptr : pending_repair);
+            if (loaded.restored && turn.channel)
+                session.runner.flush_restores();
             if (loaded.fault)
                 return memory_fault(result.exception_pc, access, *loaded.fault);
             if (session.requires_assist(result.fault_address)) {
@@ -860,12 +858,13 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                     timing->mirrors = active->mirror_count();
             };
             std::optional<RunnerSession::TurnBuffers> buffers;
-            if (!turn.channel)
+            if (!turn.channel) {
                 buffers.emplace(*active);
-            active->runner.set_thread_slot(dispatch ? dispatch->slot : 0,
-                dispatch && dispatch->background,
-                dispatch && dispatch->entry.view ? &*dispatch->entry.view : nullptr,
-                dispatch && dispatch->wide_placement);
+                active->runner.set_thread_slot(dispatch ? dispatch->slot : 0,
+                    dispatch && dispatch->background,
+                    dispatch && dispatch->entry.view ? &*dispatch->entry.view : nullptr,
+                    dispatch && dispatch->wide_placement);
+            }
             active->probe_image(memory->image_probe_address());
             publish(false);
             if (const auto window = active->take_guarded_exclusive_window(

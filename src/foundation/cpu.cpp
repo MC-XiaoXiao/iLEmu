@@ -1135,6 +1135,8 @@ public:
 #endif
         }
 #endif
+        if (artifact_store_->reject_absent_pc(static_cast<std::uint32_t>(location_descriptor)))
+            return miss();
         try {
             const auto* key = native_artifact_key(location_descriptor);
             if (!key)
@@ -1849,10 +1851,14 @@ public:
             if (const auto value = immutable_code_page_->read32(memory_, address))
                 return value;
             native_page_key_valid_ = false;
-            immutable_code_page_.reset();
         }
-        // Pinned immutable reads cannot fault or record VM events. Switch the
-        // observation scope only when the checked path may make a page resident.
+        // A successful pin already proves residency. Only the checked
+        // fallback needs the pager's page walk and VM observation scope.
+        immutable_code_page_ = memory_.pin_immutable_executable_page(address, false, memory_context_);
+        if (immutable_code_page_) {
+            if (const auto value = immutable_code_page_->read32(memory_, address))
+                return value;
+        }
         const TaskVmEvents::Scope observation { nullptr };
         if (!prepare_file_access(address, 4, MemoryPermission::Execute)) {
             // A missing code word translates to a NoExecuteFault block. Fence
@@ -1865,11 +1871,6 @@ public:
                     owner_->invalidate_cache_range(address - overlap, 4U + overlap);
             }
             return std::nullopt;
-        }
-        immutable_code_page_ = memory_.pin_immutable_executable_page(address);
-        if (immutable_code_page_) {
-            if (const auto value = immutable_code_page_->read32(memory_, address))
-                return value;
         }
         return memory_.read32(address, MemoryPermission::Execute);
     }
@@ -2206,8 +2207,8 @@ public:
         std::chrono::nanoseconds host_slice_budget =
             default_host_cooperative_slice_budget)
     {
-        native_page_key_valid_ = false;
-        immutable_code_page_.reset();
+        // A slice boundary doesn't revoke a pin. Reads and key reuse check
+        // the live generation and shared-write tracking on every access.
         ticks_remaining_ = ticks;
         consumed_ = 0;
         translated_code_ = false;
@@ -2522,13 +2523,11 @@ private:
         if ((pin_on_lookup || residency == ExecutableBackingResidency::Resident) && size != 0 &&
             size <= AddressSpace::page_size &&
             address % AddressSpace::page_size <= AddressSpace::page_size - size) {
-            auto page = memory_.pin_immutable_executable_page(address, true);
-            if (page) {
-                if (const auto identity = page->backing_identity(memory_, address, size)) {
-                    native_page_key_valid_ = false;
-                    immutable_code_page_ = std::move(page);
-                    return identity;
-                }
+            auto page = memory_.pin_immutable_executable_page(address, true, memory_context_);
+            if (page && page->identity && page->covers_identity(memory_, address, size)) {
+                native_page_key_valid_ = false;
+                immutable_code_page_ = std::move(page);
+                return immutable_code_page_->identity;
             }
         }
         return memory_.executable_backing_identity(address, size, residency);

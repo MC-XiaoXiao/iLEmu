@@ -170,8 +170,6 @@ struct Runtime {
     std::chrono::steady_clock::time_point peer_translation_cooldown { };
     bool jit_memory_accounted { };
     std::uint64_t translation_profile_mapping_generation { };
-    std::optional<std::uint64_t> timer_deadline;
-    bool timer_deadline_observed { };
     bool reported_low_address_assist { };
     bool reported_native_runner { };
     bool event_delivery_pending {};

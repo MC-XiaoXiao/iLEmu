@@ -85,19 +85,20 @@ public:
     // already owned by individual channels.
     class TurnBuffers {
         RunnerClient& runner_;
+        RunnerClient::ReplyBuffers& spare_;
         static RunnerClient::ReplyBuffers& spare()
         {
             thread_local RunnerClient::ReplyBuffers buffers;
             return buffers;
         }
     public:
-        explicit TurnBuffers(RunnerSession& session) : runner_(session.runner)
+        explicit TurnBuffers(RunnerSession& session) : runner_(session.runner), spare_(spare())
         {
-            runner_.swap_idle_buffers(spare());
+            runner_.swap_idle_buffers(spare_);
         }
         TurnBuffers(const TurnBuffers&) = delete;
         TurnBuffers& operator=(const TurnBuffers&) = delete;
-        ~TurnBuffers() { runner_.swap_idle_buffers(spare()); }
+        ~TurnBuffers() { runner_.swap_idle_buffers(spare_); }
     };
 
     struct FaultRepair {
@@ -127,25 +128,18 @@ public:
     static void clear_scratch()
     {
         auto& buffers = scratch();
-        buffers.repair.command = {};
-        buffers.repair.mapping.reset();
-        buffers.repair.range.reset();
+        // Successful repairs already consumed their pins. Only a cancelled
+        // or failed retry can leave a pending command. Packers start afresh.
+        if (buffers.repair.command.operation) {
+            buffers.repair.command = {};
+            buffers.repair.mapping.reset();
+            buffers.repair.range.reset();
+        }
         buffers.neighbors.clear();
-        buffers.bytes.clear();
     }
 
     bool has_dirty_pages() const noexcept { return !dirty_pages_.empty(); }
     bool journal_full() const { return dirty_pages_.size() >= ILEMU_A32_MAX_DIRTY_PAGES; }
-
-    void stage_async_grant(const RunnerClient::Repair& repair)
-    {
-        const auto page = pages_.checked_find(repair.base);
-        if (!page->second.dirty) {
-            page->second.concurrent_grant = active_carriers > 1;
-            record_dirty(page);
-            ++mapping_epoch;
-        }
-    }
 
     explicit RunnerSession(const std::filesystem::path& executable,
         const std::atomic_bool* start_cancelled = nullptr,
@@ -771,6 +765,7 @@ public:
     struct LoadResult {
         std::optional<MemoryFault> fault;
         MirrorPageMap::iterator mirror {};
+        bool restored = false;
     };
 
     LoadResult load(NativeMemoryLease& memory,
@@ -789,7 +784,7 @@ public:
                 restored->stale = false;
                 runner.restore_immutable({ restored->base, restored->size, restored->permissions });
                 extents_mru_[0] = &*restored;
-                return {};
+                return { {}, {}, true };
             }
             runner.unmap(old->base, old->size);
             preserved_immutable_.erase(old);

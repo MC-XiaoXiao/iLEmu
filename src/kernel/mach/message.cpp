@@ -823,10 +823,8 @@ void CompatibilityKernel::dispatch_mach_message(
             }
             if (destination_object)
                 remote_object = *destination_object;
-            const auto destination_port =
-                destination_object
-                    ? shared_state_->mach_port_objects.lookup(remote_object)
-                    : std::nullopt;
+            const auto* destination_port = destination_object
+                ? shared_state_->mach_port_objects.find(remote_object) : nullptr;
             const auto clock_service =
                 destination_object
                     ? kernel_clock::Server::identify(*destination_object, *message_id)
@@ -1233,8 +1231,8 @@ void CompatibilityKernel::dispatch_mach_message(
                         return;
                     }
                     // Simple copyin cannot change the destination under this lock.
-                    const auto send_destination = simple_copy_send ? destination_port :
-                        shared_state_->mach_port_objects.lookup(remote_object);
+                    const auto* send_destination = simple_copy_send ? destination_port :
+                        shared_state_->mach_port_objects.find(remote_object);
                     if (!simple_copy_send && immediate_send_timeout(send_destination)) {
                         cleanup.commit();
                         mach_transport::PseudoCopyout copyout {
