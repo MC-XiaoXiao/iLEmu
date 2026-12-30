@@ -270,7 +270,8 @@ public:
             std::size_t size) const noexcept;
     };
     [[nodiscard]] std::optional<ImmutableExecutablePage>
-    pin_immutable_executable_page(std::uint32_t address, bool with_identity = false) const;
+    pin_immutable_executable_page(std::uint32_t address, bool with_identity = false,
+        const ExecutionMemoryContext* context = nullptr) const;
     [[nodiscard]] std::uint8_t** jit_read_page_table();
     [[nodiscard]] std::uint8_t** jit_write_page_table();
     // Returns a demand-paged 1-bit-per-page bitmap of private direct-writable
@@ -567,7 +568,10 @@ public:
     // Monotonic, lock-free content/mapping stamp for cheap JIT probe validity.
     // It changes on mapping mutations and writes to executable ranges; it is a
     // validity token only, never an artifact identity or a hash filter.
-    [[nodiscard]] std::uint64_t executable_content_generation() const noexcept;
+    [[nodiscard]] std::uint64_t executable_content_generation() const noexcept
+    {
+        return executable_content_generation_.load(std::memory_order_acquire);
+    }
     // Monotonic stamp for changes that can invalidate executable translations.
     // Unlike executable_content_generation(), ordinary mapping bookkeeping does
     // not advance this value.
@@ -732,10 +736,10 @@ private:
         bool file_writeback { };
         // Only fork, file and private-object sharing can require a detach.
         mutable bool copy_on_write_possible { };
-        std::shared_ptr<const std::array<std::byte, page_size>> instructions;
         // Imported COW views can observe writes through an existing shared
         // mapping until the first private store detaches their backing.
         bool copy_may_observe_shared { };
+        std::shared_ptr<const std::array<std::byte, page_size>> instructions;
 
         bool writable_alias() const noexcept
         {
@@ -763,6 +767,12 @@ private:
         bool needs_copy { };
         std::shared_ptr<const FilePageTransform> transform { };
         mutable FileReadAhead read_ahead { };
+
+        [[nodiscard]] bool needs_pager() const noexcept
+        {
+            return !backing->immutable_file_view && !backing->immutable_snapshot &&
+                !backing->shared_anonymous_pages;
+        }
     };
     std::shared_ptr<SharedImmutableCodeCache> immutable_cache_;
     std::unique_ptr<SharedImmutableCodeGuard> guard_storage_;
@@ -783,39 +793,26 @@ private:
         std::uint32_t read_flag {};
         std::vector<std::uint32_t> read_pages {};
     };
-    // Sparse tasks often touch only a few pages in a 4 MiB region.
-    // Keep O(1) lookup but allocate the pointer table in 1 MiB regions.
-    static constexpr std::size_t page_lookup_chunk_size = 256;
-    static constexpr std::size_t page_lookup_chunk_count =
-        page_count / page_lookup_chunk_size;
     static constexpr std::size_t page_permission_chunk_size = 4096;
     static constexpr std::size_t page_permission_chunk_count =
         page_count / page_permission_chunk_size;
-    using PageMap = std::map<std::uint32_t, Page>;
+    // Stable slots for sparse 1 MiB regions. The bitmap includes pages
+    // without a backing and allows range walks in guest address order.
+    static constexpr std::size_t pages_per_chunk = 256;
+    struct PageChunk {
+        std::array<std::uint64_t, pages_per_chunk / 64> occupied {};
+        std::array<std::unique_ptr<Page>, pages_per_chunk> pages;
+    };
     struct SharedPageMap {
-        PageMap pages;
         // Stickily published. A relaxed reference count cannot establish
         // that a departing peer has finished reading the map.
         std::atomic<bool> shared { false };
+        std::array<std::unique_ptr<PageChunk>, page_count / pages_per_chunk> chunks;
+
+        Page* insert(std::uint32_t base, std::unique_ptr<Page> page);
+        void erase(std::uint32_t base);
     };
     AddressSpace(std::shared_ptr<SharedPageMap> pages, std::shared_ptr<FilePageCache> cache);
-    struct PageLookupChunk {
-        // Walk sparse chunks in guest-address order without chasing tree
-        // nodes or examining every empty slot during fork.
-        static_assert(page_lookup_chunk_size % 64 == 0);
-        std::array<std::uint64_t, page_lookup_chunk_size / 64> occupied {};
-        std::array<Page*, page_lookup_chunk_size> pages {};
-
-        void set(std::size_t offset, Page* page) noexcept
-        {
-            pages[offset] = page;
-            const auto mask = std::uint64_t { 1 } << (offset % 64);
-            if (page)
-                occupied[offset / 64] |= mask;
-            else
-                occupied[offset / 64] &= ~mask;
-        }
-    };
     using PagePermissionChunk =
         std::array<std::uint8_t, page_permission_chunk_size>;
     using ReadLock = std::unique_lock<GuestMemoryGate>;
@@ -854,6 +851,11 @@ private:
     [[nodiscard]] bool range_accessible_locked(
         std::uint32_t address, std::size_t size, MemoryPermission access) const;
     static constexpr std::uint8_t mapped_page_flag = 0x80U;
+    [[nodiscard]] bool page_accessible_locked(std::size_t index, MemoryPermission access) const
+    {
+        const auto required = mapped_page_flag | static_cast<std::uint8_t>(access);
+        return (page_permission_locked(index) & required) == required;
+    }
     static constexpr bool has_read_only_execute_permission(std::uint8_t flags)
     {
         constexpr auto executable = mapped_page_flag | static_cast<unsigned>(MemoryPermission::Execute);
@@ -865,30 +867,25 @@ private:
     [[nodiscard]] const Page* find_page_locked(std::uint32_t address) const
     {
         const auto index = address / page_size;
-        const auto& chunk = page_lookup_[index / page_lookup_chunk_size];
-        return chunk ? chunk->pages[index % page_lookup_chunk_size] : nullptr;
+        const auto& chunk = pages_->chunks[index / pages_per_chunk];
+        return chunk ? chunk->pages[index % pages_per_chunk].get() : nullptr;
     }
     [[nodiscard]] Page* find_page_locked(std::uint32_t address)
     {
         return const_cast<Page*>(static_cast<const AddressSpace&>(*this).find_page_locked(address));
     }
-    // Visit resident slots in address order without probing the owning tree.
-    // The predicate must leave the lookup chunks intact. The exclusive end
-    // can be 2^32, so only narrow an actual resident address.
+    // Snapshot each word before visiting its slots so the callback may
+    // erase the current page, including the last page in a chunk.
     template <typename Predicate>
     bool all_resident_pages_locked(std::uint32_t first, std::uint64_t end, Predicate check) const
     {
         auto index = static_cast<std::size_t>(first / page_size);
         const auto limit = static_cast<std::size_t>((end + page_size - 1U) / page_size);
         while (index < limit) {
-            const auto c = index / page_lookup_chunk_size;
-            const auto& chunk = page_lookup_[c];
-            const auto stop = std::min(limit, (c + 1) * page_lookup_chunk_size);
-            if (!chunk) {
-                index = stop;
-                continue;
-            }
-            do {
+            const auto c = index / pages_per_chunk;
+            const auto& chunk = pages_->chunks[c];
+            const auto stop = std::min(limit, (c + 1) * pages_per_chunk);
+            while (chunk && index < stop) {
                 const auto word = index / 64;
                 const auto next = std::min(stop, (word + 1) * 64);
                 auto bits = chunk->occupied[word % chunk->occupied.size()] &
@@ -897,37 +894,55 @@ private:
                 for (; bits; bits &= bits - 1) {
                     const auto page = word * 64 + static_cast<unsigned>(std::countr_zero(bits));
                     if (!check(static_cast<std::uint32_t>(page * page_size),
-                            *chunk->pages[page % page_lookup_chunk_size]))
+                            *chunk->pages[page % pages_per_chunk]))
                         return false;
                 }
                 index = next;
-            } while (index < stop);
+            }
+            index = stop;
         }
         return true;
     }
+    template <typename Visitor>
+    void visit_pages_locked(std::uint32_t first, std::uint64_t end, Visitor visit) const
+    {
+        all_resident_pages_locked(first, end, [&](std::uint32_t base, Page& page) {
+            visit(base, page);
+            return true;
+        });
+    }
+    [[nodiscard]] bool has_pages_locked(std::uint32_t first, std::uint64_t end) const
+    {
+        return !all_resident_pages_locked(first, end, [](std::uint32_t, const Page&) { return false; });
+    }
     using FileMappingMap = std::map<std::uint32_t, FileMapping>;
+    [[nodiscard]] FileMappingMap::const_iterator update_file_mapping_hint_locked(
+        std::uint32_t address) const;
     [[nodiscard]] FileMappingMap::const_iterator file_mapping_at_or_after_locked(
         std::uint32_t address) const
     {
         const auto hint = file_mapping_hint_;
-        if (hint != file_mappings_.end() && address < hint->second.end) {
-            // The same successor also answers consecutive anonymous probes
-            // in the gap before it. Check the live predecessor after splits.
-            if (address >= hint->first || hint == file_mappings_.begin() ||
-                std::prev(hint)->second.end <= address)
-                return hint;
-        }
-        if (file_mappings_.empty() || address >= file_mappings_.rbegin()->second.end)
-            return file_mappings_.end();
-        auto entry = file_mappings_.upper_bound(address);
-        if (entry != file_mappings_.begin() && address < std::prev(entry)->second.end)
-            --entry;
-        file_mapping_hint_ = entry;
-        return entry;
+        if (hint != file_mappings_.end() && address >= file_hint_begin_ && address < hint->second.end)
+            return hint;
+        return update_file_mapping_hint_locked(address);
     }
     [[nodiscard]] const FileMapping* find_file_mapping_locked(
         std::uint32_t address) const;
-    [[nodiscard]] Page* ensure_page_locked(std::uint32_t address);
+    [[nodiscard]] Page* ensure_page_locked(std::uint32_t address)
+    {
+        ensure_unique_page_map_locked();
+        auto* page = find_page_locked(address);
+        if (page && page->backing)
+            return page;
+        return initialize_page_locked(address & ~(page_size - 1U), page);
+    }
+    [[nodiscard]] Page* insert_page_locked(std::uint32_t base)
+    {
+        return pages_->insert(base, std::make_unique<Page>());
+    }
+    [[nodiscard]] Page* initialize_page_locked(std::uint32_t base, Page* page);
+    [[nodiscard]] bool prepare_file_page_in(std::uint32_t address,
+        std::size_t size, MemoryPermission access, const ExecutionMemoryContext* context);
     [[nodiscard]] bool range_needs_file_fault_locked(
         std::uint32_t address, std::size_t size) const;
     [[nodiscard]] bool fault_file_pages(
@@ -962,11 +977,12 @@ private:
     bool fault_file_page_locked(std::uint32_t address, Page& page,
         const FileMapping& mapping, std::uint64_t file_offset,
         std::uint32_t byte_count, std::shared_ptr<GuestPageBacking> backing = {});
-    [[nodiscard]] PageLookupChunk& writable_lookup_chunk_locked(std::size_t index);
-    void cache_page_locked(std::uint32_t address, Page& page);
-    void uncache_page_locked(std::uint32_t address);
-    void ensure_unique_page_map_locked();
-    void rebuild_page_lookup_locked();
+    void detach_page_map_locked();
+    void ensure_unique_page_map_locked()
+    {
+        if (pages_->shared.load(std::memory_order_acquire))
+            detach_page_map_locked();
+    }
     void ensure_jit_page_tables_locked();
     enum class JitPageRefresh { All, Write };
     [[nodiscard]] bool allows_direct_write_locked(std::uint32_t base,
@@ -981,6 +997,7 @@ private:
         refresh_jit_page_tables_locked(address, refresh);
     }
     void refresh_jit_page_tables_locked(std::uint32_t address, JitPageRefresh refresh);
+    void refresh_resident_jit_pages_locked(std::uint32_t first, std::uint64_t end);
     void refresh_jit_page_range_locked(
         std::uint32_t address, std::uint64_t end);
     void finish_shared_write_tracking_locked(std::uint64_t initial_epoch,
@@ -1058,6 +1075,9 @@ private:
     void account_vm_access_locked(std::uint32_t address, std::size_t size,
         MemoryPermission access, bool execution = false,
         TaskVmEvents* actor = TaskVmEvents::current(), bool failed_exclusive = false);
+    bool fault_vm_page_locked(std::size_t index, std::uint8_t required,
+        TaskVmEvents* actor, bool withhold_write);
+    bool prepare_page_access_locked(std::size_t index, MemoryPermission access, TaskVmEvents* actor);
     bool prepare_scalar_access_locked(std::uint32_t address, std::size_t size,
         MemoryPermission access, TaskVmEvents* actor);
     std::shared_ptr<TaskVmEvents> task_vm_events_;
@@ -1083,14 +1103,9 @@ private:
     };
     std::map<std::uint32_t, AtlasPageOverride> atlas_pages_;
     FileMappingMap file_mappings_;
-    // Metadata transactions serialize the hint. Insertions and protection
-    // splits preserve node addresses and we always check the live end.
+    // All insertions, splits and removals invalidate the hint under the gate.
+    mutable std::uint32_t file_hint_begin_ {};
     mutable FileMappingMap::const_iterator file_mapping_hint_ { file_mappings_.end() };
-    // Sparse two-level lookup for resident pages. Tree ownership preserves
-    // efficient range unmap while CPU callbacks avoid a tree search.
-    std::array<std::shared_ptr<PageLookupChunk>, page_lookup_chunk_count>
-        page_lookup_ { };
-    std::bitset<page_lookup_chunk_count> shared_lookup_chunks_;
     // The interval map remains the source of truth for VM operations. A sparse
     // chunked byte index keeps callback permission checks O(1) while fork
     // clones share untouched chunks and detach only metadata ranges they
@@ -1169,6 +1184,13 @@ private:
     std::uint64_t next_mapping_lease_token_ { 1 };
     std::shared_ptr<FilePageCache> file_page_cache_;
     std::shared_ptr<HostFilePager> file_pager_;
+    // Publish both inclusive bounds together. Page alignment leaves last == 0
+    // for the empty span, even when the first page is mapped at address zero.
+    struct PagerSpan {
+        std::uint32_t first { UINT32_MAX };
+        std::uint32_t last {};
+    };
+    std::atomic<PagerSpan> pager_span_ { PagerSpan {} };
     std::shared_ptr<HostSharedFileWriter> shared_file_writer_;
     std::function<void()> exclusive_write_observer_;
     NativeTrackedPages<page_size> native_write_tracked_pages_;

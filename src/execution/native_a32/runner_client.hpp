@@ -100,12 +100,16 @@ public:
 
     void swap_idle_buffers(ReplyBuffers& spare) noexcept
     {
-        inline_pages_.swap(spare.pages);
-        std::swap(inline_capacity_, spare.capacity);
+        if (inline_capacity_ || spare.capacity) {
+            inline_pages_.swap(spare.pages);
+            std::swap(inline_capacity_, spare.capacity);
+        }
         if (received_.empty()) {
             received_ = {};
-            receive_buffer_.swap(spare.receive);
-            control_buffer_.swap(spare.control);
+            if (!receive_buffer_.empty() || !spare.receive.empty())
+                receive_buffer_.swap(spare.receive);
+            if (!control_buffer_.empty() || !spare.control.empty())
+                control_buffer_.swap(spare.control);
         }
     }
 
@@ -139,16 +143,12 @@ public:
         std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES> dirty {};
     };
     bool supports_async_channels() const noexcept { return async_supported_; }
-    AsyncChannel& acquire_channel(std::uint32_t mach_slot, bool direct = false, bool background = false);
+    AsyncChannel& acquire_channel(std::uint32_t mach_slot, bool direct = false, bool background = false,
+        const IlemuKernelView* view = nullptr);
     void release_channel(AsyncChannel&) noexcept;
     void interrupt_channel(AsyncChannel&) noexcept;
     bool channel_running(const AsyncChannel&) const noexcept;
     void interrupt_all() noexcept;
-    void flush_restores()
-    {
-        if (!restores_.empty())
-            command(ILEMU_A32_QUIESCE, {}, {}, {});
-    }
     RunOutcome run_async(AsyncChannel&, const CpuThreadState&, std::uint32_t timeout,
         bool background, const IlemuKernelView* view, Repair* repair = nullptr,
         std::chrono::steady_clock::time_point sampled_at = {});
@@ -229,7 +229,17 @@ public:
     void unmap(std::uint32_t base, std::uint32_t size = ILEMU_A32_PAGE_SIZE);
     bool reset_image();
     bool keeps_immutable() const noexcept { return keep_immutable_; }
-    void restore_immutable(IlemuA32Range range) { restores_.push_back(range); }
+    void restore_immutable(IlemuA32Range range)
+    {
+        std::lock_guard lock(control_mutex_);
+        restores_.push_back(range);
+    }
+    void flush_restores()
+    {
+        std::lock_guard lock(control_mutex_);
+        if (!restores_.empty())
+            command(ILEMU_A32_QUIESCE, {}, {}, {});
+    }
     [[nodiscard]] bool has_host_load_layout() const noexcept { return host_load_layout_supported_; }
     IlemuA32HostLoadLayout query_host_load_layout();
     [[nodiscard]] bool supports_anywhere_probe() const noexcept { return anywhere_probe_supported_; }
@@ -265,6 +275,7 @@ private:
 
     void stop() noexcept;
     void set_leader_background(bool background) noexcept;
+    void install_kernel_view(const IlemuKernelView& view);
     void prepare_run_exchange();
     std::uint32_t next_alias_token() noexcept;
     void send_alias_fd(std::uint32_t token, int backing_fd);

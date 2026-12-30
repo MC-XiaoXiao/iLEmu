@@ -49,6 +49,8 @@ _Static_assert(offsetof(IlemuA32RunExchange, reply_bytes) + sizeof(IlemuA32Heade
                "short RUN response stays in the middle page");
 
 #if defined(__arm__)
+static uint32_t runner_frequency;
+static struct TickScale runner_tick_scale;
 static uint32_t request_ticks, unconsumed_ticks;
 static bool runner_wfe_enabled;
 static sigjmp_buf timer_probe_env;
@@ -101,6 +103,11 @@ static inline uint32_t runner_ldrex_u32(const volatile uint32_t *address)
 
 static void prepare_exchange(void)
 {
+#if defined(__arm__)
+    runner_frequency = probe_runner_timer();
+    if (runner_frequency)
+        runner_tick_scale = tick_scale(runner_frequency);
+#endif
     const char *mode = getenv(ILEMU_A32_EXCHANGE_V5_ENV);
     const bool v4 = mode != NULL;
     if (!mode)
@@ -121,9 +128,8 @@ static void prepare_exchange(void)
             exchange_v4 = mapped;
         request_wait_enabled = strcmp(mode, ILEMU_A32_EXCHANGE_WAIT_MODE) == 0;
 #if defined(__arm__)
-        const uint32_t frequency = probe_runner_timer();
-        request_ticks = divide_u32_constant(frequency, 12500U);    // 80 us
-        unconsumed_ticks = divide_u32_constant(frequency, 80000U); // 12.5 us
+        request_ticks = divide_u32_constant(runner_frequency, 12500U);    // 80 us
+        unconsumed_ticks = divide_u32_constant(runner_frequency, 80000U); // 12.5 us
         runner_wfe_enabled = request_ticks && (getauxval(AT_HWCAP) & HWCAP_EVTSTRM) != 0;
 #endif
     }

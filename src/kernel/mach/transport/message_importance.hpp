@@ -12,7 +12,7 @@ namespace ilemu::mach_transport {
 // importance lock never calls back into the kernel or namespace tables.
 inline void copyin_message_importance(KernelSharedState& state,
     const ProcessContext& sender, KernelSharedState::MachMessage& message,
-    std::uint32_t options, const std::optional<xnu::ipc::PortObject>& port)
+    std::uint32_t options, const xnu::ipc::PortObject* port)
 {
     constexpr std::uint32_t no_importance = 0x00040000U;
     if ((options & no_importance) != 0U)

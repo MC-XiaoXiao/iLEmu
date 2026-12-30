@@ -66,6 +66,7 @@
 #include <new>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -1557,7 +1558,7 @@ struct KernelSharedState {
     std::deque<RouteSocketMessage> route_socket_messages;
     [[nodiscard]] std::vector<MountEntry> mount_snapshot() const
     {
-        const std::lock_guard lock { filesystem_mutex };
+        const std::shared_lock lock { filesystem_mutex };
         return mounts;
     }
     std::vector<MountEntry> mounts { { "hfs", "/", "/dev/disk0s1",
@@ -1918,11 +1919,17 @@ struct KernelSharedState {
     // a new message source to publish data without also waking cached empty
     // receives on the next scheduler pass.
     std::optional<XnuThreadId> enqueue_mach_message_locked(
-        std::uint32_t destination, MachMessage message)
+        std::uint32_t destination, MachMessage&& message)
     {
         const auto receiver = handoff_mach_message_locked(destination, message);
-        if (receiver)
-            return receiver;
+        if (!receiver)
+            queue_mach_message_locked(destination, std::move(message));
+        return receiver;
+    }
+
+    // The caller has excluded direct and port-set waiters under mach_mutex.
+    void queue_mach_message_locked(std::uint32_t destination, MachMessage&& message)
+    {
         auto& queue = mach_queues[destination];
         const auto was_empty = queue.empty();
         if (message.graphics_input_sequence != 0U &&
@@ -1937,29 +1944,22 @@ struct KernelSharedState {
             ++older)
             older->qos.override_tier = message.qos.override_tier;
         queue.push_back(std::move(message));
-        if (was_empty) {
-            if (const auto links =
-                    mach_port_set_links_by_member.find(destination);
-                links != mach_port_set_links_by_member.end()) {
-                for (const auto& link : links->second) {
-                    auto& preposts = mach_port_set_preposts[link.set_object];
-                    if (std::find(preposts.begin(), preposts.end(), destination) ==
-                        preposts.end()) {
-                        preposts.push_back(destination);
-                    }
-                }
-            }
-        }
-        note_mach_queue_activity_locked(destination);
-        return receiver;
+        note_mach_queue_activity_locked(destination, was_empty);
     }
 
     // A newly exposed head can change the QoS bucket of a busy Mach knote.
-    void note_mach_queue_activity_locked(std::uint32_t destination)
+    void note_mach_queue_activity_locked(std::uint32_t destination, bool prepost = false)
     {
+        const auto links = mach_port_set_links_by_member.find(destination);
+        if (prepost && links != mach_port_set_links_by_member.end()) {
+            for (const auto& link : links->second) {
+                auto& posts = mach_port_set_preposts[link.set_object];
+                if (std::find(posts.begin(), posts.end(), destination) == posts.end())
+                    posts.push_back(destination);
+            }
+        }
         mach_queue_generation.note_enqueue(destination);
-        if (const auto links = mach_port_set_links_by_member.find(destination);
-            links != mach_port_set_links_by_member.end()) {
+        if (links != mach_port_set_links_by_member.end()) {
             for (const auto& link : links->second)
                 mach_queue_generation.note_enqueue(link.set_object);
         }
@@ -2306,8 +2306,16 @@ struct KernelSharedState {
     std::map<std::uint32_t, DescriptorTransfer> mach_fileports;
     // Deadline ordering makes the scheduler lookup constant-time.
     std::multimap<std::uint64_t, ClockAlarm> clock_alarms;
-    std::map<std::pair<std::uint32_t, std::uint32_t>, MachNotificationRequest>
-        mach_notifications;
+    using NotificationKey = std::pair<std::uint32_t, std::uint32_t>;
+    struct NotificationHash {
+        std::size_t operator()(NotificationKey key) const noexcept
+        {
+            // Synthetic port IDs advance by 0x100. Fold that stride into
+            // the low bits for power-of-two bucket counts.
+            return key.first ^ (key.first >> 8U) ^ (key.second * 0x9e3779b9U);
+        }
+    };
+    std::unordered_map<NotificationKey, MachNotificationRequest, NotificationHash> mach_notifications;
     // host_request_notification owns one send-once token per calendar
     // notification port until the clock changes or that port is destroyed.
     // Keyed by global ipc_port object, not a task-local Mach name.
@@ -2315,7 +2323,6 @@ struct KernelSharedState {
     std::map<std::pair<std::uint32_t, std::uint32_t>,
         MachDeadNameNotificationRequest>
         mach_dead_name_notifications;
-    using NotificationKey = std::pair<std::uint32_t, std::uint32_t>;
     std::unordered_map<std::uint32_t, std::set<NotificationKey>> notifications_by_target;
     void unindex_notification(std::uint32_t object, NotificationKey key)
     {
@@ -2906,7 +2913,9 @@ struct KernelSharedState {
     std::shared_ptr<HostSharedFileWriter> shared_file_writer {
         std::make_shared<HostSharedFileWriter>()
     };
-    mutable std::mutex filesystem_mutex;
+    // Readers pin the namespace, mounts and metadata overrides. Namespace
+    // mutations and rename admission take exclusive ownership.
+    mutable std::shared_mutex filesystem_mutex;
     std::shared_ptr<HostFileRenamer> file_renamer;
     std::atomic<std::size_t> filesystem_renames_pending { 0 };
     // Completion survives the originating thread/process, including slot reuse.

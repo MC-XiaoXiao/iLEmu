@@ -285,19 +285,13 @@ public:
             });
     }
 
-    template<typename Iterator>
-    [[nodiscard]] bool has_receiver(std::uint32_t process,
-        Iterator first, Iterator last) const
+    [[nodiscard]] bool has_receiver(std::uint32_t process, const auto& processors) const
     {
-        if (first == last)
+        if (processors.empty())
             return false;
-        auto second = first;
-        if (++second == last)
-            return is_receiver(process, *first);
         std::lock_guard lock { mutex_ };
         const auto matches = [&](const auto& receiver) {
-            return receiver.process == process &&
-                std::find(first, last, receiver.processor) != last;
+            return receiver.process == process && processors.contains(receiver.processor);
         };
         if (consumer_ && matches(*consumer_))
             return true;

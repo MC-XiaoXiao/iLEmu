@@ -100,15 +100,12 @@ public:
         // the immediate receive. Other dispositions use full generic copyin.
         constexpr auto send_receive = darwin::mach_message::option_send |
                                       darwin::mach_message::option_receive;
-        constexpr auto rpc_options =
-            send_receive | darwin::mach_message::option_receive_timeout |
-            darwin::mach_message::option_receive_large;
         if (bits != (darwin::mig_wire::disposition_copy_send |
                         (darwin::mig_wire::disposition_make_send_once << 8U)) ||
             (registers[1] & send_receive) != send_receive ||
-            (registers[1] & ~rpc_options) != 0U ||
+            (registers[1] & ~mach_ipc::rpc_options) != 0U ||
             (registers[2] != 24U && registers[2] != 40U) ||
-            registers[3] < 52U || registers[4] != reply_name)
+            registers[3] < mach_ipc::rpc_reply_size(state, registers, 44U) || registers[4] != reply_name)
             return std::nullopt;
         const auto reply = resolve_name_with_right(
             state, process.pid, reply_name, xnu::ipc::Right::Receive);
@@ -125,7 +122,7 @@ public:
         state.mach_port_objects.make_send_once(*reply);
         const auto payload = evaluate(state, clock, bytes);
         return mach_ipc::copyout_kernel_reply_locked(memory, state,
-            receive_address, reply_name, *reply, read_little_word(bytes, 20U),
+            receive_address, registers, *reply, read_little_word(bytes, 20U),
             std::span { payload }.first(payload[2] == 0U ? 5U : 3U));
     }
 

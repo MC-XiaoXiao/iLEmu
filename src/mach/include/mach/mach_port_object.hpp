@@ -269,6 +269,12 @@ public:
         return it == objects_.end() ? nullptr : &it->second;
     }
 
+    [[nodiscard]] PortObject* find(PortObjectId object)
+    {
+        const auto it = objects_.find(object);
+        return it == objects_.end() ? nullptr : &it->second;
+    }
+
     [[nodiscard]] std::uint32_t fetch_increment_sequence_number(PortObjectId object)
     {
         const auto it = objects_.find(object);

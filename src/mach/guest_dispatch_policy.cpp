@@ -14,12 +14,11 @@ namespace ilemu {
 namespace {
 
     [[nodiscard]] bool outranked_by_run_queue(
-        const XnuScheduler& scheduler, XnuThreadId thread)
+        const XnuScheduler& scheduler, const XnuThreadSchedulingInfo& info)
     {
-        const auto* info = scheduler.find_info(thread);
         const auto head = scheduler.peek_candidate_for_processor(
-            info->bound_processor.value_or(0U));
-        return head && head->priority > info->scheduled_priority;
+            info.bound_processor.value_or(0U));
+        return head && head->priority > info.scheduled_priority;
     }
 
 } // namespace
@@ -39,6 +38,7 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
     const GuestDispatchObservation& observation,
     std::optional<XnuThreadId> host_continuation)
 {
+    observe_interaction(observation);
     auto result = decide_hint(scheduler, observation);
     const auto guest_control = result.reason == GuestDispatchReason::Debugger ||
                                result.reason == GuestDispatchReason::ExplicitHandoff;
@@ -174,7 +174,76 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
 std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
     const XnuScheduler& scheduler, const GuestDispatchObservation& supplied)
 {
+    observe_interaction(supplied);
+    const auto count = scheduler.runnable_count();
+    if (count == 0U) {
+        native_fifo_bypasses_ = 0U;
+        native_bypasses_ = 0U;
+        input_target_burst_ = 0U;
+        if (input_process_ && supplied.now < interaction_deadline_)
+            input_process_.reset();
+        return std::nullopt;
+    }
+    const bool guest_control = supplied.debugger_thread || supplied.explicit_handoff_thread;
+    const bool has_input_hint = !guest_control &&
+        ((supplied.input_target_thread && supplied.input_target_thread != supplied.realtime_yielded_thread) ||
+            (input_process_ && supplied.now < interaction_deadline_));
+    if (count == 1U && !has_input_hint) {
+        native_fifo_bypasses_ = 0U;
+        native_bypasses_ = 0U;
+        input_target_burst_ = 0U;
+        return scheduler.peek_next_for_any_processor();
+    }
+
     const auto yielded = supplied.realtime_yielded_thread;
+    auto oldest = scheduler.oldest_runnable_thread_except(yielded);
+    if (!oldest && yielded)
+        oldest = scheduler.oldest_runnable_thread_except();
+    const auto grant = [&](std::optional<XnuThreadId> thread) {
+        // Priority and interactive grants can already serve the FIFO head.
+        native_fifo_bypasses_ = thread == oldest ? 0U : native_fifo_bypasses_ + 1U;
+        return thread;
+    };
+
+    // FIFO debt survives changes of owner. At the longest burst limit even
+    // a ready frame cannot extend the burst, so skip its runnable lookup.
+    constexpr std::size_t frame_burst_limit = 24U;
+    const bool frame = supplied.boost_ui && supplied.frame_preference_thread &&
+        !guest_control && supplied.frame_preference_thread != yielded &&
+        native_fifo_bypasses_ < frame_burst_limit &&
+        scheduler.is_runnable(*supplied.frame_preference_thread);
+    const auto burst_limit = frame ? frame_burst_limit : supplied.boost_ui
+        ? 2U * preferred_process_burst_limit + 1U : preferred_process_burst_limit;
+    const auto fifo_turn = native_fifo_bypasses_ >= burst_limit;
+    if (fifo_turn && !guest_control && !has_input_hint) {
+        native_bypasses_ = 0U;
+        return grant(oldest);
+    }
+    if (frame && native_bypasses_ < burst_limit) {
+        ++native_bypasses_;
+        return grant(supplied.frame_preference_thread);
+    }
+
+    const auto priority_head = scheduler.peek_next_for_any_processor();
+    const auto use_guest_priority = priority_head != yielded;
+    const auto ordinary = use_guest_priority && !fifo_turn ? priority_head : oldest;
+    if (!guest_control && !supplied.input_target_thread && !supplied.frame_dependency_thread &&
+        !supplied.frame_continuation_thread && !supplied.queued_input_thread &&
+        !supplied.ipc_dependency_thread && !supplied.realtime_work_pending &&
+        !supplied.realtime_inflight && !supplied.realtime_notification_pending &&
+        !supplied.realtime_callback_thread && !supplied.frame_preference_thread &&
+        !supplied.deferred_thread && !supplied.foreground_transition_process &&
+        !supplied.active_process && supplied.foreground_processes.empty() &&
+        !input_process_ && !supplied.interaction_generation) {
+        // End the same preference bursts as an ordinary decide_hint turn.
+        input_target_burst_ = 0U;
+        frame_dependency_burst_ = 0U;
+        preferred_process_.reset();
+        preferred_process_burst_ = 0U;
+        native_bypasses_ = 0U;
+        return grant(ordinary);
+    }
+
     // Only a yield can require a private, filtered copy of the hints.
     std::optional<GuestDispatchObservation> filtered;
     if (yielded) {
@@ -185,36 +254,6 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
                 target->reset();
     }
     const auto& observation = filtered ? *filtered : supplied;
-    // Native admission chooses the leader before assigning its lane.
-    // Preserve XNU priority across all lanes and bound bypasses below.
-    const auto priority_head = scheduler.peek_next_for_any_processor();
-    const auto use_guest_priority = priority_head && priority_head != yielded;
-    // During a bounded input lease allow two ordinary bursts to drain
-    // the receiver and its renderer. Both priority and FIFO debt survive
-    // changes of owner, and the normal bound resumes as the lease ends.
-    // Native frame hints are bounded by the original edge/callback time.
-    // Preserve accumulated FIFO debt when the lease ends or the owner blocks.
-    const bool frame = observation.boost_ui && observation.frame_preference_thread &&
-        observation.frame_preference_thread != yielded && !observation.debugger_thread &&
-        !observation.explicit_handoff_thread && scheduler.is_runnable(*observation.frame_preference_thread);
-    const auto burst_limit = frame ? 24U : observation.boost_ui
-        ? 2U * preferred_process_burst_limit + 1U : preferred_process_burst_limit;
-    const auto fifo_turn = native_fifo_bypasses_ >= burst_limit;
-    auto oldest = priority_head && scheduler.runnable_count() == 1U
-        ? priority_head : scheduler.oldest_runnable_thread_except(yielded);
-    if (!oldest && yielded)
-        oldest = scheduler.oldest_runnable_thread_except();
-    const auto ordinary = use_guest_priority && !fifo_turn ? priority_head : oldest;
-    const auto grant = [&](std::optional<XnuThreadId> thread) {
-        // Priority and interactive grants can already serve the FIFO head.
-        // Count actual bypasses, including when the priority head yielded.
-        native_fifo_bypasses_ = thread == oldest ? 0U : native_fifo_bypasses_ + 1U;
-        return thread;
-    };
-    if (frame && !fifo_turn && native_bypasses_ < burst_limit) {
-        ++native_bypasses_;
-        return grant(observation.frame_preference_thread);
-    }
     auto decision = decide_hint(scheduler, observation);
     // Reserve the last preferred turn for a ready guest launch destination
     // when display callbacks have kept the application off the fast path.
@@ -248,7 +287,7 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
         !observation.foreground_transition_process) {
         const auto active = scheduler.highest_priority_runnable_thread(
             *observation.active_process, yielded);
-        if (active && !outranked_by_run_queue(scheduler, *active))
+        if (active && !outranked_by_run_queue(scheduler, *scheduler.find_info(*active)))
             preferred = active;
     }
     if (fifo_turn || !ordinary || !preferred || preferred == ordinary || preferred == yielded ||
@@ -295,7 +334,7 @@ GuestDispatchDecision GuestDispatchPolicy::decide_interactive_process(
     }
     // Outside a bounded UI window, role hints respect native priority.
     if (!boost_ui && reason == GuestDispatchReason::ForegroundProcess &&
-        outranked_by_run_queue(scheduler, *candidate))
+        outranked_by_run_queue(scheduler, *scheduler.find_info(*candidate)))
         return { };
     if (preferred_process_ != candidate->process) {
         preferred_process_ = candidate->process;
@@ -317,19 +356,6 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
     const XnuScheduler& scheduler,
     const GuestDispatchObservation& observation)
 {
-    if (observation.interaction_generation != 0U &&
-        observation.interaction_generation !=
-            observed_interaction_generation_) {
-        observed_interaction_generation_ =
-            observation.interaction_generation;
-        interaction_deadline_ = observation.now + interaction_lease_;
-        // Do not carry the receiver of an older interaction into a new one.
-        // Reacquire the process from the real service receive owner; an exact
-        // consuming Guest thread can refine the same identity below. No
-        // application or firmware identity is inferred here.
-        input_process_ = observation.input_receiver_process;
-    }
-
     GuestDispatchDecision result;
     const auto direct = [&](std::optional<XnuThreadId> thread,
                             GuestDispatchReason reason) {
@@ -414,14 +440,15 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
     // queue head for locality, even if the implementation turn has expired.
     const auto frame = observation.frame_dependency_thread
         ? observation.frame_dependency_thread : observation.frame_continuation_thread;
+    const auto* frame_info = frame ? scheduler.find_info(*frame) : nullptr;
     const auto may_continue = [&] {
         if (frame != observation.frame_continuation_thread)
             return true;
         return frame != observation.realtime_yielded_thread &&
             (!observation.ipc_dependency_thread || !scheduler.is_runnable(*observation.ipc_dependency_thread)) &&
-            !outranked_by_run_queue(scheduler, *frame);
+            !outranked_by_run_queue(scheduler, *frame_info);
     };
-    if (frame && scheduler.is_runnable(*frame) && may_continue()) {
+    if (frame_info && frame_info->state == XnuThreadState::Runnable && may_continue()) {
         // A compositor wake must not hide a queued foreground frame callback.
         // Follow the real receiver, including after touch input has ended, but
         // return every fourth decision to the existing realtime/XNU paths.
@@ -484,15 +511,14 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
         }
     }
 
-    if (observation.realtime_inflight && observation.realtime_inflight_thread &&
-        observation.realtime_inflight_thread !=
-            observation.realtime_yielded_thread &&
-        scheduler.is_runnable(*observation.realtime_inflight_thread)) {
+    const auto* inflight = observation.realtime_inflight && observation.realtime_inflight_thread
+        ? scheduler.find_info(*observation.realtime_inflight_thread) : nullptr;
+    if (inflight && inflight->state == XnuThreadState::Runnable &&
+        observation.realtime_inflight_thread != observation.realtime_yielded_thread) {
         // Inflight ownership can outlive a callback that submits no frame.
         // It preserves locality, not a Guest priority donation. Let the native
         // queue preempt it without discarding the callback watermark.
-        if (outranked_by_run_queue(
-                scheduler, *observation.realtime_inflight_thread))
+        if (outranked_by_run_queue(scheduler, *inflight))
             return direct(std::nullopt, GuestDispatchReason::Ordinary);
         return realtime(observation.realtime_inflight_thread,
             GuestDispatchReason::RealtimeInflight);
@@ -507,47 +533,32 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
             GuestDispatchReason::RealtimeReceiver);
     }
 
-    if (observation.realtime_callback_thread &&
-        observation.realtime_callback_thread !=
-            observation.realtime_yielded_thread &&
-        scheduler.is_runnable(*observation.realtime_callback_thread)) {
+    const auto* callback = observation.realtime_callback_thread
+        ? scheduler.find_info(*observation.realtime_callback_thread) : nullptr;
+    if (callback && callback->state == XnuThreadState::Runnable &&
+        observation.realtime_callback_thread != observation.realtime_yielded_thread) {
         return realtime(observation.realtime_callback_thread,
             GuestDispatchReason::RealtimeCallback);
     }
 
-    if (observation.realtime_callback_thread && observation.realtime_process &&
-        (observation.realtime_notification_pending ||
-            observation.realtime_lease_active)) {
-        const auto* callback_info =
-            scheduler.find_info(*observation.realtime_callback_thread);
-        if (callback_info && callback_info->state != XnuThreadState::Runnable) {
-            if (observation.realtime_receiver_thread &&
-                scheduler.is_runnable(*observation.realtime_receiver_thread)) {
-                return realtime(observation.realtime_receiver_thread,
-                    GuestDispatchReason::RealtimeReceiver);
-            }
-            if (const auto dependency =
-                    scheduler.highest_priority_runnable_thread(
-                        *observation.realtime_process,
-                        observation.realtime_callback_thread)) {
-                return realtime(dependency,
-                    GuestDispatchReason::RealtimeDependency);
-            }
+    if (callback && callback->state != XnuThreadState::Runnable &&
+        observation.realtime_process &&
+        (observation.realtime_notification_pending || observation.realtime_lease_active)) {
+        if (observation.realtime_receiver_thread &&
+            scheduler.is_runnable(*observation.realtime_receiver_thread)) {
+            return realtime(observation.realtime_receiver_thread,
+                GuestDispatchReason::RealtimeReceiver);
+        }
+        if (const auto dependency = scheduler.highest_priority_runnable_thread(
+                *observation.realtime_process, observation.realtime_callback_thread)) {
+            return realtime(dependency, GuestDispatchReason::RealtimeDependency);
         }
     }
 
-    if (observation.realtime_inflight && observation.realtime_inflight_thread &&
-        observation.realtime_process) {
-        const auto* callback_info =
-            scheduler.find_info(*observation.realtime_inflight_thread);
-        if (callback_info && callback_info->state != XnuThreadState::Runnable) {
-            if (const auto dependency =
-                    scheduler.highest_priority_runnable_thread(
-                        *observation.realtime_process,
-                        observation.realtime_inflight_thread)) {
-                return realtime(dependency,
-                    GuestDispatchReason::RealtimeDependency);
-            }
+    if (inflight && inflight->state != XnuThreadState::Runnable && observation.realtime_process) {
+        if (const auto dependency = scheduler.highest_priority_runnable_thread(
+                *observation.realtime_process, observation.realtime_inflight_thread)) {
+            return realtime(dependency, GuestDispatchReason::RealtimeDependency);
         }
     }
 

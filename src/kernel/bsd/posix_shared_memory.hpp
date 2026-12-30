@@ -185,7 +185,7 @@ namespace posix_shm {
         const PosixSharedMemoryObject& object, std::uint64_t offset,
         std::uint64_t requested, std::uint64_t rounded)
     {
-        std::lock_guard lock { state.filesystem_mutex };
+        std::shared_lock lock { state.filesystem_mutex };
         if (!object.extent || offset > *object.extent ||
             requested > *object.extent - offset ||
             rounded > std::numeric_limits<std::uint64_t>::max() - offset)
@@ -206,7 +206,7 @@ namespace posix_shm {
                 result[offset + index] =
                     static_cast<std::byte>(value >> (index * 8U));
         };
-        const std::lock_guard lock { state.filesystem_mutex };
+        const std::shared_lock lock { state.filesystem_mutex };
         put(layout64 ? 4U : 8U, static_cast<std::uint16_t>(object.mode));
         put(layout64 ? 16U : 12U, object.owner);
         put(layout64 ? 20U : 16U, object.group);

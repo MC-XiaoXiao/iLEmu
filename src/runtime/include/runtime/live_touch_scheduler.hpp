@@ -25,6 +25,7 @@ class LiveTouchScheduler {
 public:
     void schedule(std::span<const LiveTouchEvent> gesture);
     [[nodiscard]] std::vector<TouchInput> poll();
+    void poll(std::vector<TouchInput>& result);
     [[nodiscard]] bool empty() const { return events_.empty(); }
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
     next_deadline() const;

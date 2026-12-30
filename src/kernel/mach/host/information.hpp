@@ -44,13 +44,9 @@ public:
         using namespace mach_support;
         constexpr auto send_receive = darwin::mach_message::option_send |
                                       darwin::mach_message::option_receive;
-        constexpr auto options = send_receive |
-            darwin::mach_message::option_send_timeout |
-            darwin::mach_message::option_receive_timeout |
-            darwin::mach_message::option_receive_large;
         if (bits != (19U | (21U << 8U)) ||
             (registers[1] & send_receive) != send_receive ||
-            (registers[1] & ~options) != 0U || registers[4] != reply_name ||
+            (registers[1] & ~mach_ipc::rpc_options) != 0U || registers[4] != reply_name ||
             (registers[2] != 24U && registers[2] != 40U))
             return std::nullopt;
         const auto target = captured.empty() ? memory.read32(registers[0] + 8U)
@@ -72,13 +68,14 @@ public:
         if (bytes.empty())
             return darwin::mach_message::send_invalid_data;
         const auto result = evaluate(memory, state, processor_count, usable_ram, *host, bytes);
-        const auto reply_size = 32U + static_cast<std::uint32_t>(result.payload().size_bytes());
+        const auto reply_size = mach_ipc::rpc_reply_size(state, registers,
+            24U + static_cast<std::uint32_t>(result.payload().size_bytes()));
         if (registers[3] < reply_size ||
             !memory.accessible(receive_address, reply_size, MemoryPermission::Write))
             return std::nullopt;
         state.mach_port_objects.make_send_once(*reply);
         return mach_ipc::copyout_kernel_reply_locked<InformationResult::maximum_words>(memory, state, receive_address,
-            reply_name, *reply, read_little_word(bytes, 20U), result.payload());
+            registers, *reply, read_little_word(bytes, 20U), result.payload());
     }
 private:
     using Result = InformationResult;

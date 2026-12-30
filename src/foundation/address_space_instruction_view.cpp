@@ -53,10 +53,11 @@ AddressSpace::ImmutableExecutablePage::backing_identity(
 }
 
 std::optional<AddressSpace::ImmutableExecutablePage>
-AddressSpace::pin_immutable_executable_page(std::uint32_t address, bool with_identity) const
+AddressSpace::pin_immutable_executable_page(std::uint32_t address, bool with_identity,
+    const ExecutionMemoryContext* context) const
 {
     const auto base = address & ~(page_size - 1U);
-    auto lock = metadata_lock();
+    auto lock = metadata_lock(context);
     const auto flags = page_permission_locked(base / page_size);
     if (!has_read_only_execute_permission(flags) ||
         !(flags & static_cast<unsigned>(MemoryPermission::Read)))

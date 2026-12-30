@@ -580,6 +580,7 @@ private:
         bool boot_working_set { };
         alignas(std::atomic_ref<bool>::required_alignment) mutable bool retention_checked { };
         alignas(std::atomic_ref<bool>::required_alignment) mutable bool recently_used { };
+        bool unpersisted { };
         std::size_t resident_bytes { };
         std::uint64_t benefit_generation { };
         std::uint64_t benefit_hits { };
@@ -716,7 +717,7 @@ private:
     class ArtifactMap {
         using Index = std::uint32_t;
         static constexpr Index none = UINT32_MAX;
-        static constexpr Index shard_count = 64;
+        static constexpr Index shard_count = 128;
         // Keep the record, full hash and LRU links in one cache line.
         struct alignas(64) Entry {
             std::size_t hash;
@@ -743,14 +744,24 @@ private:
     public:
         struct alignas(64) Shard {
             std::shared_mutex mutex;
-            std::atomic<std::uint64_t> hits {}, misses {};
-            std::vector<Entry> slots;
+            alignas(64) std::vector<Entry> slots;
             std::vector<Bucket> buckets;
             Index free = none;
             [[nodiscard]] static Index tag(std::size_t hash) noexcept
             {
                 return static_cast<Index>(hash / shard_count);
             }
+            // One bit per hash group, independent of rehashing. Only a
+            // clear bit bypasses the shard lock. Writers hold both locks.
+            static constexpr Index group_count = 1024;
+            alignas(64) std::array<std::atomic<std::uint64_t>, group_count / 64> groups {};
+            [[nodiscard]] bool may_contain(std::size_t hash) const noexcept
+            {
+                const auto group = tag(hash) % group_count;
+                return (groups[group / 64].load(std::memory_order_acquire) &
+                    (std::uint64_t { 1 } << (group % 64))) != 0;
+            }
+            void update_group(std::size_t hash, bool present) noexcept;
             void insert_index(Index id) noexcept;
             void erase_index(std::size_t hash, Index id) noexcept;
             [[nodiscard]] Entry* find(const ResidentKey& key) noexcept
@@ -761,16 +772,27 @@ private:
                     const auto bucket = buckets[i];
                     if (bucket.id == none)
                         return nullptr;
-                    if (bucket.tag != wanted)
-                        continue;
-                    auto& slot = slots[bucket.id];
-                    const ResidentKey candidate { bucket.key, slot.hash };
-                    if (JitArtifactKeyPointerEqual {}(candidate, key))
-                        return &slot;
+                    // Compare the immutable key directly from the bucket.
+                    // No dependent slot load is needed to validate a hit.
+                    if (bucket.tag == wanted && JitArtifactKeyPointerEqual {}(
+                            bucket.key, static_cast<const JitArtifactKey*>(key)))
+                        return &slots[bucket.id];
                 }
             }
         };
         std::array<Shard, shard_count> shards;
+        // A worker updates the same line across all shards and stores never
+        // share counters. A reused stripe is safe even across live threads.
+        struct alignas(64) LookupCounters {
+            std::atomic<std::uint64_t> hits {}, misses {};
+        };
+        std::array<LookupCounters, 64> counters;
+        [[nodiscard]] LookupCounters& local_counters() noexcept
+        {
+            static std::atomic<unsigned> next {};
+            static thread_local const auto stripe = next.fetch_add(1, std::memory_order_relaxed);
+            return counters[stripe % counters.size()];
+        }
         [[nodiscard]] Shard& shard(const ResidentKey& key) noexcept
         {
             return shards[key.hash() % shard_count];
@@ -780,6 +802,8 @@ private:
         Index newest_ = none;
         Index first_boot_ = none;
         std::size_t size_ {};
+        std::size_t unpersisted_ {};
+        std::size_t unpersisted_boot_ {};
 
         [[nodiscard]] Index index(const Entry* entry) const noexcept
         {
@@ -820,6 +844,9 @@ private:
         }
         [[nodiscard]] bool contains(const ResidentKey& key) noexcept { return find(key); }
         [[nodiscard]] bool contains(const JitArtifactKey* key) noexcept { return find(key); }
+        [[nodiscard]] std::size_t unpersisted() const noexcept { return unpersisted_; }
+        [[nodiscard]] std::size_t unpersisted_boot() const noexcept { return unpersisted_boot_; }
+        void set_unpersisted(iterator entry, bool value) noexcept;
         iterator insert_absent(ResidentKey key, ArtifactRecord record);
         void erase(iterator entry) noexcept;
         void touch(iterator entry) noexcept;
@@ -840,6 +867,26 @@ private:
     };
 
     friend class JitCallbacks;
+    // One bit per folded PC, including portable and queued records. Even a
+    // native-only probe can promote a portable boot entry. Writers under
+    // mutex_ only set bits, so collisions and eviction cost an extra probe.
+    static constexpr unsigned pc_bits = 19;
+    mutable std::array<std::atomic<std::uint64_t>, (1U << pc_bits) / 64U> artifact_pcs_ {};
+    static constexpr std::uint32_t pc_index(std::uint32_t pc) noexcept
+    {
+        return (pc * 0x9e3779b9U) >> (32U - pc_bits);
+    }
+    void note_artifact_pc_locked(std::uint32_t pc) const noexcept;
+    [[nodiscard]] bool has_external_native_records() const noexcept;
+    [[nodiscard]] bool reject_absent_pc(std::uint32_t pc) const noexcept
+    {
+        const auto index = pc_index(pc);
+        if ((artifact_pcs_[index / 64U].load(std::memory_order_acquire) &
+                (std::uint64_t { 1 } << (index % 64U))) || has_external_native_records())
+            return false;
+        artifacts_.local_counters().misses.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__ANDROID__)
     // One bit per MiB of guest code. A clear bit rules out a RAM template
     // before constructing the key. Evictions can only cause extra probes.
@@ -894,6 +941,7 @@ private:
         JitArtifactKey key, JitArtifactRetention retention) noexcept;
     [[nodiscard]] bool queue_background_prepare_locked(
         const JitArtifactKey& key, JitArtifactRetention retention) const;
+    void refresh_resident_backing_locked() const noexcept;
     void merge_disk_record_locked(
         const JitArtifactKey& key, DiskArtifactRecord record) const;
     [[nodiscard]] bool sync_writer_generation(const std::filesystem::path& path,
@@ -911,7 +959,7 @@ private:
     [[nodiscard]] bool load_coordinated(
         const std::filesystem::path& path) const noexcept;
     [[nodiscard]] AppendResult append_new_artifacts(
-        const std::filesystem::path& path) const noexcept;
+        const std::filesystem::path& path, bool hotset_only) const noexcept;
     [[nodiscard]] bool save_full(
         const std::filesystem::path& path) const noexcept;
     [[nodiscard]] bool save_full(const std::filesystem::path& path,
@@ -985,6 +1033,7 @@ private:
     mutable std::atomic<std::uint64_t> demand_emit_failed_ { };
     mutable std::atomic<bool> portable_artifacts_available_ { };
     std::shared_ptr<JitNativeCache> native_persistent_cache_;
+    bool has_native_pack_records_ {};
     std::filesystem::path native_cache_namespace_;
     mutable std::optional<std::shared_ptr<void>> native_portable_reservation_;
 };

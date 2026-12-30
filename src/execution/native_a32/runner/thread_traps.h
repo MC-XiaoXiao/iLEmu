@@ -14,6 +14,39 @@ static inline __attribute__((always_inline)) uint32_t divide_u32_constant(uint32
     return quotient + (value - quotient * d >= d);
 }
 
+// Compute ceil(1e9 * 2^64 / frequency) once at startup. Long division
+// keeps even the setup code independent of ARM EABI divide helpers.
+struct TickScale { uint32_t whole, high, low; };
+
+static inline struct TickScale tick_scale(uint32_t frequency)
+{
+    uint32_t words[] = { 1000000000U, 0, 0 };
+    uint64_t remainder = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        uint32_t word = words[i];
+        for (unsigned bit = 0; bit < 32; ++bit) {
+            remainder = (remainder << 1) | (word >> 31);
+            word <<= 1;
+            if (remainder >= frequency) {
+                remainder -= frequency;
+                ++word;
+            }
+        }
+        words[i] = word;
+    }
+    const uint64_t fraction = (((uint64_t)words[1] << 32) | words[2]) + (remainder != 0);
+    const struct TickScale scale = { words[0], (uint32_t)(fraction >> 32), (uint32_t)fraction };
+    return scale;
+}
+
+// For ticks < frequency < 2^32 the upward error is < 1/frequency,
+// too small to cross the next integer nanosecond, even at exact ties.
+static inline uint32_t tick_nanoseconds(uint32_t ticks, struct TickScale scale)
+{
+    const uint32_t carry = (uint32_t)(((uint64_t)ticks * scale.low) >> 32);
+    return ticks * scale.whole + (uint32_t)(((uint64_t)ticks * scale.high + carry) >> 32);
+}
+
 // ARMv7 has no 64-bit divide. Compute the high half of ns * floor(2^64 / 1e9)
 // with 32-bit products. This estimate is at most one second short, so the
 // remainder fits in 32 bits even before correction. Both wire ABIs use the

@@ -126,7 +126,8 @@ constexpr unsigned initial_instruction_attempts = 4;
 
 void import_state(CpuThreadState& thread, const IlemuA32State& state)
 {
-    std::ranges::copy(state.regs, thread.registers.begin());
+    static_assert(sizeof(state.regs) == sizeof(thread.registers));
+    std::memcpy(thread.registers.data(), state.regs, sizeof(state.regs));
     thread.cpsr = state.cpsr;
     thread.fpscr = state.fpscr;
     thread.thread_pointer_user_rw = state.thread_pointer_user_rw;
@@ -327,7 +328,7 @@ struct CarrierTurn {
             throw std::runtime_error("native-a32 session was retired");
         if (dispatch && dispatch->same_vm && owner.runner.supports_async_channels()) {
             channel = &owner.runner.acquire_channel(dispatch->slot, dispatch->direct_owner,
-                dispatch->background);
+                dispatch->background, dispatch->entry.view ? &*dispatch->entry.view : nullptr);
             ++owner.active_carriers;
         }
     }
@@ -347,11 +348,8 @@ struct CarrierTurn {
         turn.session.runner.interrupt_channel(*turn.channel);
     }
 
-    auto run(const CpuThreadState& thread, std::uint32_t timeout, native_a32::RunnerClient::Repair& repair)
+    auto run(const CpuThreadState& thread, std::uint32_t timeout)
     {
-        session.runner.flush_restores();
-        if (repair.operation)
-            session.stage_async_grant(repair);
         std::shared_lock running(session.vm_quiesce_mutex_);
         memory.begin_carrier(interrupt, this);
         auto& hook = dispatch->interrupt_callback;
@@ -378,16 +376,13 @@ struct CarrierTurn {
         auto outcome = [&] {
             try {
                 return session.runner.run_async(*channel, thread, timeout, dispatch->background,
-                    dispatch->entry.view ? &*dispatch->entry.view : nullptr,
-                    repair.operation ? &repair : nullptr);
+                    dispatch->entry.view ? &*dispatch->entry.view : nullptr);
             } catch (...) {
                 rejoin();
                 throw;
             }
         }();
         rejoin();
-        if (repair.operation)
-            repair = {};
         if (session.retired)
             throw std::runtime_error("native-a32 sibling failed during execution");
         dispatch->concurrent_slots = std::max<unsigned>(dispatch->concurrent_slots,
@@ -403,21 +398,24 @@ GuestExit run_guest(CpuThreadState& thread,
     const auto& checkpoint, auto timing)
 {
     const auto entry = thread.registers[15];
-    if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
-        return stopped(reason, entry);
-    if (session.requires_assist(entry))
+    if (session.requires_assist(entry)) {
+        if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
+            return stopped(reason, entry);
         return LowAddressTrap { page_base(entry), session.blocked_low_pages_mask() };
+    }
     // A software exclusive window above can itself change the mirrors.
     // Revalidate after its stores, under the same lease, before any RUN.
     const auto refreshed = measure(timing, &NativeTurnTiming::refresh, [&] {
         if (memory.has_running_peer())
             return StopReason::None;
-        return session.refresh(memory, checkpoint);
+        // A clean refresh only reads stamps. Check before the first VM
+        // operation, or at the RUN checkpoint if the entry is ready.
+        return session.refresh(memory, checkpoint, [&] { return checkpoint(allow_setup_overrun); });
     });
     if (refreshed != StopReason::None)
         return stopped(refreshed, entry);
-    auto& repair = session.scratch().repair;
-    auto* pending_repair = turn.channel ? nullptr : &repair;
+    // Async mappings are installed under metadata before releasing the lease.
+    auto* pending_repair = turn.channel ? nullptr : &session.scratch().repair;
     auto* const dispatch = turn.dispatch;
     if (const auto entry_page = session.lookup_page(entry, NativeAccess::Execute);
         !entry_page.permits(NativeAccess::Execute)) {
@@ -431,6 +429,8 @@ GuestExit run_guest(CpuThreadState& thread,
             ? pending_repair : nullptr;
         const auto loaded = measure(timing, &NativeTurnTiming::refresh,
             [&] { return session.load(memory, entry, NativeAccess::Execute, entry_page, fetch_repair); });
+        if (loaded.restored && turn.channel)
+            session.runner.flush_restores();
         if (loaded.fault)
             return memory_fault(entry, NativeAccess::Execute, *loaded.fault);
         if (session.requires_assist(entry))
@@ -440,6 +440,7 @@ GuestExit run_guest(CpuThreadState& thread,
         svc_batch = nullptr;
         calls = nullptr;
     }
+    auto* const kernel_entry = KernelEntryScope::current();
     for (unsigned attempts = 0;;) {
         // Copying mirrors can exhaust the wall deadline before the first guest
         // instruction runs. Its fetch or data pages can then need individual
@@ -461,12 +462,12 @@ GuestExit run_guest(CpuThreadState& thread,
         const auto mapping_epoch = session.mapping_epoch;
         const auto outcome = measure(timing, &NativeTurnTiming::run_ipc, [&] {
             if (turn.channel)
-                return turn.run(thread, timeout_ms, repair.command);
+                return turn.run(thread, timeout_ms);
             if (attempts == 1 && dispatch && !dispatch->peers.empty() && !svc_batch && !calls) {
                 if (auto group = run_peers(session, thread, *dispatch, timeout_ms))
                     return *group;
             }
-            return session.run(thread, timeout_ms, repair,
+            return session.run(thread, timeout_ms, *pending_repair,
                 std::exchange(svc_batch, nullptr), std::exchange(calls, nullptr), checked_at);
         });
         if (dispatch) {
@@ -479,7 +480,7 @@ GuestExit run_guest(CpuThreadState& thread,
         if (turn.channel && session.journal_full() && memory.has_running_peer())
             session.runner.interrupt_all();
         const auto& result = outcome.result;
-        if (auto* kernel_entry = KernelEntryScope::current())
+        if (kernel_entry && (result.unix_calls || result.fast_traps))
             kernel_entry->retire(result.unix_calls, result.fast_traps);
         import_state(thread, result.state);
         if (!outcome.inline_pages.empty())
@@ -579,7 +580,8 @@ GuestExit run_guest(CpuThreadState& thread,
                 continue;
             return low_trap();
         }
-        const bool check_exclusive = access == NativeAccess::Write && result.signal_number == SIGSEGV &&
+        const bool write_guard_fault = access == NativeAccess::Write && result.signal_number == SIGSEGV;
+        const bool check_exclusive = write_guard_fault &&
             thread.registers[15] == result.exception_pc && session.may_store_exclusive(result.exception_pc, thumb);
         const auto permit_write = [&](auto page) {
             if (!page)
@@ -590,7 +592,7 @@ GuestExit run_guest(CpuThreadState& thread,
             return session.permit_write(page, WriteGuard::Writable, pending_repair);
         };
         const auto lookup = session.lookup_page(result.fault_address, access);
-        if (access == NativeAccess::Write && result.signal_number == SIGSEGV) {
+        if (write_guard_fault) {
             if (turn.channel && (check_exclusive || mapping_epoch != session.mapping_epoch) &&
                 lookup.write_granted())
                 continue;
@@ -600,9 +602,11 @@ GuestExit run_guest(CpuThreadState& thread,
             // still promote that same page before the group has parked. The
             // validated journal already covers it, so retry the unretired
             // instruction once with the hardware reservation cleared.
-            const auto promoted = outcome.promoted_pages();
-            if (std::ranges::find(promoted, page_base(result.fault_address)) != promoted.end())
-                continue;
+            if (outcome.dirty_count) {
+                const auto promoted = outcome.promoted_pages();
+                if (std::ranges::find(promoted, page_base(result.fault_address)) != promoted.end())
+                    continue;
+            }
         }
         const bool permitted = lookup.permits(access);
         if (turn.channel && mapping_epoch != session.mapping_epoch &&
@@ -614,6 +618,8 @@ GuestExit run_guest(CpuThreadState& thread,
             // for observe_guarded_exclusive, even before the next RUN.
             const auto loaded = session.load(memory, result.fault_address, access, lookup,
                 check_exclusive ? nullptr : pending_repair);
+            if (loaded.restored && turn.channel)
+                session.runner.flush_restores();
             if (loaded.fault)
                 return memory_fault(result.exception_pc, access, *loaded.fault);
             if (session.requires_assist(result.fault_address)) {
@@ -763,19 +769,17 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
             "native-a32 does not support single-step or control-flow stops");
     constexpr bool timed = !std::is_same_v<Timing, std::nullptr_t>;
     auto assist_deadline = Clock::time_point::max();
-    auto entry_sample = request.sampled_at;
-    const auto checkpoint = [&](bool allow_setup_overrun = false, Clock::time_point* checked_at = nullptr) {
+    const auto checkpoint = [&](bool allow_setup_overrun = false, Clock::time_point* checked_at = nullptr,
+                                Clock::time_point sampled_at = {}) {
         const auto requested = stop_.consume();
         if (requested != StopReason::None)
             return requested;
         if (GuestCooperationScope::requested())
             return StopReason::HostDeadline;
         const auto deadline = std::min(request.deadline, assist_deadline);
-        if (!checked_at && deadline == Clock::time_point::max()) {
-            entry_sample = {};
+        if (!checked_at && deadline == Clock::time_point::max())
             return StopReason::None;
-        }
-        const auto now = entry_sample == Clock::time_point {} ? Clock::now() : std::exchange(entry_sample, {});
+        const auto now = sampled_at == Clock::time_point {} ? Clock::now() : sampled_at;
         if (checked_at)
             *checked_at = now;
         // Give the first instruction a small, finite repair allowance. A
@@ -783,7 +787,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
         return now >= deadline && (!allow_setup_overrun || now - deadline >= native_quantum)
             ? StopReason::HostDeadline : StopReason::None;
     };
-    if (const auto reason = checkpoint(); reason != StopReason::None)
+    if (const auto reason = checkpoint(false, nullptr, request.sampled_at); reason != StopReason::None)
         return stopped(reason, thread.registers[15]);
     if (request.tick_budget == 0)
         return stopped(StopReason::TickBudget, thread.registers[15]);
@@ -833,7 +837,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                 if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
                     return stopped(reason, thread.registers[15]);
             }
-            auto* active = session ? session->a32_session() : nullptr;
+            auto* active = session->a32_session();
             // Most resumptions use the identical spelling. Only parse path
             // components for other spellings (e.g. repeated separators).
             if (!active || (active->path.native() != runner_.native() &&
@@ -842,14 +846,11 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
 
             auto* dispatch = NativeDispatchScope::current();
             CarrierTurn turn(*active, *memory, dispatch);
-            const auto publish = [&] {
-                if constexpr (!timed) {
-                    if (!active->has_dirty_pages())
-                        return;
-                }
-                if (active->retired || memory->has_running_peer())
+            const auto publish = [&](bool final = true) {
+                const bool dirty = active->has_dirty_pages();
+                if ((!dirty && (!timed || !final)) || active->retired || memory->has_running_peer())
                     return;
-                if (active->has_dirty_pages()) {
+                if (dirty) {
                     std::unique_lock stopped(active->vm_quiesce_mutex_);
                     measure(timing, &NativeTurnTiming::publish, [&] { active->publish_writes(*memory); });
                 }
@@ -857,15 +858,15 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                     timing->mirrors = active->mirror_count();
             };
             std::optional<RunnerSession::TurnBuffers> buffers;
-            if (!turn.channel)
+            if (!turn.channel) {
                 buffers.emplace(*active);
-            active->runner.set_thread_slot(dispatch ? dispatch->slot : 0,
-                dispatch && dispatch->background,
-                dispatch && dispatch->entry.view ? &*dispatch->entry.view : nullptr,
-                dispatch && dispatch->wide_placement);
+                active->runner.set_thread_slot(dispatch ? dispatch->slot : 0,
+                    dispatch && dispatch->background,
+                    dispatch && dispatch->entry.view ? &*dispatch->entry.view : nullptr,
+                    dispatch && dispatch->wide_placement);
+            }
             active->probe_image(memory->image_probe_address());
-            if (active->has_dirty_pages())
-                publish();
+            publish(false);
             if (const auto window = active->take_guarded_exclusive_window(
                     *memory, thread, request.guest_thread_incarnation)) {
                 // The stopped helper has no writes pending here. The native
@@ -953,10 +954,11 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
 
             // The canonical state and writes are complete and no native
             // memory lease is held while the regular instruction source runs.
-            if (assist_deadline == Clock::time_point::max())
-                assist_deadline = Clock::now() + native_quantum;
-            if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
+            Clock::time_point before_assist;
+            if (const auto reason = checkpoint(allow_setup_overrun, &before_assist); reason != StopReason::None)
                 return finish(stopped(reason, thread.registers[15]));
+            if (assist_deadline == Clock::time_point::max())
+                assist_deadline = before_assist + native_quantum;
             const auto software_lease = native->acquire_native_software_assist();
             Clock::time_point before_step;
             if (const auto reason = checkpoint(allow_setup_overrun, &before_step); reason != StopReason::None)

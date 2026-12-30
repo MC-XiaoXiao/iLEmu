@@ -112,7 +112,8 @@ public:
         const std::function<void()>& service_host = {});
     [[nodiscard]] bool has_completed_async() const noexcept
     {
-        return completed_count_.load(std::memory_order_acquire) != 0;
+        return completed_mask_.load(std::memory_order_acquire) != 0 ||
+            completed_count_.load(std::memory_order_acquire) != 0;
     }
     void try_collect_completed(std::vector<std::size_t>& completed);
     void interrupt_channel(std::size_t channel);
@@ -148,7 +149,8 @@ public:
 private:
     static void execute_bound(GuestExecutionRequest& request, std::uint64_t* processor_owner) noexcept;
     void submit_request(std::size_t index, GuestExecutionRequest& request, bool async);
-    GuestExecutionRequest* release_channel(std::size_t index, std::size_t* collected_async = nullptr);
+    [[nodiscard]] bool any_completed() const noexcept;
+    GuestExecutionRequest* release_channel(std::size_t index, bool batch = false);
     void collect(std::vector<std::size_t>& completed);
     void publish(GuestExecutionRequest& request,
         execution::GuestCooperationSignal* commit_signal = nullptr,
@@ -163,6 +165,7 @@ private:
     std::unique_ptr<Impl> impl_;
     // Worker completion traffic must not invalidate the host generation
     // polled by every cooperative CPU, or the owner's implementation pointer.
+    alignas(64) std::atomic<std::uint64_t> completed_mask_ { 0 };
     alignas(64) std::atomic<std::size_t> completed_count_ { 0 };
     alignas(64) execution::GuestCooperationSignal host_completions_;
     std::uint64_t polled_completion_generation_ { };

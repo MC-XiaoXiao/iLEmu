@@ -696,7 +696,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
         found->second.description->posix_semaphore)
         return ReturnValue::failure(error::not_supported);
     if (label) {
-        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        const std::shared_lock lock { shared_state_->filesystem_mutex };
         if (const auto status = check_seatbelt_fd_locked(
                 label, "file-read-data", found->second))
             return ReturnValue::failure(status);
@@ -755,7 +755,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
                 fd, cpu.counter_ticks(), cpu.counter_frequency())) {
             status.st_mode = S_IFIFO;
             status.st_size = queue->count;
-            status.st_blksize = queue->event_size;
+            status.st_blksize = static_cast<decltype(status.st_blksize)>(queue->event_size);
             std::array<std::byte, 144> data { };
             encode_stat64(data, status);
             return finish(data);
@@ -783,7 +783,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
                         { .operation = "ipc-posix-shm-read-metadata",
                             .posix_ipc_name = object->name }))
                     return ReturnValue::failure(denied);
-                const std::lock_guard lock { shared_state_->filesystem_mutex };
+                const std::shared_lock lock { shared_state_->filesystem_mutex };
                 status.st_mode = object->mode;
                 status.st_uid = object->owner;
                 status.st_gid = object->group;
@@ -796,7 +796,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
             descriptor = found->second.descriptor();
             host_path = found->second.path;
             if (label) {
-                const std::scoped_lock lock { shared_state_->filesystem_mutex };
+                const std::shared_lock lock { shared_state_->filesystem_mutex };
                 if (const auto denied = check_seatbelt_fd_locked(
                         label, "file-read-metadata", found->second))
                     return ReturnValue::failure(denied);
@@ -818,14 +818,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
         if (host_path.empty())
             return ReturnValue::failure(error::permission_denied);
         if (assumed_thread_ids_.contains(current_thread_slot_)) {
-            const std::scoped_lock lock { shared_state_->filesystem_mutex };
+            const std::shared_lock lock { shared_state_->filesystem_mutex };
             if (const auto search_error = check_assumed_guest_search_locked(*path, follow))
                 return ReturnValue::failure(search_error);
         }
         const auto guest = "/" / host_path.lexically_relative(rootfs_);
         if (const auto device =
                 bsd::hfs_disk::partition(guest.generic_string())) {
-            const std::scoped_lock lock { shared_state_->filesystem_mutex };
+            const std::shared_lock lock { shared_state_->filesystem_mutex };
             const auto& volume =
                 hfs_volumes_.for_mounted_device(device->block_name());
             if (volume.mounted_device == device->block_name())
@@ -852,7 +852,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
             return ReturnValue::failure(guest_error(errno));
         }
         if (label) {
-            const std::scoped_lock lock { shared_state_->filesystem_mutex };
+            const std::shared_lock lock { shared_state_->filesystem_mutex };
             const auto metadata = !disk && !socket_node
                 ? guest_vnode_metadata_locked(host_path, follow) : std::nullopt;
             const auto mode = disk ? bsd::hfs_disk::node_mode
@@ -881,7 +881,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
         auto metadata = hfs_metadata_.query(host_path, follow, false, descriptor);
         if (metadata) {
             {
-                const std::scoped_lock lock { shared_state_->filesystem_mutex };
+                const std::shared_lock lock { shared_state_->filesystem_mutex };
                 const auto& overrides = shared_state_->hfs_metadata_overrides;
                 const auto update = overrides.find(metadata->host_identity);
                 if (update != overrides.end())
@@ -1003,7 +1003,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(
         return { };
     case fcntl_command::get_path: {
         const auto label = seatbelt_label();
-        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        const std::shared_lock lock { shared_state_->filesystem_mutex };
         if (const auto status = check_seatbelt_fd_locked(label, "file-read-metadata", file))
             return ReturnValue::failure(status);
         return memory_.copy_to_user(
@@ -1670,7 +1670,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             const std::string_view name = *type == hfs_type ? "hfs" : "devfs";
             std::memcpy(numeric.data() + 4, name.data(), name.size());
             encode(numeric, 20, *type);
-            const std::lock_guard lock { shared_state_->filesystem_mutex };
+            const std::shared_lock lock { shared_state_->filesystem_mutex };
             const auto count = std::ranges::count(
                 shared_state_->mounts, name, &KernelSharedState::MountEntry::type);
             encode(numeric, 24, static_cast<std::uint32_t>(count));
@@ -2095,9 +2095,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::memorystatus_control(
     {
         const std::lock_guard lock { shared_state_->mach_mutex };
         const auto& processes = shared_state_->processes;
-        required = std::ranges::count_if(processes, [](const auto& entry) {
+        const auto count = std::ranges::count_if(processes, [](const auto& entry) {
             return !entry.second.exited;
-        }) * status::priority_entry_size;
+        });
+        required = static_cast<std::size_t>(count) * status::priority_entry_size;
         if (buffer == 0)
             return { required };
         if (size < required)
@@ -2259,7 +2260,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         if (path->empty())
             return ReturnValue::failure(error::no_entry);
         const auto label = seatbelt_label();
-        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        const std::shared_lock lock { shared_state_->filesystem_mutex };
         const auto host = resolve_guest_path(*path);
         if (host.empty())
             return ReturnValue::failure(error::permission_denied);
@@ -2438,7 +2439,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         if (path->empty())
             return ReturnValue::failure(error::no_entry);
         const auto label = seatbelt_label();
-        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        const std::shared_lock lock { shared_state_->filesystem_mutex };
         const auto resolved = resolve_guest_path(*path, false);
         if (resolved.empty())
             return ReturnValue::failure(error::permission_denied);
@@ -2697,7 +2698,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 242: // fsctl
         return filesystem_control(args);
     case 294:
-        return ReturnValue::failure(shared_region_.check(args[0]));
+        return ReturnValue::failure(static_cast<std::uint32_t>(shared_region_.check(args[0])));
     case 301: // psynch_mutexwait
     case 302: // psynch_mutexdrop
     case 303: // psynch_cvbroad
@@ -2942,11 +2943,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         if (const auto status = check_seatbelt_fd_locked(
                 label, "file-read-data", found->second))
             return ReturnValue::failure(status);
-        return ReturnValue::failure(shared_region_.map(found->second.path,
+        const int error_code = shared_region_.map(found->second.path,
             static_cast<std::uint32_t>(args[1]), args[2],
             static_cast<std::uint32_t>(args[3]), args[4],
             static_cast<std::uint32_t>(args[5]), found->second.descriptor(),
-            found->second.description->verified_code));
+            found->second.description->verified_code);
+        return ReturnValue::failure(static_cast<std::uint32_t>(error_code));
     }
     case darwin::syscall::fileport_makeport:
     case darwin::syscall::fileport_makefd:

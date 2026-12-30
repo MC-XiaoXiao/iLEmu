@@ -60,6 +60,7 @@
 #include "thread/policy.hpp"
 #include "thread/info_server.hpp"
 #include "transport/copyin_cleanup.hpp"
+#include "transport/kernel_reply.hpp"
 #include "transport/message_qos.hpp"
 #include "transport/message_importance.hpp"
 #include "mach/device_mig_ids.hpp"
@@ -141,9 +142,9 @@ namespace {
                     !state.mach_send_possible_armed_destinations.contains(object));
         }
 
-        const auto notification = state.mach_notifications.lower_bound({ object, 0U });
         if (state.task_resume_port_pids.contains(object) ||
-            (notification != state.mach_notifications.end() && notification->first.first == object) ||
+            state.mach_notifications.contains({ object, mach_notify_no_senders }) ||
+            state.mach_notifications.contains({ object, mach_notify_port_destroyed }) ||
             state.mach_dead_name_notifications.contains({ pid, name }) ||
             state.notifications_by_target.contains(object) ||
             state.mach_receive_waiters.first(object) || state.mach_send_waiters.contains(object) ||
@@ -171,51 +172,53 @@ namespace {
             (disposition == darwin::mig_wire::disposition_make_send &&
                 (entry->type & xnu::ipc::type_mask(Right::Receive)));
     }
+
+    void stamp_sender(KernelSharedState::MachMessage& queued, const ProcessContext& process,
+        const KernelSharedState::ProcessRecord* sender)
+    {
+        queued.sender_pid = process.pid;
+        if (sender) {
+            queued.sender_audit_token = sender->audit_token(process.pid);
+        }
+        if (performance_counters().cpu_source_diagnostics_configured()) {
+            queued.host_enqueue_nanoseconds = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+        }
+        queued.sender_uid = process.effective_uid;
+        queued.sender_gid = process.effective_gid;
+    }
 }
 
-bool CompatibilityKernel::try_synchronous_mach_rpc(
-    Cpu& cpu, std::uint32_t trap, bool allow_vm_mutations)
+bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap,
+    bool allow_vm_mutations, std::span<const std::byte> bytes)
 {
     using namespace darwin::mach_message;
-    constexpr auto allowed = option_send | option_receive | option_send_timeout |
-        option_receive_timeout | option_receive_large;
     const auto& r = cpu.registers();
     const bool receiving = (r[1] & option_receive) != 0U;
-    if (!(r[1] & option_send) || (r[1] & ~allowed) ||
-        (!receiving && (r[1] & (option_receive_timeout | option_receive_large))) ||
-        r[2] < darwin::mig_wire::message_header_size || r[2] > 256U || (r[2] % 4U) != 0U ||
-        // A simple status reply plus trailer is 44 bytes. Each server
-        // validates its exact capacity before committing any rights.
-        (receiving && (r[3] < 44U || r[3] > 4096U)) ||
-        !memory_.private_anonymous_range(r[0], r[2]) ||
-        !memory_.accessible(r[0], r[2], MemoryPermission::Read) ||
-        pending_mach_receives_.contains(cpu.processor_id()) ||
-        pending_mach_sends_.contains(cpu.processor_id()) ||
+    const auto reply_name = read_little_word(bytes, 12);
+    if (!reply_name || (receiving && r[4] != reply_name) ||
         (hid_event_system_hle_.has_pending_or_consumer(process_.pid, cpu.processor_id()) &&
             hid_event_system_hle_.pending_event_ready(
                 process_.pid, cpu.processor_id(), shared_state_->clock.now())))
         return false;
     const auto receive_address = trap == 32U && r[8] ? r[8] : r[0];
-    if (receiving && (!memory_.private_anonymous_range(receive_address, r[3]) ||
-        !memory_.accessible(receive_address, r[3], MemoryPermission::Write) ||
-        memory_.has_executable_pages(receive_address, r[3])))
-        return false;
-    std::array<std::byte, 256> storage;
-    const auto bytes = std::span { storage }.first(r[2]);
-    if (!memory_.copy_out(r[0], bytes) || read_little_word(bytes, 16) || !read_little_word(bytes, 12) ||
-        (receiving && r[4] != read_little_word(bytes, 12)))
+    if (receiving && !memory_.writable_private_data_range(receive_address, r[3]))
         return false;
     const auto identifier = read_little_word(bytes, 20);
     const auto bits = read_little_word(bytes, 0);
     const bool inserting = identifier == xnu::mig::mach_port::id(
         xnu::mig::mach_port::Routine::mach_port_insert_right);
     const bool mapping = identifier == mach_vm_support::mach_vm_map_identifier;
-    if (mapping && (!receiving || !allow_vm_mutations || receive_address != r[0]))
+    // The legacy in-place map provider does not format extended trailers.
+    if (mapping && (!receiving || (!allow_vm_mutations && !memory_.owns_exclusive_access()) ||
+            receive_address != r[0] ||
+            (r[1] & 0xff00'0000U)))
         return false;
     if (bits != darwin::mig_wire::message_bits(darwin::mig_wire::disposition_copy_send,
             darwin::mig_wire::disposition_make_send_once, inserting || mapping))
         return false;
-    const auto reply_name = read_little_word(bytes, 12);
     const std::lock_guard lock { shared_state_->mach_mutex };
     std::optional<std::uint32_t> result;
     if (const auto target = resolve_name_with_right(*shared_state_, process_.pid,
@@ -228,7 +231,7 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(
         const bool host_service_query =
             *target == mach_task_identity::initial_host_self_name &&
             host_mig::ServicePorts::handles(identifier);
-        const auto target_port = shared_state_->mach_port_objects.lookup(*target);
+        const auto* target_port = shared_state_->mach_port_objects.find(*target);
         const bool port_query = target_port && target_port->kernel_owned &&
             port_mig::Queries::handles(identifier) &&
             receive_address == r[0] &&
@@ -236,8 +239,8 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(
                 xnu::mig::mach_port::Routine::mach_port_names) &&
             identifier != xnu::mig::mach_port::id(
                 xnu::mig::mach_port::Routine::mach_port_get_set_status);
-        const bool self_task = shared_state_->task_port_pids.contains(*target) &&
-            shared_state_->task_port_pids.at(*target) == process_.pid;
+        const auto task = shared_state_->task_port_pids.find(*target);
+        const bool self_task = task != shared_state_->task_port_pids.end() && task->second == process_.pid;
         const bool self_task_info = self_task && task_mig::Information::handles(identifier) &&
             bytes.size() == 40U && [&] {
                 using namespace darwin::mach::task_info;
@@ -252,17 +255,17 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(
             (vm_mig::Allocation::handles(identifier) ||
                 vm_mig::Deallocation::handles(identifier) ||
                 vm_mig::Protection::handles(identifier));
+        if (!receiving && !clock_query && !host_query && !port_query && !self_task_info)
+            return false;
         const auto reply_destination = resolve_name_with_right(
             *shared_state_, process_.pid, reply_name, xnu::ipc::Right::Receive);
-        if (!reply_destination || !shared_state_->mach_port_objects.contains(*reply_destination) ||
-            shared_state_->mach_receive_waiters.first(*reply_destination))
+        const auto* reply_port = reply_destination ? shared_state_->mach_port_objects.find(*reply_destination) : nullptr;
+        if (!reply_port || shared_state_->mach_receive_waiters.first(*reply_destination))
             return false;
         if (!receiving) {
-            if (!clock_query && !host_query && !port_query && !self_task_info)
-                return false;
             const auto reply = reply_destination;
             if (shared_state_->mach_message_count_locked(*reply) >=
-                    shared_state_->mach_port_objects.lookup(*reply)->queue_limit)
+                    reply_port->queue_limit)
                 return false;
             if (const auto links = shared_state_->mach_port_set_links_by_member.find(*reply);
                 links != shared_state_->mach_port_set_links_by_member.end())
@@ -410,23 +413,36 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(
 
 // Admit only headers whose complete right copyin can be checked before the
 // namespace changes. Keep the Mach lock from lookup through ordinary post.
-bool CompatibilityKernel::try_simple_mach_send(Cpu& cpu)
+bool CompatibilityKernel::try_lane_mach_send(Cpu& cpu, std::uint32_t trap, bool allow_vm_mutations)
 {
     using namespace darwin::mach_message;
     const auto& r = cpu.registers();
     // SEND_NOTIFY only arms on a failed send. Admission below requires
     // queue space under mach_mutex all the way through the post.
     constexpr auto allowed = option_send | option_send_timeout | option_send_override | option_send_notify;
-    if (!(r[1] & option_send) || (r[1] & ~allowed) ||
-        r[2] < darwin::mig_wire::message_header_size || r[2] > 65536 || r[2] % 4 ||
+    const bool simple = !(r[1] & ~allowed);
+    const bool receiving = r[1] & option_receive;
+    const bool rpc = r[2] <= 256U && !(r[1] & ~mach_ipc::rpc_options) &&
+        (receiving ? r[3] >= 44U && r[3] <= 4096U : !(r[1] & (option_receive_timeout | option_receive_large)));
+    if ((!simple && !rpc) || r[2] < darwin::mig_wire::message_header_size || r[2] > 65536 || r[2] % 4 ||
+        pending_mach_receives_.contains(cpu.processor_id()) || pending_mach_sends_.contains(cpu.processor_id()) ||
         !memory_.private_anonymous_range(r[0], r[2]) ||
-        !memory_.accessible(r[0], r[2], MemoryPermission::Read) ||
-        pending_mach_receives_.contains(cpu.processor_id()) ||
-        pending_mach_sends_.contains(cpu.processor_id()))
+        !memory_.accessible(r[0], r[2], MemoryPermission::Read))
         return false;
+    // A synchronous request never needs an owning buffer. Send-only RPCs
+    // and ordinary sends share one snapshot, including on a failed RPC probe.
+    if (!simple) {
+        std::array<std::byte, 256> storage;
+        const auto bytes = std::span { storage }.first(r[2]);
+        return memory_.copy_out(r[0], bytes) && !read_little_word(bytes, 16) &&
+            try_synchronous_mach_rpc(cpu, trap, allow_vm_mutations, bytes);
+    }
     auto bytes = memory_.read_bytes(r[0], r[2]);
     if (!bytes || read_little_word(*bytes, 16))
         return false;
+    const auto reply_name = read_little_word(*bytes, 12);
+    if (reply_name && rpc && try_synchronous_mach_rpc(cpu, trap, allow_vm_mutations, *bytes))
+        return true;
     const auto bits = read_little_word(*bytes, 0);
     const bool copy_send = bits == darwin::mig_wire::disposition_copy_send;
     const bool make_send = bits == darwin::mig_wire::disposition_make_send;
@@ -434,7 +450,7 @@ bool CompatibilityKernel::try_simple_mach_send(Cpu& cpu)
     const bool with_reply = bits == (darwin::mig_wire::disposition_copy_send |
         (darwin::mig_wire::disposition_make_send_once << 8U));
     if ((!copy_send && !make_send && !move_send_once && !with_reply) ||
-        (with_reply ? !read_little_word(*bytes, 12) : read_little_word(*bytes, 12)))
+        with_reply != (reply_name != 0))
         return false;
     const auto id = read_little_word(*bytes, 20);
     // These messages can enter a service or trigger a session observation.
@@ -456,48 +472,45 @@ bool CompatibilityKernel::try_simple_mach_send(Cpu& cpu)
     // need the serial header copyin rules and must not mint another right.
     const auto remote_right = make_send ? xnu::ipc::Right::Receive
         : move_send_once ? xnu::ipc::Right::SendOnce : xnu::ipc::Right::Send;
-    const auto object = resolve_name_with_right(state, process_.pid,
-        remote_name, remote_right);
-    if (!object || state.task_resume_port_pids.contains(*object) ||
-        kernel_clock::Server::identify(*object, id))
+    const auto names = state.mach_namespaces.task_lookup(process_.pid);
+    const auto* entry = names.lookup_ptr(remote_name);
+    if (!entry || !(entry->type & xnu::ipc::type_mask(remote_right)))
         return false;
-    const auto port = state.mach_port_objects.lookup(*object);
+    const auto object = entry->object;
+    if (state.task_resume_port_pids.contains(object) || kernel_clock::Server::identify(object, id))
+        return false;
+    const auto* port = state.mach_port_objects.find(object);
     if (!port || port->kernel_owned || !port->receive_owner ||
-        state.mach_message_count_locked(*object) >= port->queue_limit ||
-        state.mach_receive_waiters.first(*object))
+        state.mach_message_count_locked(object) >= port->queue_limit ||
+        state.preferred_mach_receive_waiter_locked(object))
         return false;
     std::optional<std::uint32_t> reply_object;
     if (with_reply) {
-        reply_object = resolve_name_with_right(state, process_.pid,
-            read_little_word(*bytes, 12), xnu::ipc::Right::Receive);
-        if (!reply_object || state.task_resume_port_pids.contains(*reply_object) ||
-            !state.mach_port_objects.contains(*reply_object))
+        const auto* reply = names.lookup_ptr(reply_name);
+        if (!reply || !(reply->type & xnu::ipc::type_mask(xnu::ipc::Right::Receive)) ||
+            state.task_resume_port_pids.contains(reply->object) || !state.mach_port_objects.contains(reply->object))
             return false;
+        reply_object = reply->object;
     }
     if (move_send_once) {
-        const auto entry = state.mach_namespaces.lookup(process_.pid, remote_name);
-        if (!entry || !entry->user_references[static_cast<std::size_t>(xnu::ipc::Right::SendOnce)] ||
+        if (!entry->user_references[static_cast<std::size_t>(xnu::ipc::Right::SendOnce)] ||
             state.mach_dead_name_notifications.contains({ process_.pid, remote_name }))
             return false;
     }
-    if (const auto links = state.mach_port_set_links_by_member.find(*object);
-        links != state.mach_port_set_links_by_member.end())
-        for (const auto& link : links->second)
-            if (state.mach_receive_waiters.first(link.set_object))
-                return false;
-    if (const auto sender = state.processes.find(process_.pid);
-        sender != state.processes.end() && sender->second.core_animation_remote_abi) {
+    const auto sender = state.processes.find(process_.pid);
+    if (sender != state.processes.end() && sender->second.core_animation_remote_abi) {
         const auto& profile = *sender->second.core_animation_remote_abi;
         if (profile.is_transaction_message(id))
             return false;
         if (profile.render_server_port_rendezvous) {
-            const auto server = state.bootstrap_service_objects.find(
-                std::string { graphics_services_input::render_server_service });
-            if (server != state.bootstrap_service_objects.end() && server->second == *object)
+            static const std::string service { graphics_services_input::render_server_service };
+            const auto server = state.bootstrap_service_objects.find(service);
+            if (server != state.bootstrap_service_objects.end() && server->second == object)
                 return false;
         }
     }
-    const auto receiver = state.processes.find(port->receive_owner);
+    const auto owner = port->receive_owner;
+    const auto receiver = owner == process_.pid ? sender : state.processes.find(owner);
     auto signal = receiver == state.processes.end() ? nullptr : receiver->second.poll_signal.lock();
     const auto msg_header_size = read_little_word(*bytes, 4);
     if (!mach_ipc::normalize_send_header(*bytes, r[2], bits))
@@ -506,16 +519,16 @@ bool CompatibilityKernel::try_simple_mach_send(Cpu& cpu)
             remote_name, xnu::ipc::Right::SendOnce, true))
         return false;
     if (make_send)
-        static_cast<void>(state.mach_port_objects.increment_make_send_count(*object));
+        static_cast<void>(state.mach_port_objects.increment_make_send_count(object));
     if (reply_object)
         state.mach_port_objects.make_send_once(*reply_object);
     KernelSharedState::MachMessage message;
     message.bytes = std::move(*bytes);
-    message.destination = *object;
+    message.destination = object;
     if (move_send_once)
-        message.destination_send_once_object = *object;
+        message.destination_send_once_object = object;
     else
-        message.destination_send_object = *object;
+        message.destination_send_object = object;
     if (reply_object) {
         message.reply_object = *reply_object;
         message.reply_right = xnu::ipc::Right::SendOnce;
@@ -523,10 +536,17 @@ bool CompatibilityKernel::try_simple_mach_send(Cpu& cpu)
     message.qos = mach_transport::copyin_message_qos(state, message, r[1], r[6]);
     mach_transport::copyin_message_importance(state, process_, message, r[1], port);
     if (!move_send_once)
-        ++state.mach_inflight_send_rights[*object];
+        ++state.mach_inflight_send_rights[object];
     // No waiting receiver can appear under this lock. Suppress the scheduler
     // search, but retain sender audit data, queue generations and preposts.
-    post_mach_send(cpu, std::move(message), msg_header_size, false, {}, lock, true);
+    if (output_.enabled("[mach]")) [[unlikely]] {
+        post_mach_send(cpu, std::move(message), msg_header_size, false, {}, lock, true);
+    } else {
+        stamp_sender(message, process_, sender == state.processes.end() ? nullptr : &sender->second);
+        enqueue_user_mach_message_locked(cpu, std::move(message), owner, true);
+        lock.unlock();
+        cpu.registers()[0] = darwin::mach::success;
+    }
     if (signal)
         signal->notify();
     return true;
@@ -598,6 +618,66 @@ void CompatibilityKernel::begin_mach_receive(
     }
     cpu.halt(Dynarmic::HaltReason::UserDefined5);
 }
+std::optional<XnuThreadId> CompatibilityKernel::enqueue_user_mach_message_locked(
+    Cpu& cpu, KernelSharedState::MachMessage&& queued, std::uint32_t remote_owner, bool no_waiter)
+{
+    const auto remote_object = queued.destination;
+    const auto message_qos = queued.qos.override_tier;
+    const auto reply_object = queued.reply_object;
+    try {
+        if (queued.importance) {
+            const auto reply = queued.reply_object
+                ? shared_state_->mach_port_objects.find(*queued.reply_object)
+                : nullptr;
+            if (!queued.reply_object || reply) {
+                shared_state_->queued_mach_dependencies.track(process_.pid,
+                    queued.destination, queued.reply_object.value_or(0U),
+                    process_.execution_policy->importance(),
+                    reply ? reply->importance : nullptr, queued.importance);
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        // A reply-port snapshot is optional host dispatch metadata too.
+    }
+    mach_transport::trace_foreground_message(*shared_state_, output_, queued,
+        process_.pid, cpu.processor_id(), cpu.registers()[1], "send");
+    std::optional<XnuThreadId> receiver;
+    if (no_waiter)
+        shared_state_->queue_mach_message_locked(remote_object, std::move(queued));
+    else
+        receiver = shared_state_->enqueue_mach_message_locked(remote_object, std::move(queued));
+    // Retire only the donation for this reply port after a successful enqueue.
+    if (shared_state_->foreground_ipc_boosts_active.load(
+            std::memory_order_relaxed)) {
+        auto& boosts = shared_state_->foreground_ipc_boosts;
+        std::erase_if(boosts, [&](const auto& boost) {
+            return boost.pid == process_.pid && boost.reply_object == remote_object;
+        });
+        if (boosts.empty())
+            shared_state_->foreground_ipc_boosts_active.store(false, std::memory_order_release);
+    }
+    if (remote_owner != 0U &&
+        remote_owner != process_.pid && reply_object.has_value()) {
+        const bool foreground = message_qos >= XnuQosTier::UserInitiated ||
+            process_.execution_policy->type() == DarwinProcessType::InteractiveDaemon ||
+            shared_state_->foreground_application_attempt_process_id == process_.pid ||
+            process_.execution_policy->visible().value_or(false) ||
+            (shared_state_->active_application_scene &&
+                shared_state_->active_application_scene->process_id == process_.pid);
+        if (foreground ||
+            shared_state_->foreground_ipc_boosts_active.load(std::memory_order_relaxed)) {
+            const auto now = std::chrono::steady_clock::now();
+            // Allow one further server lookup after the direct request.
+            const auto hops = foreground ? 2U :
+                shared_state_->foreground_ipc_boost_hops_locked(process_.pid, now);
+            if (hops > 0U)
+                shared_state_->note_foreground_ipc_boost_locked(remote_owner, hops == 2U,
+                    now + std::chrono::milliseconds { 250 }, now, *reply_object);
+        }
+    }
+    return receiver;
+}
+
 void CompatibilityKernel::post_mach_send(Cpu& cpu,
     KernelSharedState::MachMessage&& queued, std::uint32_t caller_header_size,
     bool kernel_service, std::optional<std::uint32_t> receive_address,
@@ -622,7 +702,6 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
     const auto remote_port = read_little_word(bytes, 8U);
     const auto message_id = read_little_word(bytes, 20U);
     const auto reply_object = queued.reply_object;
-    const auto message_qos = queued.qos.override_tier;
     const auto& ool_payloads = queued.ool_payloads;
     const auto clock_service =
         kernel_clock::Server::identify(remote_object, message_id);
@@ -697,10 +776,9 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
         shared_state_->bootstrap_checked_in_services.insert(
             bootstrap_service_name);
     }
-    if (const auto process = shared_state_->processes.find(process_.pid);
-        process != shared_state_->processes.end() &&
-        process->second.core_animation_remote_abi) {
-        const auto& profile = *process->second.core_animation_remote_abi;
+    const auto sender = shared_state_->processes.find(process_.pid);
+    if (sender != shared_state_->processes.end() && sender->second.core_animation_remote_abi) {
+        const auto& profile = *sender->second.core_animation_remote_abi;
         const auto exact_transaction =
             profile.is_transaction_message(message_id);
         const auto render_server_request = [&] {
@@ -717,20 +795,7 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
                     process_.pid, remote_object, scene_coordinator_.get());
         }
     }
-    queued.destination = remote_object;
-    queued.sender_pid = process_.pid;
-    if (const auto sender = shared_state_->processes.find(process_.pid);
-        sender != shared_state_->processes.end()) {
-        queued.sender_audit_token = sender->second.audit_token(process_.pid);
-    }
-    if (performance_counters().cpu_source_diagnostics_configured()) {
-        queued.host_enqueue_nanoseconds = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count());
-    }
-    queued.sender_uid = process_.effective_uid;
-    queued.sender_gid = process_.effective_gid;
+    stamp_sender(queued, process_, sender == shared_state_->processes.end() ? nullptr : &sender->second);
     using celestial_volume_protocol::Observation;
     const auto observation = celestial_volume_protocol::observation(message_id);
     const auto created = observation == Observation::SourceCreated
@@ -818,56 +883,13 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
             *shared_state_, *clock_service, queued);
         remote_object = destination.value_or(0U);
     } else {
-        try {
-            if (queued.importance) {
-                const auto reply = queued.reply_object
-                    ? shared_state_->mach_port_objects.lookup(*queued.reply_object)
-                    : std::nullopt;
-                if (!queued.reply_object || reply) {
-                    shared_state_->queued_mach_dependencies.track(process_.pid,
-                        queued.destination, queued.reply_object.value_or(0U),
-                        process_.execution_policy->importance(),
-                        reply ? reply->importance : nullptr, queued.importance);
-                }
-            }
-        } catch (const std::bad_alloc&) {
-            // A reply-port snapshot is optional host dispatch metadata too.
-        }
-        mach_transport::trace_foreground_message(*shared_state_, output_, queued,
-            process_.pid, cpu.processor_id(), registers[1], "send");
-        wake_receiver = shared_state_->enqueue_mach_message_locked(
-            remote_object, std::move(queued));
+        if (const auto* port = shared_state_->mach_port_objects.find(remote_object))
+            remote_owner = port->receive_owner;
+        wake_receiver = enqueue_user_mach_message_locked(cpu, std::move(queued), remote_owner, false);
     }
-    if (const auto port = shared_state_->mach_port_objects.lookup(remote_object))
-        remote_owner = port->receive_owner;
-    // Retire only the donation for this reply port after a successful enqueue.
-    if (!kernel_service_handled && shared_state_->foreground_ipc_boosts_active.load(
-            std::memory_order_relaxed)) {
-        auto& boosts = shared_state_->foreground_ipc_boosts;
-        std::erase_if(boosts, [&](const auto& boost) {
-            return boost.pid == process_.pid && boost.reply_object == remote_object;
-        });
-        if (boosts.empty())
-            shared_state_->foreground_ipc_boosts_active.store(false, std::memory_order_release);
-    }
-    if (!kernel_service_handled && remote_owner != 0U &&
-        remote_owner != process_.pid && reply_object.has_value()) {
-        const bool foreground = message_qos >= XnuQosTier::UserInitiated ||
-            process_.execution_policy->type() == DarwinProcessType::InteractiveDaemon ||
-            shared_state_->foreground_application_attempt_process_id == process_.pid ||
-            process_.execution_policy->visible().value_or(false) ||
-            (shared_state_->active_application_scene &&
-                shared_state_->active_application_scene->process_id == process_.pid);
-        if (foreground ||
-            shared_state_->foreground_ipc_boosts_active.load(std::memory_order_relaxed)) {
-            const auto now = std::chrono::steady_clock::now();
-            // Allow one further server lookup after the direct request.
-            const auto hops = foreground ? 2U :
-                shared_state_->foreground_ipc_boost_hops_locked(process_.pid, now);
-            if (hops > 0U)
-                shared_state_->note_foreground_ipc_boost_locked(remote_owner, hops == 2U,
-                    now + std::chrono::milliseconds { 250 }, now, *reply_object);
-        }
+    if (kernel_service_handled) {
+        if (const auto* port = shared_state_->mach_port_objects.find(remote_object))
+            remote_owner = port->receive_owner;
     }
     const bool trace_enqueue = !kernel_service_handled && output_.enabled("[mach]");
     if (trace_enqueue) {

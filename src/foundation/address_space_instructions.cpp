@@ -128,9 +128,20 @@ bool AddressSpace::immutable_domain_contains(std::uint32_t pc) const noexcept
     const auto* guard = immutable_guard();
     if (!guard || guard->revoked.load() || immutable_debug_disabled())
         return false;
-    const auto* page = guard->domain->page(pc);
-    return page && !guard->test(guard->excluded_pages, page->bit) &&
-        !guard->cache.is_globally_excluded(page->bit);
+    const auto& domain = *guard->domain;
+    std::uint32_t bit;
+    if (domain.intervals.size() == 1) {
+        const auto& interval = domain.intervals.front();
+        if (pc < interval.guest_start || pc >= interval.guest_end)
+            return false;
+        bit = interval.bit_for(pc);
+    } else {
+        const auto* page = domain.page(pc);
+        if (!page)
+            return false;
+        bit = page->bit;
+    }
+    return !guard->test(guard->excluded_pages, bit) && !guard->cache.is_globally_excluded(bit);
 }
 
 bool AddressSpace::verify_canonical_immutable_domain()
@@ -203,25 +214,25 @@ bool AddressSpace::verify_canonical_immutable_domain()
             }
             cursor = limit;
         }
-        for (auto it = pages_->pages.lower_bound(interval.guest_start);
-             it != pages_->pages.end() && it->first < interval.guest_end; ++it) {
-            // Overlay and COW writes have already excluded these pages.
-            // The final conflict scan covers inherited/local marks as well.
-            const auto bit = interval.bit_for(it->first);
-            if (guard->test(guard->excluded_pages, bit))
-                continue;
-            const auto& page = it->second;
-            const auto offset = interval.file_offset + (it->first - interval.guest_start);
-            if (!page.backing || !page.file_cached || page.shared_writable ||
-                page.copy_may_observe_shared || page.file_writeback_capable ||
-                page.backing->shared_write_tracking_enabled() || !page.backing->has_immutable_bytes() ||
-                page.backing->bytes().data() != interval.view->range(offset, page_size).data() ||
-                page.instructions) {
-                if (guard->exclude(bit)) {
-                    mutex_.interrupt_all_leases();
-                    return false;
-                }
-            }
+        const auto verified = all_resident_pages_locked(interval.guest_start, interval.guest_end,
+            [&](std::uint32_t address, const Page& page) {
+                // Overlay and COW writes have already excluded these pages.
+                // The final conflict scan covers inherited/local marks as well.
+                const auto bit = interval.bit_for(address);
+                if (guard->test(guard->excluded_pages, bit))
+                    return true;
+                const auto offset = interval.file_offset + (address - interval.guest_start);
+                if (!page.backing || !page.file_cached || page.shared_writable ||
+                    page.copy_may_observe_shared || page.file_writeback_capable ||
+                    page.backing->shared_write_tracking_enabled() || !page.backing->has_immutable_bytes() ||
+                    page.backing->bytes().data() != interval.view->range(offset, page_size).data() ||
+                    page.instructions)
+                    return !guard->exclude(bit);
+                return true;
+            });
+        if (!verified) {
+            mutex_.interrupt_all_leases();
+            return false;
         }
     }
     // Includes inherited exclusions and pages excluded before verification.

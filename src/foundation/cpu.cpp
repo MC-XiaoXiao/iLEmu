@@ -33,6 +33,16 @@
 #include <unordered_set>
 #include <utility>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#if defined(__GNUC__) || defined(__clang__)
+#include <cpuid.h>
+#endif
+#if defined(__linux__)
+#include <cstdio>
+#endif
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wshadow"
@@ -168,6 +178,107 @@ namespace {
     constexpr std::size_t fast_dispatch_entry_bytes =
         sizeof(std::uint64_t) * 2U;
     constexpr std::size_t host_code_page_size = 4096U;
+
+    // Keep timestamps in the counter domain. Only scale differences, so a
+    // long host uptime never costs precision in a short execution sample.
+    [[nodiscard]] double jit_counter_scale() noexcept
+    {
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__GNUC__) || defined(__clang__)
+        unsigned eax, ebx, ecx, edx;
+        if (!__get_cpuid(0x80000007U, &eax, &ebx, &ecx, &edx) || !(edx & (1U << 8U)))
+            return 0; // No invariant TSC.
+#endif
+#if defined(__linux__)
+        // Only trust cross-CPU TSC synchronization when the kernel itself uses TSC.
+        std::array<char, 8> clocksource { };
+        if (auto* file = std::fopen("/sys/devices/system/clocksource/clocksource0/current_clocksource", "r")) {
+            const auto read = std::fread(clocksource.data(), 1, clocksource.size() - 1U, file);
+            std::fclose(file);
+            if (read < 3U || std::memcmp(clocksource.data(), "tsc", 3U) != 0)
+                return 0;
+        } else {
+            return 0;
+        }
+#endif
+        using Clock = std::chrono::steady_clock;
+        // Bracket each clock sample so a preemption between the two
+        // reads cannot silently skew every subsequent execution budget.
+        const auto sample = [](Clock::time_point& time) -> std::uint64_t {
+            for (unsigned i = 0; i < 4U; ++i) {
+                const auto before = __rdtsc();
+                time = Clock::now();
+                const auto span = __rdtsc() - before;
+                if (span <= 1024U)
+                    return before + span / 2U;
+            }
+            return 0;
+        };
+        std::array<double, 3> rates { };
+        for (auto& rate : rates) {
+            Clock::time_point start, end;
+            const auto first = sample(start);
+            std::this_thread::sleep_for(std::chrono::microseconds { 500 });
+            const auto last = sample(end);
+            if (!first || !last || last <= first)
+                return 0;
+            const auto elapsed = std::chrono::duration<double, std::nano>(end - start).count();
+            if (elapsed <= 0.0)
+                return 0;
+            rate = static_cast<double>(last - first) / elapsed;
+            if (rate < 0.1 || rate > 10.0)
+                return 0;
+        }
+        std::sort(rates.begin(), rates.end());
+        return 1.0 / rates[1];
+#elif defined(__aarch64__)
+        std::uint64_t frequency;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+        return frequency ? 1e9 / static_cast<double>(frequency) : 0;
+#else
+        return 0;
+#endif
+    }
+
+    const double jit_ns_per_tick = jit_counter_scale();
+
+    [[nodiscard]] inline std::uint64_t jit_now() noexcept
+    {
+#if defined(__x86_64__) || defined(_M_X64)
+        if (jit_ns_per_tick != 0.0) {
+            // A worker migrating between cores must never gain slice time.
+            static thread_local std::uint64_t last;
+            last = std::max<std::uint64_t>(last, __rdtsc());
+            return last;
+        }
+#elif defined(__aarch64__)
+        if (jit_ns_per_tick != 0.0) {
+            std::uint64_t ticks;
+            asm volatile("isb; mrs %0, cntvct_el0" : "=r"(ticks) :: "memory");
+            return ticks;
+        }
+#endif
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+    [[nodiscard]] inline std::chrono::nanoseconds jit_elapsed_since(std::uint64_t start) noexcept
+    {
+        const auto now = jit_now();
+        if (jit_ns_per_tick == 0.0)
+            return std::chrono::nanoseconds { now >= start ? static_cast<std::int64_t>(now - start) : 0 };
+#if defined(__aarch64__)
+        const auto delta = (now - start) & ((UINT64_C(1) << 56U) - 1U);
+#else
+        const auto delta = now >= start ? now - start : 0U;
+#endif
+        const auto scaled = static_cast<double>(delta) * jit_ns_per_tick;
+        constexpr double limit = static_cast<double>(std::numeric_limits<std::int64_t>::max() - 1024);
+        return std::chrono::nanoseconds {
+            scaled >= limit ? std::numeric_limits<std::int64_t>::max() : static_cast<std::int64_t>(scaled)
+        };
+    }
+
     constexpr auto default_host_cooperative_slice_budget =
         std::chrono::milliseconds { 2 };
     constexpr std::uint32_t host_yield_initial_check_interval = 32U;
@@ -1024,6 +1135,8 @@ public:
 #endif
         }
 #endif
+        if (artifact_store_->reject_absent_pc(static_cast<std::uint32_t>(location_descriptor)))
+            return miss();
         try {
             const auto* key = native_artifact_key(location_descriptor);
             if (!key)
@@ -1738,10 +1851,14 @@ public:
             if (const auto value = immutable_code_page_->read32(memory_, address))
                 return value;
             native_page_key_valid_ = false;
-            immutable_code_page_.reset();
         }
-        // Pinned immutable reads cannot fault or record VM events. Switch the
-        // observation scope only when the checked path may make a page resident.
+        // A successful pin already proves residency. Only the checked
+        // fallback needs the pager's page walk and VM observation scope.
+        immutable_code_page_ = memory_.pin_immutable_executable_page(address, false, memory_context_);
+        if (immutable_code_page_) {
+            if (const auto value = immutable_code_page_->read32(memory_, address))
+                return value;
+        }
         const TaskVmEvents::Scope observation { nullptr };
         if (!prepare_file_access(address, 4, MemoryPermission::Execute)) {
             // A missing code word translates to a NoExecuteFault block. Fence
@@ -1754,11 +1871,6 @@ public:
                     owner_->invalidate_cache_range(address - overlap, 4U + overlap);
             }
             return std::nullopt;
-        }
-        immutable_code_page_ = memory_.pin_immutable_executable_page(address);
-        if (immutable_code_page_) {
-            if (const auto value = immutable_code_page_->read32(memory_, address))
-                return value;
         }
         return memory_.read32(address, MemoryPermission::Execute);
     }
@@ -2095,8 +2207,8 @@ public:
         std::chrono::nanoseconds host_slice_budget =
             default_host_cooperative_slice_budget)
     {
-        native_page_key_valid_ = false;
-        immutable_code_page_.reset();
+        // A slice boundary doesn't revoke a pin. Reads and key reuse check
+        // the live generation and shared-write tracking on every access.
         ticks_remaining_ = ticks;
         consumed_ = 0;
         translated_code_ = false;
@@ -2113,11 +2225,10 @@ public:
         host_yield_checks_ = 0;
         host_yield_check_interval_ = host_yield_initial_check_interval;
         host_yield_tick_budget_ = host_yield_initial_tick_budget;
-        host_slice_deadline_ = cooperative_execution_
-                                   ? std::chrono::steady_clock::now() +
-                                         std::max(host_slice_budget,
-                                             std::chrono::nanoseconds::zero())
-                                   : std::chrono::steady_clock::time_point { };
+        if (cooperative_execution_) {
+            host_slice_started_ = jit_now();
+            host_slice_budget_ = host_slice_budget;
+        }
     }
 
     [[nodiscard]] bool can_resume_after_memory_pause(
@@ -2125,6 +2236,8 @@ public:
     {
         return svc_calls_ == 0U && !host_yield_requested_ && consumed_ < ticks;
     }
+
+    [[nodiscard]] std::uint64_t ticks_consumed() const noexcept { return consumed_; }
 
     CpuRunResult result(Dynarmic::HaltReason reason) const
     {
@@ -2363,21 +2476,20 @@ private:
             host_yield_max_tick_budget, host_yield_tick_accumulator_ + ticks);
         const auto probe_count = ++host_yield_probe_count_;
         if (!force_clock_check && probe_count < host_yield_check_interval_ &&
-            host_yield_tick_accumulator_ < host_yield_tick_budget_) {
+            host_yield_tick_accumulator_ < host_yield_tick_budget_ &&
+            !execution::GuestCooperationScope::requested(std::memory_order_relaxed)) {
             return;
         }
         host_yield_probe_count_ = 0;
         host_yield_tick_accumulator_ = 0;
         ++host_yield_checks_;
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= host_slice_deadline_ || execution::GuestCooperationScope::requested()) {
+        const auto elapsed = jit_elapsed_since(host_slice_started_);
+        if (elapsed >= host_slice_budget_ || execution::GuestCooperationScope::requested()) {
             request_host_yield();
             return;
         }
 
-        const auto remaining =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                host_slice_deadline_ - now);
+        const auto remaining = host_slice_budget_ - elapsed;
         if (remaining <= host_yield_urgent_window) {
             host_yield_check_interval_ = host_yield_min_check_interval;
             host_yield_tick_budget_ = host_yield_min_tick_budget;
@@ -2411,13 +2523,11 @@ private:
         if ((pin_on_lookup || residency == ExecutableBackingResidency::Resident) && size != 0 &&
             size <= AddressSpace::page_size &&
             address % AddressSpace::page_size <= AddressSpace::page_size - size) {
-            auto page = memory_.pin_immutable_executable_page(address, true);
-            if (page) {
-                if (const auto identity = page->backing_identity(memory_, address, size)) {
-                    native_page_key_valid_ = false;
-                    immutable_code_page_ = std::move(page);
-                    return identity;
-                }
+            auto page = memory_.pin_immutable_executable_page(address, true, memory_context_);
+            if (page && page->identity && page->covers_identity(memory_, address, size)) {
+                native_page_key_valid_ = false;
+                immutable_code_page_ = std::move(page);
+                return immutable_code_page_->identity;
             }
         }
         return memory_.executable_backing_identity(address, size, residency);
@@ -2741,7 +2851,8 @@ private:
     std::uint64_t host_yield_tick_budget_ { };
     std::uint64_t host_yield_checks_ { };
     bool translated_code_ { };
-    std::chrono::steady_clock::time_point host_slice_deadline_ { };
+    std::uint64_t host_slice_started_ { };
+    std::chrono::nanoseconds host_slice_budget_ { };
     bool record_translation_profile_ { };
     std::atomic<bool> translation_recorder_allocated_ { };
     std::unique_ptr<JitTranslationProfileRecorder> translation_recorder_;
@@ -2982,6 +3093,7 @@ public:
             static_cast<std::uint32_t>(execution_slot_),
             single_step ? 1U : ticks };
         const std::unique_lock lock { execution_mutex_ };
+        host_checkpoint_requested_ = false;
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
         callbacks_->single_stepping = single_step;
         // dyld can install its first shared region long after this executor
@@ -3054,22 +3166,22 @@ public:
                     executor.jit_->HaltExecution(Dynarmic::HaltReason::UserDefined2);
                 }, this);
             memory_execution_scope_active_ = parallel_access.has_value();
-            const auto jit_started = std::chrono::steady_clock::now();
+            const auto jit_started = jit_now();
             Dynarmic::HaltReason reason { };
             bool memory_pause_seen { };
             for (JitCallbacks::MemoryScope memory_scope { *callbacks_ };;) {
                 memory_yield_requested_.store(false, std::memory_order_relaxed);
                 reason = single_step ? jit_->Step() : jit_->Run();
                 service_pending_local_clear();
-                if (!memory_yield_requested_.load(std::memory_order_relaxed) ||
+                if (host_checkpoint_requested_ ||
+                    !memory_yield_requested_.load(std::memory_order_relaxed) ||
                     reason != Dynarmic::HaltReason::UserDefined2 ||
                     !callbacks_->can_resume_after_memory_pause(native_ticks) ||
                     guest_preemption_requested_ ||
                     cpu.requested_halt_reason_ != Dynarmic::HaltReason { } ||
                     execution_context_->cache_invalidation_epoch() !=
                         observed_invalidation_epoch_ ||
-                    std::chrono::steady_clock::now() - jit_started >=
-                        effective_host_slice_budget)
+                    jit_elapsed_since(jit_started) >= effective_host_slice_budget)
                     break;
                 // The native boundary has released the lease. Resume the
                 // saved PC after pending writers publish their changes, within
@@ -3080,9 +3192,7 @@ public:
             }
             parallel_access.reset();
             memory_execution_scope_active_ = false;
-            const auto jit_elapsed =
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - jit_started);
+            const auto jit_elapsed = jit_elapsed_since(jit_started);
             if (portable_demand_provider_enabled)
                 set_portable_demand_provider(false);
             diagnostics.checkpoint(PerfLatencyKind::CpuRunExecute);
@@ -3096,6 +3206,7 @@ public:
             result.host_execution_ns = static_cast<std::uint64_t>(
                 std::max<std::int64_t>(0, jit_elapsed.count()));
             result.host_yielded = result.host_yielded ||
+                (host_checkpoint_requested_ && !guest_preemption_requested_) ||
                 memory_yield_requested_.load(std::memory_order_relaxed);
             const bool native_budget_exhausted =
                 native_ticks != 0U && native_ticks < ticks &&
@@ -3316,9 +3427,20 @@ public:
         halt(Dynarmic::HaltReason::UserDefined2);
     }
 
+    void request_host_checkpoint() noexcept
+    {
+        host_checkpoint_requested_ = true;
+        halt(Dynarmic::HaltReason::UserDefined2);
+    }
+
     [[nodiscard]] bool guest_preemption_requested() const noexcept
     {
         return guest_preemption_requested_;
+    }
+
+    [[nodiscard]] std::uint64_t ticks_consumed() const noexcept
+    {
+        return callbacks_->ticks_consumed();
     }
 
     void raise_memory_fault(
@@ -4338,6 +4460,7 @@ private:
     bool immutable_binding_rejected_{};
 #endif
     bool memory_execution_scope_active_ { };
+    bool host_checkpoint_requested_ { };
     std::atomic<bool> memory_yield_requested_ { };
     std::size_t code_cache_size_ { 64U * 1024U * 1024U };
     bool recorded_shared_memory_ { };
@@ -4636,14 +4759,13 @@ public:
         bool cooperative, std::chrono::nanoseconds host_budget)
     {
         const std::lock_guard slot_lock{*tiered_run_mutexes_[slot]};
-        const auto started = std::chrono::steady_clock::now();
+        const auto started = cooperative ? jit_now() : 0U;
         auto& native = executor(slot);
         CpuRunResult total;
         while (total.ticks_consumed < ticks) {
             auto budget = host_budget;
             if (cooperative) {
-                budget -= std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - started);
+                budget -= jit_elapsed_since(started);
                 if (budget <= std::chrono::nanoseconds::zero()) {
                     total.host_yielded = true;
                     break;
@@ -4754,7 +4876,7 @@ public:
         bool cooperative, std::chrono::nanoseconds host_budget)
     {
         const std::lock_guard slot_lock{*tiered_run_mutexes_[slot]};
-        const auto started = std::chrono::steady_clock::now();
+        const auto started = cooperative ? jit_now() : 0U;
         auto& native = executor(slot);
         auto& interpreter = *tiered_executors_[slot];
         CpuRunResult total;
@@ -4762,7 +4884,7 @@ public:
         while (total.ticks_consumed < ticks) {
             auto budget = host_budget;
             if (cooperative) {
-                budget -= std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-started);
+                budget -= jit_elapsed_since(started);
                 if (budget <= std::chrono::nanoseconds::zero()) {
                     total.host_yielded = true;
                     break;
@@ -6726,6 +6848,13 @@ void Cpu::request_host_checkpoint() noexcept
 {
     if (active_independent_executor_)
         active_independent_executor_->request_host_checkpoint();
+    if (active_executor_)
+        active_executor_->request_host_checkpoint();
+}
+
+std::uint64_t Cpu::active_ticks_consumed() const noexcept
+{
+    return active_executor_ ? active_executor_->ticks_consumed() : 0U;
 }
 
 Dynarmic::HaltReason Cpu::consume_requested_halt_reason()

@@ -118,7 +118,8 @@ public:
         const auto count = mach_support::read_little_word(bytes, 36U);
         const auto output_count = gets_state(id) && size == 40U
             ? darwin::arm_thread::reply_word_count(flavor, count) : 0U;
-        const auto reply_size = output_count ? 48U + 4U * output_count : 44U;
+        const auto reply_size = mach_ipc::rpc_reply_size(state, registers,
+            output_count ? 40U + 4U * output_count : 36U);
         // Preflight before any update: falling back must not apply it twice.
         if (registers[3] < reply_size ||
             !memory.accessible(receive_address, reply_size, MemoryPermission::Write))
@@ -127,7 +128,7 @@ public:
         const auto result = evaluate_locked(cpu, state, process,
             destination->task_object, id, bytes, query, update, lock, owner);
         return mach_ipc::copyout_kernel_reply_locked<payload_words>(memory, state,
-            receive_address, reply_name, destination->reply_object, id, result.payload());
+            receive_address, registers, destination->reply_object, id, result.payload());
     }
 
 private:

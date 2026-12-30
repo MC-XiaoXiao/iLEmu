@@ -170,18 +170,6 @@ struct JitSliceAccounting {
             activate(slice);
     }
 
-    // A remote commit may already have retired this reservation. Never
-    // dispatch a replacement thread that reused the same guest slot.
-    [[nodiscard]] bool resolve_async(const XnuScheduledSlice& slice,
-        const GuestExecutionRequest& request) const
-    {
-        if (request.skipped_before_entry) {
-            static_cast<void>(scheduler.cancel_reserved_slice(slice));
-            return false;
-        }
-        return scheduler.activate_reserved_slice(slice);
-    }
-
     [[nodiscard]] bool commit_entry(const XnuScheduledSlice& slice,
         const GuestExecutionRequest& request, const GuestExecutionPolicy::Budget& budget,
         std::size_t lanes) const

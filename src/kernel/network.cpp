@@ -49,12 +49,6 @@ namespace {
     constexpr std::uint32_t einval = 22;
     constexpr std::uint32_t enotconn = 57;
 
-    // Most descriptor kinds have no instances in a given task.
-    auto find_descriptor(auto& table, std::uint32_t fd)
-    {
-        return table.empty() ? table.end() : table.find(fd);
-    }
-
     bool device_requires_host_poll(
         std::string_view kind, bool indexed)
     {
@@ -65,6 +59,21 @@ namespace {
             kind == CompassDevice::descriptor_kind ||
             (kind == bsd::offline_serial_device::descriptor_kind &&
                 !indexed);
+    }
+
+    auto find_socket_entry(const auto& table, std::uint32_t fd, std::size_t& offset)
+    {
+        if (table.size() <= 1)
+            return !table.empty() && table.begin()->first == fd ? table.begin() : table.end();
+        if (offset < table.size()) {
+            const auto cached = table.nth(offset);
+            if (cached->first == fd)
+                return cached;
+        }
+        const auto entry = table.find(fd);
+        if (entry != table.end())
+            offset = table.index_of(entry);
+        return entry;
     }
 
     template <typename Predicate>
@@ -1401,15 +1410,20 @@ const SocketPairEndpoint::ReadObservation& CompatibilityKernel::observe_pair_rea
     const KernelSharedState::UnixListener* listener) const
 {
     auto& observation = endpoint.observed_read;
+    const auto& description = *endpoint.description;
+    const auto& lifetime = *description.lifetime;
     // Backlog and SOF_DEFUNCT have independent producers. Sample backlog
     // and receive state under the same lock, without caching either.
-    const auto generation = listener || defunct ? 0U :
-        endpoint.description->lifetime->readiness_generation.load(std::memory_order_acquire);
-    if (generation && generation == observation.pair_generation)
-        return observation;
+    std::uint64_t generation = 0;
+    if (!listener && !defunct) {
+        generation = lifetime.readiness_generation.load(std::memory_order_acquire);
+        if (generation == observation.pair_generation)
+            return observation;
+    }
     std::lock_guard lock { shared_state_->socket_mutex };
-    const auto& queue = endpoint.receive_queue();
-    const bool eof = defunct || !endpoint.local_read_open() || !endpoint.peer_write_open();
+    const auto& queue = *description.receive_queue;
+    const bool eof = defunct || !lifetime.read_open[endpoint.side].load(std::memory_order_acquire) ||
+        !lifetime.write_open[1U - endpoint.side].load(std::memory_order_acquire);
     // Cache the pre-probe stamp. A final close can race the socket lock.
     // The stamp invalidates both directions, but EV_CLEAR observes only
     // this receive tail and EOF, including after a same-size drain/refill.
@@ -1419,13 +1433,20 @@ const SocketPairEndpoint::ReadObservation& CompatibilityKernel::observe_pair_rea
 }
 
 bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
-    std::uint64_t* read_generation, bool listening, std::uint32_t* available) const
+    std::uint64_t* read_generation, bool listening, std::uint32_t* available,
+    const HostSocket** host_socket, const KqueueReadPath* path) const
 {
     // Only kevent requests a byte count. It already sampled listener
     // shutdown and handled terminal accept backlogs before reaching here.
-    const auto defunct = [&] { return !(listening && available) && socket_defunct(fd); };
-    if (const auto pair = find_descriptor(socket_pair_endpoints_, fd);
-        pair != socket_pair_endpoints_.end() && pair->second.description) {
+    auto& lookup = socket_lookups_[fd % socket_lookups_.size()];
+    const auto defunct = [&] {
+        if (listening && available)
+            return false;
+        const auto options = find_socket_entry(socket_options_, fd, lookup.options);
+        return options != socket_options_.end() && options->second->defunct();
+    };
+    if (const auto pair = find_socket_entry(socket_pair_endpoints_, fd, lookup.pair);
+        pair != socket_pair_endpoints_.end()) {
         const auto listener = listening ? find_descriptor(unix_listener_states_, fd)
                                         : unix_listener_states_.end();
         const auto& observation = observe_pair_read(pair->second, defunct(),
@@ -1436,6 +1457,16 @@ bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
             *available = observation.bytes;
         return observation.readable;
     }
+    // Internet sockets own their receive state. Resolve them before the
+    // unrelated device tables and retain the socket for kevent copyout.
+    if (const auto host = find_descriptor(host_sockets_, fd); host != host_sockets_.end()) {
+        if (host_socket)
+            *host_socket = host->second.get();
+        return host->second->readable() || defunct();
+    }
+    if (const auto udp = find_descriptor(virtual_udp_sockets_, fd);
+        udp != virtual_udp_sockets_.end())
+        return udp->second->readable(read_generation) || defunct();
     if (!file_descriptors_.empty() && file_descriptors_.contains(fd))
         return true;
     if (const auto control = find_descriptor(kernel_control_endpoints_, fd);
@@ -1489,13 +1520,6 @@ bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
         shared_state_->offline_serial->pending_bytes() != 0) {
         return true;
     }
-    // These backends own the descriptor's complete receive state. A negative
-    // result cannot become ready through a different descriptor kind below.
-    if (const auto host = find_descriptor(host_sockets_, fd); host != host_sockets_.end())
-        return host->second->readable() || defunct();
-    if (const auto udp = find_descriptor(virtual_udp_sockets_, fd);
-        udp != virtual_udp_sockets_.end())
-        return udp->second->readable(read_generation) || defunct();
     // Receive shutdown/error remains readable even after SO_ERROR is cleared.
     if (defunct())
         return true;
@@ -1531,24 +1555,35 @@ bool CompatibilityKernel::descriptor_backend_readable(std::uint32_t fd,
         *read_generation = queue->second.front().timer->deadline().value_or(0U);
     // The zero-capacity probe shares kevent's filter and EV_CLEAR rules. It
     // updates readiness observations without copying out or consuming events.
-    return kernel.collect_ready_kevents(0, queue, 0, 0) == 1U;
+    // Skip back edges only. A sibling may still observe a distinct ready
+    // knote on a shared child. The active path borrows the callers' frames.
+    for (auto* active = path; active; active = active->parent)
+        if (active->fd == fd)
+            return false;
+    return kernel.collect_ready_kevents(0, queue, 0, 0, darwin::kqueue::WireFormat::Legacy32,
+        false, nullptr, nullptr, std::nullopt, nullptr, path) == 1U;
 }
 
-bool CompatibilityKernel::descriptor_writable(std::uint32_t fd, const SocketPairEndpoint** pair) const
+bool CompatibilityKernel::descriptor_writable(std::uint32_t fd,
+    const SocketPairEndpoint** pair, const HostSocket** host_socket) const
 {
     if (!network_policy_descriptors_.empty() && network_policy_descriptors_.contains(fd))
         return false;
-    if (const auto endpoint = find_descriptor(socket_pair_endpoints_, fd);
+    if (const auto endpoint = find_socket_entry(socket_pair_endpoints_, fd,
+            socket_lookups_[fd % socket_lookups_.size()].pair);
         endpoint != socket_pair_endpoints_.end()) {
         if (pair)
             *pair = &endpoint->second;
         return true;
     }
-    if (fd == 1 || fd == 2 || (!file_descriptors_.empty() && file_descriptors_.contains(fd)))
-        return true;
+    const bool standard_output = fd == 1 || fd == 2;
     if (const auto host = find_descriptor(host_sockets_, fd); host != host_sockets_.end()) {
-        return host->second->writable();
+        if (host_socket)
+            *host_socket = host->second.get();
+        return standard_output || host->second->writable();
     }
+    if (standard_output || (!file_descriptors_.empty() && file_descriptors_.contains(fd)))
+        return true;
     if (const auto udp = find_descriptor(virtual_udp_sockets_, fd);
         udp != virtual_udp_sockets_.end()) {
         return udp->second->writable();
@@ -1576,6 +1611,8 @@ CompatibilityKernel::descriptor_host_probe_deadline_locked(
 {
     using Clock = std::chrono::steady_clock;
     auto deadline = Clock::time_point::max();
+    if ((!want_read && !want_write) || (virtual_descriptors_.empty() && duplicated_descriptors_.empty()))
+        return deadline;
     bool periodic_scheduled = false;
     const auto periodic = [&] {
         // Subsequent periodic sources cannot move this deadline earlier.
@@ -1584,8 +1621,6 @@ CompatibilityKernel::descriptor_host_probe_deadline_locked(
             periodic_scheduled = true;
         }
     };
-    if (!want_read && !want_write)
-        return deadline;
     const auto probe_leaf = [&](std::uint32_t current, bool read) {
         const auto kind = find_descriptor(virtual_descriptors_, current);
         if (kind == virtual_descriptors_.end())
@@ -1686,15 +1721,15 @@ bool CompatibilityKernel::descriptor_requires_host_poll(std::uint32_t fd) const
     // Most pending waits refer to leaf descriptors. Avoid allocating a cycle
     // guard for those immutable terminal cases; recursive traversal handles
     // dup chains and kqueues with active read/write knotes.
-    if (!duplicated_descriptors_.contains(fd)) {
+    if (duplicated_descriptors_.empty() || !duplicated_descriptors_.contains(fd)) {
         // In-memory UDP, BPF and Wi-Fi events publish the shared I/O
         // generation. Delayed Wi-Fi completions use the guest timer queue.
-        if (const auto kind = virtual_descriptors_.find(fd);
+        if (const auto kind = find_descriptor(virtual_descriptors_, fd);
             kind != virtual_descriptors_.end() &&
             device_requires_host_poll(kind->second, poll_gate_.attached())) {
             return true;
         }
-        const auto queue = kqueues_.find(fd);
+        const auto queue = find_descriptor(kqueues_, fd);
         if (queue == kqueues_.end())
             return false;
         DescriptorPollVisited visited;
@@ -1714,10 +1749,11 @@ bool CompatibilityKernel::descriptor_requires_host_poll(std::uint32_t fd) const
 bool CompatibilityKernel::descriptor_requires_host_poll(std::uint32_t fd,
     DescriptorPollVisited& visited) const
 {
-    const auto duplicate = duplicated_descriptors_.find(fd);
-    const auto queue = kqueues_.find(fd);
+    const auto duplicate = find_descriptor(duplicated_descriptors_, fd);
+    const auto queue = duplicate == duplicated_descriptors_.end()
+        ? find_descriptor(kqueues_, fd) : kqueues_.end();
     if (duplicate == duplicated_descriptors_.end()) {
-        if (const auto kind = virtual_descriptors_.find(fd);
+        if (const auto kind = find_descriptor(virtual_descriptors_, fd);
             kind != virtual_descriptors_.end() &&
             device_requires_host_poll(kind->second, poll_gate_.attached())) {
             return true;
@@ -1768,7 +1804,7 @@ std::uint16_t CompatibilityKernel::descriptor_poll_revents(
         return darwin::poll::invalid;
 
     std::uint16_t revents = 0;
-    if (const auto socket = host_sockets_.find(descriptor); socket != host_sockets_.end()) {
+    if (const auto socket = find_descriptor(host_sockets_, descriptor); socket != host_sockets_.end()) {
         const auto ready = socket->second->readiness();
         if ((ready & SocketDisconnected) ||
             ((ready & SocketReadClosed) &&
@@ -1786,7 +1822,7 @@ std::uint16_t CompatibilityKernel::descriptor_poll_revents(
         revents |= events & readable_events;
     if ((events & writable_events) != 0 && descriptor_writable(descriptor))
         revents |= events & writable_events;
-    if (const auto kind = virtual_descriptors_.find(descriptor);
+    if (const auto kind = find_descriptor(virtual_descriptors_, descriptor);
         kind != virtual_descriptors_.end() &&
         kind->second == bsd::baseband_device::descriptor_kind) {
         if (const auto endpoint = baseband_open_description(descriptor)) {
@@ -1808,9 +1844,9 @@ bool CompatibilityKernel::kevent_mach_poll_required(std::uint32_t queue_fd,
     if (!poll_gate_.attached())
         visited.emplace();
     const auto required = [&](auto&& self, std::uint32_t fd, bool untracked) -> bool {
-        const auto queue = kqueues_.find(fd);
+        const auto queue = find_descriptor(kqueues_, fd);
         const auto duplicate = queue == kqueues_.end()
-            ? duplicated_descriptors_.find(fd) : duplicated_descriptors_.end();
+            ? find_descriptor(duplicated_descriptors_, fd) : duplicated_descriptors_.end();
         if (queue == kqueues_.end()) {
             // Missing roots need a real delivery (EBADF). Ordinary child
             // descriptors have no Mach dependency unless they are aliases.
@@ -1861,6 +1897,8 @@ bool CompatibilityKernel::kevent_mach_poll_required(std::uint32_t queue_fd,
                 registration.filter != darwin::kqueue::filter_write)
                 continue;
             const auto child = static_cast<std::uint32_t>(registration.ident);
+            if (child != queue_fd && kqueues_.size() == 1 && duplicated_descriptors_.empty())
+                continue;
             if (child == queue_fd || self(self, child,
                     untracked || registration.filter != darwin::kqueue::filter_read ||
                         registration.deferred_delete ||
@@ -2056,11 +2094,31 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
     std::uint32_t event_count, darwin::kqueue::WireFormat format,
     bool waking_blocked_receiver, WorkqueueQosProbe* qos_probe,
     KeventDataBuffer* data_buffer,
-    std::optional<std::uint32_t> required_qos_bucket)
+    std::optional<std::uint32_t> required_qos_bucket,
+    std::optional<std::uint64_t>* guest_time, const KqueueReadPath* parent)
 {
     if (queue == kqueues_.end())
         return std::nullopt;
+    if (queue->second.empty())
+        return 0U;
     const auto queue_fd = queue->first;
+    // Cache only complete negative scans of ordinary queues. Descriptor
+    // backends, EV_CLEAR resets and workqueue QoS need their own live probes.
+    auto& empty = empty_kqueues_[queue_fd % empty_kqueues_.size()];
+    bool cacheable = queue_fd != darwin::kqueue::workqueue_descriptor && !qos_probe && !required_qos_bucket;
+    EmptyKqueue observed;
+    if (cacheable) {
+        observed.entries = queue->second.data();
+        observed.count = queue->second.size();
+        observed.generation = queue_deadline_generation_;
+        observed.mach = shared_state_->mach_queue_generation_snapshot();
+        observed.process = shared_state_->io_generations->process.load(std::memory_order_acquire);
+        if (empty.generation == observed.generation && empty.entries == observed.entries &&
+            empty.count == observed.count && empty.mach == observed.mach && empty.process == observed.process &&
+            (!empty.timer || shared_state_->clock.now() < *empty.timer))
+            return 0U;
+        empty.generation = 0;
+    }
     bool mutated = false;
     const auto mark_workqueue_mutated = [&] {
         if (!mutated && queue_fd == darwin::kqueue::workqueue_descriptor) {
@@ -2072,7 +2130,8 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
     const KeventWireFormat wire { format };
     std::uint32_t written = 0;
     std::size_t port_index = 0, candidate_index = 0;
-    std::optional<std::uint64_t> sampled_guest_time;
+    std::optional<std::uint64_t> local_time;
+    auto& sampled_guest_time = guest_time ? *guest_time : local_time;
     std::unique_lock mach_lock { shared_state_->mach_mutex, std::defer_lock };
     MachKeventSnapshot snapshot {};
     const auto probe = [&](const KeventRegistration& knote, MachMessageQos* qos) -> std::optional<std::uint32_t> {
@@ -2091,13 +2150,12 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
     };
     const bool has_fsevents_or_necp = !fsevent_descriptors_.empty() || !network_policy_descriptors_.empty();
     const bool has_listeners = !listening_sockets_.empty() || !isolated_stream_sockets_.empty();
-    const bool has_host_sockets = !host_sockets_.empty();
-    const bool has_socket_options = !socket_options_.empty();
+    const bool indexed_probe = qos_probe && qos_probe->indexed;
     const bool inspect_qos = qos_probe || required_qos_bucket;
     const bool workqueue_qos = queue_fd == darwin::kqueue::workqueue_descriptor && inspect_qos;
     for (auto registration = queue->second.begin();
         registration != queue->second.end();) {
-        if (qos_probe && qos_probe->indexed) {
+        if (indexed_probe) {
             assert(!event_count);
             if (candidate_index == qos_probe->candidates.size())
                 break;
@@ -2107,13 +2165,18 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         if (mach_lock.owns_lock() && (registration->filter != darwin::kqueue::filter_mach_port ||
                 registration->deferred_delete))
             mach_lock.unlock();
+        if (cacheable && (registration->clear_delivered || registration->deferred_delete))
+            cacheable = false;
         // These negatives need neither a QoS calculation nor source state.
         // Keep deferred deletes and the first negative after EV_CLEAR on the
         // normal path so they still update the knote.
         if (!registration->clear_delivered && !registration->deferred_delete &&
             (!registration->enabled ||
                 (registration->filter == darwin::kqueue::filter_user && !registration->user_triggered) ||
-                (registration->filter == darwin::kqueue::filter_signal && registration->data <= 0))) {
+                (registration->filter == darwin::kqueue::filter_signal && registration->data <= 0) ||
+                (registration->filter == darwin::kqueue::filter_process && registration->inactive_process_generation &&
+                    registration->inactive_process_generation ==
+                        shared_state_->io_generations->process.load(std::memory_order_acquire)))) {
             ++registration;
             continue;
         }
@@ -2124,7 +2187,10 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             registration->enabled && !registration->deferred_delete;
         if (ordinary_mach) {
             ready_mach_name = probe(*registration, nullptr);
+            if (ready_mach_name && !event_count)
+                return 1U;
             if (!ready_mach_name && !registration->clear_delivered) {
+                cacheable &= registration->empty_mach_queue_generation != 0;
                 ++registration;
                 continue;
             }
@@ -2205,15 +2271,28 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         }
         // EV_CLEAR needs the edge observed by the readiness test itself.
         // A shared queue can drain and refill between two separate probes.
-        if (registration->timer && !sampled_guest_time)
-            sampled_guest_time = shared_state_->clock.now();
-        const auto source =
-            registration->filter == darwin::kqueue::filter_mach_port ||
-                    registration->filter == darwin::kqueue::filter_write ||
-                    (registration->filter == darwin::kqueue::filter_read &&
-                        !has_fsevents_or_necp)
-                ? std::nullopt
-                : kevent_source_state(*registration, sampled_guest_time);
+        std::optional<KeventSourceState> source;
+        if (registration->timer) {
+            if (!sampled_guest_time)
+                sampled_guest_time = shared_state_->clock.now();
+            const auto deadline = registration->timer->deadline();
+            const bool due = deadline && *deadline <= *sampled_guest_time;
+            if (!due && !registration->clear_delivered) {
+                if (cacheable && deadline && (!observed.timer || *deadline < *observed.timer))
+                    observed.timer = deadline;
+                ++registration;
+                continue;
+            }
+            source = KeventSourceState { .ready = due };
+        } else if (registration->filter != darwin::kqueue::filter_mach_port &&
+            registration->filter != darwin::kqueue::filter_write &&
+            (registration->filter != darwin::kqueue::filter_read || has_fsevents_or_necp)) {
+            source = kevent_source_state(*registration, sampled_guest_time);
+        }
+        // Inactive user/signal knotes and future timers continued above.
+        // The process epoch covers the remaining retained process filters.
+        if (registration->filter != darwin::kqueue::filter_process)
+            cacheable = false;
         auto source_state = source.value_or(KeventSourceState { });
         auto filter_flags = source_state.filter_flags;
         auto available = source_state.available;
@@ -2225,11 +2304,12 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         const bool listening = (reading || writing) &&
             has_listeners && socket_listening(descriptor);
         const SocketPairEndpoint* write_pair = nullptr;
-        if (reading && listening && has_socket_options && socket_defunct(descriptor)) {
+        const HostSocket* socket = nullptr;
+        if (reading && listening && socket_defunct(descriptor)) {
             // filt_soread treats listeners separately: queued connections,
             // not receive shutdown or so_error, determine read events.
             terminal_listener_pending = 0;
-            if (const auto host = has_host_sockets ? host_sockets_.find(descriptor) : host_sockets_.end();
+            if (const auto host = find_descriptor(host_sockets_, descriptor);
                 host != host_sockets_.end()) {
                 terminal_listener_pending = static_cast<std::uint32_t>(
                     host->second->preserved_accept_count());
@@ -2262,22 +2342,22 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 ready = false;
             else if (terminal_listener_pending)
                 ready = *terminal_listener_pending != 0;
-            else if (!source)
+            else if (!source) {
                 // kevent_source_state already checked FSEvents and NECP.
+                const KqueueReadPath path { queue_fd, parent };
                 ready = descriptor_backend_readable(descriptor, &source_state.generation,
-                    listening, &available);
+                    listening, &available, &socket, &path);
+            }
         } else if (registration->filter == darwin::kqueue::filter_write) {
-            ready = descriptor_writable(descriptor, &write_pair);
+            ready = descriptor_writable(descriptor, &write_pair, &socket);
         }
         if (!ready) {
-            if (registration->clear_delivered &&
-                registration->filter == darwin::kqueue::filter_read &&
-                kqueues_.contains(descriptor)) {
-                // The last scan may have omitted this suppressed edge.
-                note_timer_deadline_transition();
-                note_local_io_event_transition_locked(true);
-            }
             if (registration->clear_delivered) {
+                if (reading && find_descriptor(kqueues_, descriptor) != kqueues_.end()) {
+                    // The last scan may have omitted this suppressed edge.
+                    note_timer_deadline_transition();
+                    note_local_io_event_transition_locked(true);
+                }
                 mark_workqueue_mutated();
                 registration->clear_delivered = false;
             }
@@ -2299,10 +2379,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
         } else if (write_pair) {
             available = observe_pair_read(*write_pair).bytes;
         }
-        if (const auto host = (reading || writing) && !listening && !write_pair && has_host_sockets
-                ? host_sockets_.find(descriptor) : host_sockets_.end();
-            host != host_sockets_.end()) {
-            const auto& socket = host->second;
+        if (socket && !listening) {
             const auto socket_events = socket->readiness();
             if (registration->filter == darwin::kqueue::filter_read) {
                 const auto pending = socket->pending_bytes();
@@ -2329,8 +2406,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             registration->clear_delivered &&
             registration->clear_source_generation == source_state.generation &&
             registration->clear_available == available) {
-            if (registration->filter == darwin::kqueue::filter_read &&
-                kqueues_.contains(descriptor))
+            if (reading && find_descriptor(kqueues_, descriptor) != kqueues_.end())
                 suppressed_kqueue_read_ = true;
             ++registration;
             continue;
@@ -2426,7 +2502,9 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             if (queue_fd == darwin::kqueue::workqueue_descriptor)
                 note_workqueue_kevent_transition();
             else {
-                note_timer_deadline_transition();
+                // A readable child can supply the workqueue's earliest timer.
+                workqueue_timer_snapshot_.reset();
+                note_queue_deadline_transition();
                 // Only a previously suppressed EV_CLEAR parent needs to
                 // observe a drain. A still-active parent will rearm this bit.
                 if (suppressed_kqueue_read_) {
@@ -2489,6 +2567,8 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             ++registration;
         }
     }
+    if (cacheable && !written)
+        empty = observed;
     return qos_probe && qos_probe->selected_bucket() ? 1U : written;
 }
 

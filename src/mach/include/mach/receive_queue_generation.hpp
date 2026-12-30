@@ -139,63 +139,29 @@ public:
         return task.source == this && task.source_id == instance_id_ && task.dirty != nullptr;
     }
 
-    void update_subscription(Subscription& task, const DependencyMask& input_mask)
+    [[nodiscard]] bool subscribed(const Subscription& task, const DependencyMask& mask) const noexcept
     {
-        // Changing IPC spaces (or reconstructing a source at the same address)
-        // retires the old weak identity. Preserve an aliased mask before reset.
-        DependencyMask aliased_copy;
-        const auto* desired = &input_mask;
-        if (!matches(task)) {
-            if (desired == &task.mask) {
-                aliased_copy = input_mask;
-                desired = &aliased_copy;
-            }
-            if (!task.dirty || task.source) {
-                auto fresh = std::make_shared<DirtyStamp>();
-                if (task.dirty)
-                    fresh->notifier = task.dirty->notifier;
-                task.dirty = std::move(fresh);
-            }
-            task.mask.reset();
-            task.source = this;
-            task.source_id = instance_id_;
+        return matches(task) && (&task.mask == &mask || task.mask == mask);
+    }
+
+    void update_subscription(Subscription& task, const DependencyMask& mask)
+    {
+        const auto stamp = snapshot();
+        if (subscribed(task, mask)) {
+            task.dirty->generation.store(stamp, std::memory_order_release);
+            return;
         }
-        const auto& mask = *desired;
-        // Cover any enqueue between the earlier probe and registration.
-        task.dirty->generation.store(snapshot(), std::memory_order_release);
-        for (auto active = mask.summary | task.mask.summary; active; active &= active - 1) {
-            const auto w = static_cast<std::size_t>(std::countr_zero(active));
-            const auto old = task.mask.word(w);
-            for (auto delta = old ^ mask.word(w); delta; delta &= delta - 1U) {
-                const auto bit = static_cast<std::size_t>(std::countr_zero(delta));
-                const auto flag = std::uint64_t { 1 } << bit;
-                const auto index = 64 * w + bit;
-                if (old & flag) {
-                    const auto slot = task.dirty->position(index);
-                    const auto& listeners = subscribers_[index];
-                    if (slot < listeners.size() &&
-                        !listeners[slot].owner_before(task.dirty) &&
-                        !task.dirty.owner_before(listeners[slot]))
-                        remove_listener(index, slot);
-                    task.mask.clear(index);
-                    continue;
-                }
-                // A fresh stamp starts empty. Each successful insertion
-                // records its bit immediately, even if a later allocation
-                // fails. Thus an added bit cannot already own a slot.
-                auto& listeners = subscribers_[index];
-                if (listeners.size() >= 16 && listeners.size() == listeners.capacity()) {
-                    // Bound expired entries even for buckets never enqueued.
-                    for (auto i = listeners.size(); i-- > 0;) {
-                        if (listeners[i].expired())
-                            remove_listener(index, i);
-                    }
-                }
-                task.dirty->set_position(index, listeners.size());
-                listeners.emplace_back(task.dirty);
-                task.mask.set(index);
-            }
-        }
+        update_subscription(task, mask, stamp);
+    }
+
+    // Writers can supply the bucket watermark sampled under the same lock.
+    // The caller already checked for an unchanged mask before taking it.
+    void update_subscription(Subscription& task, const DependencyMask& mask, std::uint64_t stamp)
+    {
+        if (matches(task))
+            apply_mask(task, mask, stamp);
+        else
+            bind_subscription(task, mask, stamp);
     }
 
     void subscribe(Subscription& task, const DependencyMask& mask)
@@ -369,6 +335,56 @@ public:
     }
 
 private:
+    // A new IPC space needs a fresh weak identity. Copy only on this path:
+    // the requested mask may alias task.mask, including after a move.
+    void bind_subscription(Subscription& task, DependencyMask mask, std::uint64_t stamp)
+    {
+        if (!task.dirty || task.source) {
+            auto fresh = std::make_shared<DirtyStamp>();
+            if (task.dirty)
+                fresh->notifier = task.dirty->notifier;
+            task.dirty = std::move(fresh);
+        }
+        task.mask.reset();
+        task.source = this;
+        task.source_id = instance_id_;
+        apply_mask(task, mask, stamp);
+    }
+
+    void apply_mask(Subscription& task, const DependencyMask& mask, std::uint64_t stamp)
+    {
+        task.dirty->generation.store(stamp, std::memory_order_release);
+        for (auto active = mask.summary | task.mask.summary; active; active &= active - 1) {
+            const auto w = static_cast<std::size_t>(std::countr_zero(active));
+            const auto old = task.mask.word(w);
+            const auto desired = mask.word(w);
+            if (old == desired)
+                continue;
+            for (auto removed = old & ~desired; removed; removed &= removed - 1U) {
+                const auto index = 64 * w + static_cast<std::size_t>(std::countr_zero(removed));
+                remove_listener(index, task.dirty->position(index));
+                task.mask.clear(index);
+            }
+            for (auto added = desired & ~old; added; added &= added - 1U)
+                add_listener(task, 64 * w + static_cast<std::size_t>(std::countr_zero(added)));
+        }
+    }
+
+    void add_listener(Subscription& task, std::size_t index)
+    {
+        auto& listeners = subscribers_[index];
+        if (listeners.size() >= 16 && listeners.size() == listeners.capacity()) {
+            // Bound expired entries even for buckets never enqueued.
+            for (auto i = listeners.size(); i-- > 0;)
+                if (listeners[i].expired())
+                    remove_listener(index, i);
+        }
+        task.dirty->set_position(index, listeners.size());
+        listeners.emplace_back(task.dirty);
+        // Each set bit owns exactly one slot, even if a later allocation fails.
+        task.mask.set(index);
+    }
+
     void remove_listener(std::size_t index, std::size_t slot)
     {
         auto& listeners = subscribers_[index];
@@ -383,8 +399,7 @@ private:
 
     static inline std::atomic_uint64_t next_instance_id_ { 1 };
     std::uint64_t instance_id_ { next_instance_id_.fetch_add(1U, std::memory_order_relaxed) };
-    std::array<std::vector<std::weak_ptr<DirtyStamp>>, bucket_count>
-        subscribers_;
+    std::array<std::vector<std::weak_ptr<DirtyStamp>>, bucket_count> subscribers_;
     std::atomic_uint64_t global_ { 1 };
     std::atomic_uint64_t completed_global_ { 1 };
     std::atomic_uint64_t topology_ { 1 };

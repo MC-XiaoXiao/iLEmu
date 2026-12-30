@@ -183,7 +183,7 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
                             : registers[0];
         if (workqueue_queue)
             ensure_workqueue_entry();
-        const auto queue = kqueues_.find(fd);
+        const auto queue = workqueue_queue ? workqueue_entry_locked() : kqueues_.find(fd);
         if (queue == kqueues_.end() || registers[2] > 4096 ||
             registers[4] > 4096) {
             bsd_error(cpu, queue == kqueues_.end()

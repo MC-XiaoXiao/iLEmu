@@ -223,7 +223,8 @@ std::optional<std::uint32_t> Information::try_synchronous_locked(AddressSpace& m
     const auto capacity = read_little_word(bytes, 36U);
     const auto count = word_count(
         state.darwin_version, read_little_word(bytes, 32U), capacity);
-    const auto size = count != 0U && capacity >= count ? 48U + 4U * count : 44U;
+    const auto size = mach_ipc::rpc_reply_size(state, registers,
+        count != 0U && capacity >= count ? 40U + 4U * count : 36U);
     if (registers[3] < size ||
         !memory.accessible(receive_address, size, MemoryPermission::Write))
         return std::nullopt;
@@ -231,6 +232,6 @@ std::optional<std::uint32_t> Information::try_synchronous_locked(AddressSpace& m
     const auto result = evaluate_locked(memory, state, process.pid,
         destination->task_object, bytes, query, time_query);
     return mach_ipc::copyout_kernel_reply_locked<16>(memory, state, receive_address,
-        reply_name, destination->reply_object, identifier, result.payload());
+        registers, destination->reply_object, identifier, result.payload());
 }
 } // namespace ilemu::task_mig

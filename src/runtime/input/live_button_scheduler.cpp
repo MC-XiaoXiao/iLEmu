@@ -50,15 +50,21 @@ void LiveButtonScheduler::schedule_clicks(SystemButton button, std::size_t count
 
 std::vector<SystemButtonInput> LiveButtonScheduler::poll()
 {
-    if (events_.empty())
-        return {};
     std::vector<SystemButtonInput> result;
+    poll(result);
+    return result;
+}
+
+void LiveButtonScheduler::poll(std::vector<SystemButtonInput>& result)
+{
+    result.clear();
+    if (events_.empty())
+        return;
     const auto now = std::chrono::steady_clock::now();
     while (!events_.empty() && events_.front().deadline <= now) {
         result.push_back(events_.front().input);
         events_.pop_front();
     }
-    return result;
 }
 
 std::optional<std::chrono::steady_clock::time_point>

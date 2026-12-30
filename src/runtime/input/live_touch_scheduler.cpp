@@ -28,9 +28,16 @@ void LiveTouchScheduler::schedule(std::span<const LiveTouchEvent> gesture)
 
 std::vector<TouchInput> LiveTouchScheduler::poll()
 {
-    if (events_.empty())
-        return {};
     std::vector<TouchInput> result;
+    poll(result);
+    return result;
+}
+
+void LiveTouchScheduler::poll(std::vector<TouchInput>& result)
+{
+    result.clear();
+    if (events_.empty())
+        return;
     const auto now = std::chrono::steady_clock::now();
     while (!events_.empty() && events_.front().deadline <= now) {
         const auto& event = events_.front();
@@ -39,7 +46,6 @@ std::vector<TouchInput> LiveTouchScheduler::poll()
         result.push_back(input);
         events_.pop_front();
     }
-    return result;
 }
 
 std::optional<std::chrono::steady_clock::time_point>

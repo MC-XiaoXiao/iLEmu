@@ -20,8 +20,7 @@ static int stage_mapping(const IlemuA32Range *range, const uint8_t *data)
     }
     if (CALL(__NR_mprotect, staging_base, size, PROT_READ | PROT_WRITE) < 0)
         finish(1);
-    for (uint32_t i = 0; i < size; i += ILEMU_A32_PAGE_SIZE)
-        copy_page_bytes((void *)(staging_base + i), data + i);
+    copy_page_bytes((void *)staging_base, data, size);
     if ((prot & ~PROT_EXEC) != (PROT_READ | PROT_WRITE) &&
         CALL(__NR_mprotect, staging_base, size, prot & ~PROT_EXEC) < 0)
         finish(1);
@@ -45,19 +44,15 @@ static int stage_mapping(const IlemuA32Range *range, const uint8_t *data)
             error = EADDRNOTAVAIL;
         }
         if (!error) {
-            for (uint32_t i = 0; i < size; i += ILEMU_A32_PAGE_SIZE)
-                copy_page_bytes((void *)(uintptr_t)(base + i), data + i);
+            copy_page_bytes((void *)(uintptr_t)base, data, size);
             if (prot & PROT_EXEC)
                 error = syscall_error(CALL(__ARM_NR_cacheflush, base, base + size, 0));
             if (!error && prot != (PROT_READ | PROT_WRITE))
                 error = syscall_error(CALL(__NR_mprotect, base, size, prot));
             if (error)
                 CALL(__NR_munmap, base, size, 0);
-            else {
-                fill_page_flags(&pages[base / ILEMU_A32_PAGE_SIZE], size / ILEMU_A32_PAGE_SIZE,
-                                GUEST_MAPPED | range->protection);
-                update_occupancy(base / ILEMU_A32_PAGE_SIZE, size / ILEMU_A32_PAGE_SIZE, true);
-            }
+            else
+                record_mapping(range);
         }
         end_quiesce();
         vm_op_lock();
@@ -68,7 +63,6 @@ static int stage_mapping(const IlemuA32Range *range, const uint8_t *data)
     if ((prot & PROT_EXEC) && (CALL(__ARM_NR_cacheflush, base, base + size, 0) < 0 ||
         CALL(__NR_mprotect, base, size, prot) < 0))
         finish(1);
-    fill_page_flags(&pages[base / ILEMU_A32_PAGE_SIZE], size / ILEMU_A32_PAGE_SIZE, GUEST_MAPPED | range->protection);
-    update_occupancy(base / ILEMU_A32_PAGE_SIZE, size / ILEMU_A32_PAGE_SIZE, true);
+    record_mapping(range);
     return 0;
 }

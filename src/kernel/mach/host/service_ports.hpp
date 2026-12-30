@@ -48,15 +48,13 @@ public:
         using namespace mach_support;
         constexpr auto send_receive = darwin::mach_message::option_send |
                                       darwin::mach_message::option_receive;
-        constexpr auto rpc_options =
-            send_receive | darwin::mach_message::option_receive_timeout |
-            darwin::mach_message::option_receive_large;
+        const auto capacity = mach_ipc::rpc_reply_size(state, registers, 40U);
         if (bits != (darwin::mig_wire::disposition_copy_send |
                         (darwin::mig_wire::disposition_make_send_once << 8U)) ||
             (registers[1] & send_receive) != send_receive ||
-            (registers[1] & ~rpc_options) != 0U ||
+            (registers[1] & ~mach_ipc::rpc_options) != 0U ||
             (registers[2] != 24U && registers[2] != 36U) ||
-            registers[3] < 48U || registers[4] != reply_name)
+            registers[3] < capacity || registers[4] != reply_name)
             return std::nullopt;
         const auto reply = resolve_name_with_right(
             state, process.pid, reply_name, xnu::ipc::Right::Receive);
@@ -71,7 +69,7 @@ public:
         if (!memory.copy_out(registers[0], bytes))
             return darwin::mach_message::send_invalid_data;
         // Faulting copyout needs generic IPC's header/body rights cleanup.
-        if (!memory.accessible(receive_address, 48U, MemoryPermission::Write))
+        if (!memory.accessible(receive_address, capacity, MemoryPermission::Write))
             return std::nullopt;
         const auto result =
             evaluate(mach_task_identity::initial_host_self_name, bytes);
@@ -80,7 +78,7 @@ public:
             const std::array<std::uint32_t, 3> payload { 0U, 1U, result.error };
             state.mach_port_objects.make_send_once(*reply);
             return mach_ipc::copyout_kernel_reply_locked(memory, state,
-                receive_address, reply_name, *reply, identifier, payload);
+                receive_address, registers, *reply, identifier, payload);
         }
         const auto name = state.mach_namespaces.copyout(process.pid,
             result.object, xnu::ipc::type_mask(xnu::ipc::Right::Send));
@@ -89,7 +87,7 @@ public:
         state.mach_port_objects.make_send_once(*reply);
         const auto payload = port_payload(*name);
         return mach_ipc::copyout_kernel_reply_locked(memory, state,
-            receive_address, reply_name, *reply, identifier, payload, true);
+            receive_address, registers, *reply, identifier, payload, true);
     }
 
 private:

@@ -448,7 +448,7 @@ std::optional<Rights::SynchronousReply> Rights::try_synchronous_locked(
     const auto identifier = read_little_word(bytes, 20U);
     const auto inserting = identifier == id(Routine::mach_port_insert_right);
     const auto size = inserting ? 52U : 40U;
-    const auto capacity = inserting ? 44U : 48U;
+    const auto capacity = mach_ipc::rpc_reply_size(state, registers, inserting ? 36U : 40U);
     const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
         process, registers, bits, reply_name, size, capacity, inserting, bytes);
     if (!destination)
@@ -504,7 +504,7 @@ std::optional<Rights::SynchronousReply> Rights::try_synchronous_locked(
                 : std::array<std::uint32_t, 4> { 0U, 1U, error, 0U };
             if (complex) release_locked(state, *copied.right, true);
             return SynchronousReply { mach_ipc::copyout_kernel_reply_locked(
-                memory, state, receive_address, reply_name, reply_object,
+                memory, state, receive_address, registers, reply_object,
                 identifier, std::span { payload }.first(complex ? 4U : 3U), complex) };
         }
     }

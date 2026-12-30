@@ -321,8 +321,8 @@ void CompatibilityKernel::dispatch_bsd_fstat(
 std::filesystem::path CompatibilityKernel::resolve_read_path(const Cpu& cpu,
     const std::string& path, bool follow, bool ordinary) const
 {
-    const auto host = ordinary ? resolve_read_only_open(rootfs_, path)
-                               : resolve_guest_path(cpu, path, follow);
+    auto host = ordinary ? resolve_read_only_open(rootfs_, path)
+                         : resolve_guest_path(cpu, path, follow);
     if (!host.native().ends_with("/Library/Preferences/.GlobalPreferences.plist"))
         return host;
     const auto container = host.parent_path().parent_path().parent_path();
@@ -419,19 +419,22 @@ void CompatibilityKernel::dispatch_bsd_readlink(Cpu& cpu, const std::string& pat
         return;
     }
     const auto host = resolve_guest_path(cpu, path, false);
-    std::error_code error;
-    if (!std::filesystem::is_symlink(host, error)) {
-        bsd_error(cpu, error ? bsd_support::darwin_filesystem_error(error)
-                             : bsd_support::invalid_argument);
+    // readlink already rejects non-links. Avoid a separate lstat and
+    // parsing the returned bytes as a filesystem::path.
+    std::array<char, 4096> local;
+    std::vector<char> large;
+    std::span<char> buffer = local;
+    if (registers[2] > local.size()) {
+        large.resize(registers[2]);
+        buffer = large;
+    }
+    const auto length = ::readlink(host.c_str(), buffer.data(), buffer.size());
+    if (length < 0) {
+        bsd_error(cpu, bsd_support::darwin_filesystem_error({ errno, std::generic_category() }));
         return;
     }
-    const auto target = std::filesystem::read_symlink(host, error).string();
-    if (error) {
-        bsd_error(cpu, bsd_support::darwin_filesystem_error(error));
-        return;
-    }
-    const auto count = std::min<std::size_t>(target.size(), registers[2]);
-    const auto bytes = std::as_bytes(std::span { target }.first(count));
+    const auto count = std::min(static_cast<std::uint32_t>(length), registers[2]);
+    const auto bytes = std::as_bytes(buffer.first(count));
     if (!memory_.copy_to_user(registers[1], bytes)) {
         bsd_error(cpu, bsd_support::bad_address);
         return;
@@ -453,6 +456,56 @@ void CompatibilityKernel::open_simple_device(Cpu& cpu, std::string_view kind, st
     bsd_success(cpu, *fd);
 }
 
+bool CompatibilityKernel::open_vnode_locked(
+    Cpu& cpu, std::filesystem::path host, std::uint32_t flags, bool lane)
+{
+    const auto fd = allocate_file_descriptor();
+    if (!fd) {
+        bsd_error(cpu, darwin::error::too_many_open_files);
+        return true;
+    }
+    // Pin the vnode before publishing the slot. Only the owner can leave a
+    // lazy description behind. The catalog, path cache and advisory registry
+    // synchronize their own bookkeeping, and mutex_ owns the descriptor maps.
+    auto description = open_file_description_locked(host, flags & darwin::open_flag::access_mode);
+    if (lane) {
+        if (!description)
+            return false;
+        ++host_poll_descriptor_generation_;
+    }
+    const DarwinFileFlags file_flags { shared_state_->darwin_version };
+    file_descriptors_.emplace(*fd, std::move(host));
+    file_offsets_.emplace(*fd, 0);
+    file_status_flags_[*fd] = file_flags.status(flags, true);
+    descriptor_flags_[*fd] = file_flags.descriptor(flags);
+    if (description)
+        regular_file_open_descriptions_.emplace(*fd, std::move(description));
+    bsd_success(cpu, *fd);
+    return true;
+}
+
+void CompatibilityKernel::dispatch_bsd_statfs_locked(
+    Cpu& cpu, std::uint32_t number, const std::string& path, bool virtual_path)
+{
+    const auto host = resolve_guest_path(cpu, path);
+    std::error_code error;
+    if (!virtual_path && !std::filesystem::exists(host, error)) {
+        bsd_error(cpu, darwin::error::no_entry);
+        return;
+    }
+    const auto mount = kernel_bsd::mounted_volume_for_host_path(
+        hfs_volumes_, rootfs_, shared_state_->mounts, host);
+    const auto volume = hfs_volumes_.volume_for_path(mount.mount_point);
+    if (number == 345U && output_.enabled("[vfs]"))
+        output_.write("[vfs] statfs64 " + path + " volume=" + volume.mount_point +
+            " free-blocks=" + std::to_string(volume.free_blocks) + "\n");
+    const auto output = cpu.registers()[1];
+    if (number == 157U ? write_guest_statfs(output, volume) : write_guest_statfs64(output, volume))
+        bsd_success(cpu, 0);
+    else
+        bsd_error(cpu, bsd_support::bad_address);
+}
+
 bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
 {
     // Shared publication can finish before this task updates its descriptor paths.
@@ -463,97 +516,46 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
         return shared_state_->shared_file_writer->pending() || !shared_state_->file_io.empty() ||
             shared_state_->filesystem_renames_pending.load(std::memory_order_acquire);
     };
-    // Reject ordinary opens before contending on the shared filesystem.
-    // Every simple device path fits in this bounded resident snapshot.
     if (number == darwin::syscall::open) {
-        if (rootfs_.empty() ||
-            (r[1] & darwin::open_flag::access_mode) == darwin::open_flag::access_mode)
+        namespace flags = darwin::open_flag;
+        if (rootfs_.empty() || (r[1] & flags::access_mode) == flags::access_mode)
             return false;
-        const auto device_path = memory_.read_resident_c_string(r[0], 32U);
-        if (!device_path)
+        const auto path = memory_.read_resident_c_string(r[0]);
+        if (!path || path->empty())
             return false;
-        const auto device_kind = simple_device_kind(*device_path);
-        if (!device_kind)
+        const auto device = simple_device_kind(*path);
+        if (!device && ((r[1] & (flags::access_mode | flags::create | flags::truncate |
+                flags::exclusive | flags::shared_lock | flags::exclusive_lock)) ||
+                path->starts_with("/dev/") || *path == CompassDevice::path ||
+                path->ends_with("/..namedfork/rsrc") ||
+                (host_network_policy_ == HostNetworkPolicy::Host &&
+                    (*path == "/etc/resolv.conf" || *path == "/var/run/resolv.conf"))))
             return false;
-        const std::lock_guard lock { shared_state_->filesystem_mutex };
+        const std::shared_lock lock { shared_state_->filesystem_mutex };
         if (busy())
             return false;
         if (output_.enabled("[vfs]"))
-            output_.write("[vfs] open " + *device_path + "\n");
-        ++host_poll_descriptor_generation_;
-        open_simple_device(cpu, *device_kind, r[1]);
-        return true;
-    }
-    const std::lock_guard lock { shared_state_->filesystem_mutex };
-    if (busy())
-        return false;
-    if (number == 158U || number == 346U) { // fstatfs / fstatfs64
-        // mutex_ pins this open description. Only use an already resolved
-        // filesystem under filesystem_mutex. Quota flags are synchronized
-        // internally. A path-based mount lookup must run on the owner.
-        const auto fd = r[0];
-        const auto file = regular_file_open_descriptions_.find(fd);
-        if (file == regular_file_open_descriptions_.end() || !file_descriptors_.contains(fd) ||
-            duplicated_descriptors_.contains(fd) || file->second->posix_shared_memory)
-            return false;
-        const auto* volume = hfs_volumes_.find_filesystem(
-            file->second->device_number(), file->second->filesystem_type());
-        const auto size = number == 158U ? 272U : 2168U;
-        if (!volume || !memory_.private_anonymous_range(r[1], size) ||
-            !memory_.accessible(r[1], size, MemoryPermission::Write) ||
-            memory_.has_executable_pages(r[1], size))
-            return false;
-        const auto snapshot = hfs_volumes_.volume_for_path(volume->mount_point);
-        const bool copied = number == 158U ? write_guest_statfs(r[1], snapshot)
-                                           : write_guest_statfs64(r[1], snapshot);
-        if (copied)
-            bsd_success(cpu, 0);
-        else
-            bsd_error(cpu, bsd_support::bad_address);
-        return true;
-    }
-    if (number == 199 || number == darwin::syscall::fcntl) {
-        const auto duplicate = duplicated_descriptors_.find(r[0]);
-        const auto fd = duplicate == duplicated_descriptors_.end() ? r[0] : duplicate->second;
-        const auto path = file_descriptors_.find(fd);
-        if (path == file_descriptors_.end() || descriptor_guards_.contains(r[0]) ||
-            descriptor_guards_.contains(fd))
-            return false;
-        if (number == 199) {
-            const auto file = regular_file_open_descriptions_.find(fd);
-            if (file == regular_file_open_descriptions_.end() || !file->second->is_regular_file() ||
-                file->second->posix_shared_memory || virtual_block_descriptors_.contains(fd) ||
-                virtual_descriptors_.contains(fd) || !file_offsets_.contains(fd))
-                return false;
-            // The existing description avoids lazy open under filesystem_mutex.
-            // dup/fork share the cursor lock across SEEK_CUR and the update.
-            dispatch_bsd_lseek(cpu);
+            output_.write("[vfs] open " + *path + "\n");
+        if (device) {
+            ++host_poll_descriptor_generation_;
+            open_simple_device(cpu, *device, r[1]);
             return true;
         }
-        // F_GETPATH needs only the pinned lexical path, including directories.
-        const auto length = path->second.native().size();
-        if (r[1] != darwin::fcntl_command::get_path || length > 4094U)
+        auto host = resolve_read_path(cpu, *path, true, !r[1] && path->front() == '/');
+        std::error_code error;
+        const auto status = std::filesystem::status(host, error);
+        if (status.type() == std::filesystem::file_type::not_found) {
+            bsd_error(cpu, darwin::error::no_entry);
+            return true;
+        }
+        if (!std::filesystem::is_regular_file(status) && !std::filesystem::is_directory(status))
             return false;
-        const auto capacity = static_cast<std::uint32_t>(length + 2U);
-        if (!memory_.private_anonymous_range(r[2], capacity) ||
-            !memory_.accessible(r[2], capacity, MemoryPermission::Write) ||
-            memory_.has_executable_pages(r[2], capacity))
-            return false;
-        dispatch_bsd_descriptor_memory(cpu, number, true);
-        return true;
+        return open_vnode_locked(cpu, std::move(host), r[1], true);
     }
-    if (number == 58U) {
-        if (r[2] > 4096U || (r[2] && (!memory_.private_anonymous_range(r[1], r[2]) ||
-                !memory_.accessible(r[1], r[2], MemoryPermission::Write) ||
-                memory_.has_executable_pages(r[1], r[2]))))
+    if (number == 6U) {
+        const std::unique_lock lock { shared_state_->filesystem_mutex };
+        if (busy())
             return false;
-        const auto path = memory_.read_resident_c_string(r[0]);
-        if (!path)
-            return false;
-        dispatch_bsd_readlink(cpu, *path);
-        return true;
-    }
-    if (number == 6 || number == 399) {
         const auto fd = r[0];
         const auto file = regular_file_open_descriptions_.find(fd);
         std::error_code directory_error;
@@ -588,6 +590,79 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
         return true;
     }
 
+    const std::shared_lock lock { shared_state_->filesystem_mutex };
+    if (busy())
+        return false;
+    if (number == 220U)
+        return try_lane_getattrlist(cpu);
+    if (number == 157U || number == 345U) { // statfs / statfs64
+        if (!memory_.writable_private_data_range(r[1], number == 157U ? 272U : 2168U))
+            return false;
+        const auto path = memory_.read_resident_c_string(r[0]);
+        if (!path || path->starts_with("/dev/") || *path == CompassDevice::path)
+            return false;
+        dispatch_bsd_statfs_locked(cpu, number, *path, false);
+        return true;
+    }
+    if (number == 158U || number == 346U) { // fstatfs / fstatfs64
+        // mutex_ pins this open description. Only use an already resolved
+        // filesystem under filesystem_mutex. Quota flags are synchronized internally.
+        const auto fd = r[0];
+        const auto file = regular_file_open_descriptions_.find(fd);
+        if (file == regular_file_open_descriptions_.end() || !file_descriptors_.contains(fd) ||
+            duplicated_descriptors_.contains(fd) || file->second->posix_shared_memory)
+            return false;
+        const auto* volume = hfs_volumes_.find_filesystem(
+            file->second->device_number(), file->second->filesystem_type());
+        const auto size = number == 158U ? 272U : 2168U;
+        if (!volume || !memory_.writable_private_data_range(r[1], size))
+            return false;
+        const auto snapshot = hfs_volumes_.volume_for_path(volume->mount_point);
+        const bool copied = number == 158U ? write_guest_statfs(r[1], snapshot)
+                                           : write_guest_statfs64(r[1], snapshot);
+        if (copied)
+            bsd_success(cpu, 0);
+        else
+            bsd_error(cpu, bsd_support::bad_address);
+        return true;
+    }
+    if (number == 199 || number == darwin::syscall::fcntl) {
+        const auto duplicate = duplicated_descriptors_.find(r[0]);
+        const auto fd = duplicate == duplicated_descriptors_.end() ? r[0] : duplicate->second;
+        const auto path = file_descriptors_.find(fd);
+        if (path == file_descriptors_.end() || descriptor_guards_.contains(r[0]) ||
+            descriptor_guards_.contains(fd))
+            return false;
+        if (number == 199) {
+            const auto file = regular_file_open_descriptions_.find(fd);
+            if (file == regular_file_open_descriptions_.end() || !file->second->is_regular_file() ||
+                file->second->posix_shared_memory || virtual_block_descriptors_.contains(fd) ||
+                virtual_descriptors_.contains(fd) || !file_offsets_.contains(fd))
+                return false;
+            // The existing description avoids lazy open under filesystem_mutex.
+            // dup/fork share the cursor lock across SEEK_CUR and the update.
+            dispatch_bsd_lseek(cpu);
+            return true;
+        }
+        // F_GETPATH needs only the pinned lexical path, including directories.
+        const auto length = path->second.native().size();
+        if (r[1] != darwin::fcntl_command::get_path || length > 4094U)
+            return false;
+        const auto capacity = static_cast<std::uint32_t>(length + 2U);
+        if (!memory_.writable_private_data_range(r[2], capacity))
+            return false;
+        dispatch_bsd_descriptor_memory(cpu, number, true);
+        return true;
+    }
+    if (number == 58U) {
+        if (r[2] > 4096U || (r[2] && !memory_.writable_private_data_range(r[1], r[2])))
+            return false;
+        const auto path = memory_.read_resident_c_string(r[0]);
+        if (!path)
+            return false;
+        dispatch_bsd_readlink(cpu, *path);
+        return true;
+    }
     if (number == 33) {
         // A single non-faulting input snapshot also admits path literals
         // stored in resident images. The lane never writes through this pointer.
@@ -622,16 +697,18 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
     const auto size = wide ? 108U : 96U;
     const bool at = number == 470U;
     const auto output = r[at ? 2 : 1];
-    const auto path = memory_.read_resident_c_string(r[at ? 1 : 0]);
-    // Absolute paths and AT_FDCWD use the ordinary stat resolver.
-    // A relative directory descriptor needs read_guest_path_at on the owner.
     constexpr auto nofollow = 0x20U;
-    if (!path || (at && ((r[3] & ~nofollow) || path->empty() ||
-            (path->front() != '/' && r[0] != static_cast<std::uint32_t>(-2)))) ||
-        !memory_.private_anonymous_range(output, size) ||
-        !memory_.accessible(output, size, MemoryPermission::Write) ||
-        memory_.has_executable_pages(output, size) ||
-        *path == CompassDevice::path || bsd::baseband_device::is_path(*path) ||
+    if ((at && (r[3] & ~nofollow)) || !memory_.writable_private_data_range(output, size))
+        return false;
+    auto path = memory_.read_resident_c_string(r[at ? 1 : 0]);
+    if (!path)
+        return false;
+    if (at) {
+        path = guest_path_at(cpu, r[0], std::move(*path));
+        if (!path)
+            return true; // The descriptor or pathname error is final.
+    }
+    if (*path == CompassDevice::path || bsd::baseband_device::is_path(*path) ||
         bsd::baseband_device::is_mux_channel_path(*path))
         return false;
     const auto write_device = [&](std::uint32_t minor, bool character, std::uint16_t mode = 0640) {
@@ -1045,8 +1122,8 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         const auto read_only = (flags & (darwin::open_flag::access_mode |
             darwin::open_flag::create | darwin::open_flag::truncate)) ==
             darwin::open_flag::read_only;
-        const auto host = read_only ? resolve_read_path(cpu, *path, true, ordinary)
-                                    : resolve_guest_path(cpu, *path);
+        auto host = read_only ? resolve_read_path(cpu, *path, true, ordinary)
+                              : resolve_guest_path(cpu, *path);
         std::shared_ptr<bsd::baseband_device::OpenDescription>
             baseband_description;
         if (*path == "/dev/fsevents") {
@@ -1345,17 +1422,8 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             publish_fsevent(FseventType::CreateFile, host);
         else if (truncated)
             publish_fsevent(FseventType::StatChanged, host);
-        const auto fd = allocate_file_descriptor();
-        if (!fd) {
-            bsd_error(cpu, 24); // EMFILE
-            return;
-        }
-        file_descriptors_.emplace(*fd, host);
-        file_offsets_.emplace(*fd, 0);
-        file_status_flags_[*fd] = file_flags.status(flags, true);
-        descriptor_flags_[*fd] = file_flags.descriptor(flags);
-        static_cast<void>(ensure_regular_file_open_description(*fd));
-        bsd_success(cpu, *fd);
+        const std::shared_lock lock { shared_state_->filesystem_mutex };
+        open_vnode_locked(cpu, std::move(host), flags, false);
         return;
     }
     case 6: { // close
@@ -1652,52 +1720,19 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             wait_for_file_io(cpu, std::move(operation));
         return;
     }
-    case 157: { // statfs
-        const auto path = memory_.read_c_string(registers[0]);
-        if (!path) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        std::error_code error;
-        const auto host = resolve_guest_path(cpu, *path);
-        if (!std::filesystem::exists(host, error)) {
-            bsd_error(cpu, 2); // ENOENT
-            return;
-        }
-        const auto& volume = volume_for_descriptor_path(host);
-        if (!write_guest_statfs(registers[1], volume)) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        bsd_success(cpu, 0);
-        return;
-    }
+    case 157: // statfs
     case 345: { // statfs64
         const auto path = memory_.read_c_string(registers[0]);
         if (!path) {
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
-        const auto host = resolve_guest_path(cpu, *path);
-        const auto& volume = volume_for_descriptor_path(host);
-        output_.write(
-            "[vfs] statfs64 " + *path + " volume=" + volume.mount_point +
-            " free-blocks=" + std::to_string(volume.free_blocks) + "\n");
-        std::error_code error;
-        const auto virtual_path =
-            virtual_character_path_minor(*path, shared_state_->sensors &&
-                shared_state_->sensors->available(MotionSensor::MagneticField)) ||
-            darwin::bpf::device_minor(*path) || hfs_volumes_.find_device(*path);
-        if (!virtual_path &&
-            !std::filesystem::exists(host, error)) {
-            bsd_error(cpu, darwin::error::no_entry);
-            return;
-        }
-        if (!write_guest_statfs64(registers[1], volume)) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        bsd_success(cpu, 0);
+        const bool virtual_path = number == 345U &&
+            (virtual_character_path_minor(*path, *path == CompassDevice::path &&
+                shared_state_->sensors && shared_state_->sensors->available(MotionSensor::MagneticField)) ||
+                darwin::bpf::device_minor(*path) || hfs_volumes_.find_device(*path));
+        const std::shared_lock lock { shared_state_->filesystem_mutex };
+        dispatch_bsd_statfs_locked(cpu, number, *path, virtual_path);
         return;
     }
     case 165: { // quotactl

@@ -15,7 +15,7 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
 {
     // A nested queue can affect any cached parent, including via dup.
     ++host_poll_descriptor_generation_;
-    note_timer_deadline_transition(false);
+    note_queue_deadline_transition(false);
     if (queue_fd == darwin::kqueue::workqueue_descriptor) {
         ++workqueue_observation_generation_;
         workqueue_mach_poll_cache_.reset();

@@ -10,6 +10,8 @@
 #include "foundation/cpu_run_result.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <cassert>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -29,6 +31,10 @@
 #if defined(__linux__) || defined(__ANDROID__)
 #include <pthread.h>
 #include <sched.h>
+#if defined(__aarch64__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
 #endif
 
 namespace ilemu {
@@ -37,6 +43,11 @@ namespace {
 thread_local bool execution_channel_active { };
 
 using Clock = std::chrono::steady_clock;
+
+constexpr std::uint64_t channel_bit(std::size_t index)
+{
+    return std::uint64_t { 1 } << index;
+}
 
 inline void spin_pause()
 {
@@ -93,12 +104,53 @@ std::uint64_t counter_frequency()
 }
 #endif
 
+#if defined(__aarch64__) && defined(HWCAP_EVTSTRM)
+bool has_event_stream()
+{
+    static const bool available = (getauxval(AT_HWCAP) & HWCAP_EVTSTRM) != 0;
+    return available;
+}
+
+struct EventWaitResult {
+    bool ready {};
+    bool within_budget {};
+};
+
+// LDXR arms the monitor before each WFE. The event stream bounds the wait
+// when only the secondary predicate changes or no publisher arrives.
+// The worker's state load and collect() acquire the actual publications.
+template <typename Pending>
+EventWaitResult wait_for_event(std::chrono::nanoseconds budget, Pending pending)
+{
+    constexpr unsigned max_wakes = 4096U;
+    const auto ticks = counter_frequency() * static_cast<std::uint64_t>(budget.count()) / 1'000'000'000U;
+    bool waiting = pending();
+    bool within_budget = !waiting;
+    if (waiting) {
+        const auto start = counter_ticks();
+        for (unsigned i = 0; i < max_wakes; ++i) {
+            asm volatile("wfe" ::: "memory");
+            waiting = pending();
+            const bool expired = counter_ticks() - start >= ticks;
+            if (!waiting) {
+                within_budget = !expired;
+                break;
+            }
+            if (expired)
+                break;
+        }
+    }
+    asm volatile("clrex" ::: "memory");
+    return { !waiting, within_budget };
+}
+#endif
+
 // Callers check the publication before starting a timed probe.
-template <typename Ready>
+template <unsigned Probes = 32, typename Ready>
 bool spin_until(std::chrono::nanoseconds budget, Ready ready)
 {
     const auto probe = [&] {
-        for (unsigned i = 0; i < 32U; ++i) {
+        for (unsigned i = 0; i < Probes; ++i) {
             if (ready())
                 return true;
             spin_pause();
@@ -134,7 +186,7 @@ bool GuestExecutionCoordinator::in_execution_channel() noexcept
 }
 
 struct GuestExecutionCoordinator::Impl {
-    enum class State { Idle, Submitted, Running, Completed };
+    enum class State : std::uint32_t { Idle, Submitted, Running, Completed };
     struct alignas(64) Channel {
         std::atomic<State> state { State::Idle };
         std::atomic_bool worker_sleeping {};
@@ -146,7 +198,8 @@ struct GuestExecutionCoordinator::Impl {
         // Interrupters never need to dereference the borrowed request.
         std::shared_ptr<execution::NativeInterrupt> interrupt;
         std::atomic_flag interrupt_lock = ATOMIC_FLAG_INIT;
-        bool interrupt_active { false };
+        // Packed turn token: (epoch << 2) | (has_native << 1) | active.
+        std::atomic<std::uint64_t> interrupt_state {};
 
         void lock_interrupt() noexcept
         {
@@ -156,20 +209,30 @@ struct GuestExecutionCoordinator::Impl {
 
         void activate_interrupt(GuestExecutionRequest& turn) noexcept
         {
-            lock_interrupt();
             if (async) {
                 turn.cooperation_signal = &cooperation_signal;
                 turn.completion_generation = cooperation_signal.generation();
             }
-            interrupt = turn.native_dispatch ? turn.native_dispatch->interrupt_callback : nullptr;
-            interrupt_active = true;
-            interrupt_lock.clear(std::memory_order_release);
+            const bool has_native = turn.native_dispatch && turn.native_dispatch->interrupt_callback;
+            if (has_native) {
+                lock_interrupt();
+                interrupt = turn.native_dispatch->interrupt_callback;
+                interrupt_lock.clear(std::memory_order_release);
+            }
+            const auto next = (interrupt_state.load(std::memory_order_relaxed) + 4U) &
+                ~std::uint64_t { 3U };
+            interrupt_state.store(next | (has_native ? 3U : 1U), std::memory_order_release);
         }
 
         void retire_interrupt() noexcept
         {
+            const auto prev = interrupt_state.load(std::memory_order_relaxed);
+            if (!(prev & 1U))
+                return;
+            interrupt_state.store(prev & ~std::uint64_t { 3U }, std::memory_order_release);
+            if (!(prev & 2U))
+                return;
             lock_interrupt();
-            interrupt_active = false;
             auto old = std::move(interrupt);
             interrupt_lock.clear(std::memory_order_release);
             // Destroy the displaced callback outside the lock.
@@ -177,9 +240,17 @@ struct GuestExecutionCoordinator::Impl {
 
         void request_interrupt() noexcept
         {
+            const auto token = interrupt_state.load(std::memory_order_acquire);
+            if (!(token & 1U))
+                return;
+            if (!(token & 2U)) {
+                // Non-native turn: signal cooperation without touching native callbacks.
+                cooperation_signal.notify();
+                return;
+            }
             std::shared_ptr<execution::NativeInterrupt> callback;
             lock_interrupt();
-            if (interrupt_active) {
+            if (interrupt_state.load(std::memory_order_acquire) == token) {
                 cooperation_signal.notify();
                 callback = interrupt;
             }
@@ -188,6 +259,7 @@ struct GuestExecutionCoordinator::Impl {
                 callback->interrupt();
         }
 
+        std::mutex work_mutex;
         std::condition_variable work_available;
         execution::GuestCooperationSignal cooperation_signal;
         std::thread worker;
@@ -216,6 +288,8 @@ struct GuestExecutionCoordinator::Impl {
     // Parked workers retain references across additions at the back.
     std::deque<Channel> channels;
     std::size_t outstanding { };
+    // Control owner only. Synchronous workers publish just their state.
+    std::uint64_t sync_mask {};
     std::chrono::microseconds completion_spin { 4 }; // Control owner only.
     // Spinning workers read this concurrently with owner-only updates to
     // outstanding and with the control owner's park/unpark handshake.
@@ -248,7 +322,7 @@ struct GuestExecutionCoordinator::Impl {
     {
         // Only the first publisher in a burst crosses the park transition.
         // Once claimed, always notify: peers may rely on this wake even if
-        // their own Completed store follows our exchange.
+        // their own completion publication follows our exchange.
         if (!control_sleeping.load(std::memory_order_seq_cst) ||
             !control_sleeping.exchange(false, std::memory_order_seq_cst))
             return;
@@ -257,11 +331,19 @@ struct GuestExecutionCoordinator::Impl {
         completion_available.notify_one();
     }
 
-    bool any_completed() const
+    bool uses_mask() const noexcept { return channels.size() <= 64; }
+
+    // Never scan async states here. Reusing a channel between Completed
+    // and its bit publication would leave a stale bit for the next turn.
+    std::uint64_t completed_sync_mask() const noexcept
     {
-        return std::ranges::any_of(channels, [](const auto& channel) {
-            return channel.state.load(std::memory_order_seq_cst) == State::Completed;
-        });
+        std::uint64_t ready = 0;
+        for (auto sync = sync_mask; sync; sync &= sync - 1) {
+            const auto index = static_cast<std::size_t>(std::countr_zero(sync));
+            if (channels[index].state.load(std::memory_order_seq_cst) == State::Completed)
+                ready |= channel_bit(index);
+        }
+        return ready;
     }
 
     CpuTimeSource cpu_time_source;
@@ -316,9 +398,14 @@ void GuestExecutionCoordinator::stop() noexcept
 {
     {
         std::lock_guard lock { impl_->mutex };
-        impl_->stopping = true;
+        impl_->stopping.store(true, std::memory_order_seq_cst);
     }
+#if defined(__aarch64__) && defined(HWCAP_EVTSTRM)
+    asm volatile("sev" ::: "memory");
+#endif
     for (auto& channel : impl_->channels) {
+        std::unique_lock lock { channel.work_mutex };
+        lock.unlock();
         channel.work_available.notify_one();
         channel.request_interrupt();
     }
@@ -350,22 +437,26 @@ void GuestExecutionCoordinator::submit_request(std::size_t channel_index,
     auto& channel = impl_->channels[channel_index];
     if (channel.state != Impl::State::Idle)
         throw std::logic_error { "guest execution channel is occupied" };
-    // Only the control owner installs or retires request pointers. During
-    // refill the unused tail can be much wider than the active set.
-    auto remaining = impl_->outstanding;
-    for (const auto& other : impl_->channels) {
-        if (!remaining)
-            break;
-        if (!other.request)
-            continue;
-        --remaining;
-        if (other.request->cpu == request.cpu ||
+    // Async admission already reserves a unique CPU, pool slot and processor.
+    const auto duplicate = [&] {
+        auto remaining = impl_->outstanding;
+        for (const auto& other : impl_->channels) {
+            if (!remaining)
+                break;
+            if (!other.request)
+                continue;
+            --remaining;
+            if (other.request->cpu == request.cpu ||
                 (other.request->cpu->execution_pool_ == request.cpu->execution_pool_ &&
                     other.request->execution_slot == request.execution_slot) ||
                 (request.scheduled_processor &&
                     request.scheduled_processor == other.request->scheduled_processor))
-            throw std::logic_error { "guest CPU already has an outstanding request" };
-    }
+                return true;
+        }
+        return false;
+    };
+    if (!async && duplicate())
+        throw std::logic_error { "guest CPU already has an outstanding request" };
     if (async) {
 #if defined(__ANDROID__)
         // Discover capacity against the pre-split session mask. Newly created
@@ -400,12 +491,14 @@ void GuestExecutionCoordinator::publish(GuestExecutionRequest& request,
     channel.async = async;
     channel.activate_interrupt(request);
     ++impl_->outstanding;
+    if (!async && impl_->uses_mask())
+        impl_->sync_mask |= channel_bit(request.channel());
     channel.state.store(control_owner ? Impl::State::Running : Impl::State::Submitted,
         std::memory_order_seq_cst);
     if (!control_owner && channel.worker_sleeping.load(std::memory_order_seq_cst)) {
         // Cross the waiter's park transition, then let it reacquire the
         // mutex immediately. A spinning worker needs no notification.
-        std::unique_lock lock { impl_->mutex };
+        std::unique_lock lock { channel.work_mutex };
         if (!channel.worker_sleeping.load(std::memory_order_seq_cst))
             return;
         lock.unlock();
@@ -413,15 +506,27 @@ void GuestExecutionCoordinator::publish(GuestExecutionRequest& request,
     }
 }
 
-GuestExecutionRequest* GuestExecutionCoordinator::release_channel(
-    std::size_t index, std::size_t* collected_async)
+bool GuestExecutionCoordinator::any_completed() const noexcept
+{
+    if (impl_->uses_mask())
+        return completed_mask_.load(std::memory_order_seq_cst) != 0 ||
+            impl_->completed_sync_mask() != 0;
+    return std::ranges::any_of(impl_->channels, [](const auto& channel) {
+        return channel.state.load(std::memory_order_seq_cst) == Impl::State::Completed;
+    });
+}
+
+GuestExecutionRequest* GuestExecutionCoordinator::release_channel(std::size_t index, bool batch)
 {
     auto& channel = impl_->channels[index];
     channel.retire_interrupt();
     auto* request = std::exchange(channel.request, nullptr);
-    if (channel.async) {
-        if (collected_async)
-            ++*collected_async;
+    if (!channel.async) {
+        if (impl_->uses_mask())
+            impl_->sync_mask &= ~channel_bit(index);
+    } else if (!batch) {
+        if (impl_->uses_mask())
+            completed_mask_.fetch_and(~channel_bit(index), std::memory_order_release);
         else
             completed_count_.fetch_sub(1, std::memory_order_release);
     }
@@ -434,7 +539,11 @@ GuestExecutionRequest* GuestExecutionCoordinator::wait()
 {
     if (!impl_->outstanding)
         return nullptr;
-    impl_->wait_for_completion([this] { return impl_->any_completed(); });
+    impl_->wait_for_completion([this] { return any_completed(); });
+    if (impl_->uses_mask()) {
+        const auto ready = completed_mask_.load(std::memory_order_acquire) | impl_->completed_sync_mask();
+        return release_channel(static_cast<std::size_t>(std::countr_zero(ready)));
+    }
     for (std::size_t i = 0; i < impl_->channels.size(); ++i)
         if (impl_->channels[i].state.load(std::memory_order_acquire) == Impl::State::Completed)
             return release_channel(i);
@@ -465,13 +574,31 @@ void GuestExecutionCoordinator::interrupt_channel(std::size_t index)
 void GuestExecutionCoordinator::collect(std::vector<std::size_t>& completed)
 {
     completed.clear();
+    if (impl_->uses_mask()) {
+        const auto collected_bits = completed_mask_.load(std::memory_order_acquire);
+        auto mask = collected_bits | impl_->completed_sync_mask();
+        if (!mask)
+            return;
+        completed.reserve(impl_->outstanding);
+        for (; mask; mask &= mask - 1) {
+            const auto index = static_cast<std::size_t>(std::countr_zero(mask));
+            completed.push_back(index);
+            release_channel(index, true);
+        }
+        // The single owner cannot refill until this batch has been retired.
+        // Preserve bits published concurrently by other workers.
+        if (collected_bits)
+            completed_mask_.fetch_and(~collected_bits, std::memory_order_release);
+        return;
+    }
     completed.reserve(impl_->outstanding);
     std::size_t collected_async = 0;
     for (std::size_t i = 0; i < impl_->channels.size(); ++i) {
         if (impl_->channels[i].state.load(std::memory_order_acquire) != Impl::State::Completed)
             continue;
         completed.push_back(i);
-        release_channel(i, &collected_async);
+        collected_async += impl_->channels[i].async;
+        release_channel(i, true);
         if (!impl_->outstanding)
             break;
     }
@@ -493,32 +620,55 @@ void GuestExecutionCoordinator::wait_any(Clock::time_point deadline,
     std::vector<std::size_t>& completed)
 {
     using namespace std::chrono_literals;
-    completed.clear();
-    if (!impl_->outstanding)
+    if (!impl_->outstanding) {
+        completed.clear();
         return;
-    // The count can lead Completed by one store. Keep probing through that
-    // gap instead of parking before the worker transfers ownership.
+    }
+    const bool masked = impl_->uses_mask();
+    const auto host_ready = [&] {
+        return host_completions_.generation() != polled_completion_generation_;
+    };
     const auto ready = [&] {
-        if (!has_completed_async() && host_completions_.generation() == polled_completion_generation_)
-            return false;
-        collect(completed);
-        return !completed.empty() || host_completions_.generation() != polled_completion_generation_;
+        if (masked)
+            return completed_mask_.load(std::memory_order_acquire) != 0 || host_ready();
+        // Wide pools increment the advisory count before publishing Completed.
+        return host_ready() || (completed_count_.load(std::memory_order_acquire) && any_completed());
     };
     if (ready())
-        return;
+        return collect(completed);
     auto& spin = impl_->completion_spin;
     auto budget = std::chrono::nanoseconds { spin };
+#if defined(__aarch64__) && defined(HWCAP_EVTSTRM)
+    bool allow_event_wait = masked && !host_completion_pending_;
+#endif
     if (deadline != Clock::time_point::max()) {
         const auto now = Clock::now();
-        if (now >= deadline) {
-            collect(completed);
-            return;
-        }
-        budget = std::min(budget, std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now));
+        if (now >= deadline)
+            return collect(completed);
+        const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now);
+#if defined(__aarch64__) && defined(HWCAP_EVTSTRM)
+        allow_event_wait = allow_event_wait && remaining >= 120us;
+#endif
+        budget = std::min(budget, remaining);
     }
-    if (spin_until(budget, ready)) {
-        spin = std::min(spin + 1us, 10us);
-        return;
+    const auto probe = [&]() -> std::pair<bool, bool> {
+#if defined(__aarch64__) && defined(HWCAP_EVTSTRM)
+        if (allow_event_wait && has_event_stream()) {
+            static_assert(sizeof(completed_mask_) == sizeof(std::uint64_t));
+            const auto wait = wait_for_event(budget, [&] {
+                std::uint64_t mask;
+                asm volatile("ldxr %x0, [%1]" : "=&r"(mask) : "r"(&completed_mask_) : "memory");
+                return !mask && !host_ready();
+            });
+            return { wait.ready, wait.within_budget };
+        }
+#endif
+        const bool hit = spin_until(budget, ready);
+        return { hit, hit };
+    };
+    if (const auto [hit, within_budget] = probe(); hit) {
+        spin = within_budget ? std::min(spin + 1us, 10us) : std::max(spin / 2, 1us);
+        return collect(completed);
     }
     // Long compute slices and host waits should go straight back to sleep
     // after a short probe. Only nearby completions grow the next probe.
@@ -529,7 +679,7 @@ void GuestExecutionCoordinator::wait_any(Clock::time_point deadline,
     if (!clipped || Clock::now() < deadline)
         impl_->wait_for_completion([this] {
             return host_completions_.generation(std::memory_order_seq_cst) != polled_completion_generation_ ||
-                impl_->any_completed();
+                any_completed();
         }, deadline);
     collect(completed);
 }
@@ -540,6 +690,8 @@ void GuestExecutionCoordinator::wait_channel(std::size_t index)
     if (channel.state.load(std::memory_order_acquire) == Impl::State::Idle)
         return;
     impl_->wait_for_completion([&] {
+        if (channel.async && impl_->uses_mask())
+            return (completed_mask_.load(std::memory_order_seq_cst) & channel_bit(index)) != 0;
         return channel.state.load(std::memory_order_seq_cst) == Impl::State::Completed;
     });
     release_channel(index);
@@ -548,6 +700,11 @@ void GuestExecutionCoordinator::wait_channel(std::size_t index)
 void GuestExecutionCoordinator::drain_all(std::vector<std::size_t>& completed)
 {
     impl_->wait_for_completion([this] {
+        if (impl_->uses_mask()) {
+            const auto ready = completed_mask_.load(std::memory_order_seq_cst) |
+                impl_->completed_sync_mask();
+            return static_cast<std::size_t>(std::popcount(ready)) == impl_->outstanding;
+        }
         return std::ranges::none_of(impl_->channels, [](const auto& channel) {
             const auto state = channel.state.load(std::memory_order_seq_cst);
             return state == Impl::State::Submitted || state == Impl::State::Running;
@@ -624,7 +781,7 @@ void GuestExecutionCoordinator::run_window(
                 std::rethrow_exception(execution_error);
         }
         while (impl_->outstanding != 0U) {
-            impl_->wait_for_completion([this] { return impl_->any_completed(); },
+            impl_->wait_for_completion([this] { return any_completed(); },
                 service_host ? next_host_service : Clock::time_point::max());
             for (std::size_t i = 0; i < impl_->channels.size(); ++i)
                 if (impl_->channels[i].state.load(std::memory_order_acquire) == Impl::State::Completed)
@@ -728,9 +885,8 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
             request.host_deadline = std::min(request.host_deadline, *request.absolute_deadline);
             // Avoid acquiring a VM lease for an expired turn. With no lease,
             // the entry sample below already checks the same deadline.
-            if (execution::GuestCooperationScope::requested() ||
-                (request.exclusive_memory && request.host_deadline != Clock::time_point::max() &&
-                    Clock::now() >= request.host_deadline)) {
+            if (request.exclusive_memory && (execution::GuestCooperationScope::requested() ||
+                (request.host_deadline != Clock::time_point::max() && Clock::now() >= request.host_deadline))) {
                 request.skipped_before_entry = true;
                 request.result.host_yielded = true;
                 return;
@@ -780,42 +936,25 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
         auto deadline = std::min(request.host_deadline, entered + request.host_slice_budget);
         if (request.new_host_turn)
             request.host_deadline = deadline;
-        // A recovery step has no cooperative timer. Admit one instruction
-        // only if the external deadlines still allow execution at entry.
-        if (request.progress_step && deadline > entered) {
-            enter();
+        if (deadline <= entered) {
+            request.skipped_before_entry = !request.native_dispatch;
+            request.result.host_yielded = true;
+            return;
+        }
+        // Entry already checked cooperation and capped the first run by
+        // both deadlines. Only a resumed turn needs a fresh sample.
+        enter();
+        if (request.progress_step) {
             request.result = request.cpu->step(request.execution_slot);
             return;
         }
-        bool entered_cpu = false;
-        for (;;) {
-            const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                deadline - (entered_cpu ? Clock::now() : entered));
-            if (remaining <= std::chrono::nanoseconds::zero() ||
-                (request.absolute_deadline && execution::GuestCooperationScope::requested())) {
-                request.skipped_before_entry = !entered_cpu && !request.native_dispatch;
-                request.result.host_yielded = true;
-                break;
-            }
-            if (!entered_cpu) {
-                enter();
-                entered_cpu = true;
-                request.result = request.cpu->run_cooperatively(request.tick_budget,
-                    std::min(remaining, request.host_slice_budget), request.execution_slot);
-            } else {
-                auto part = request.cpu->run_cooperatively(
-                    request.tick_budget - request.result.ticks_consumed,
-                    std::min(remaining, request.host_slice_budget), request.execution_slot);
-                const auto backend_switch = part.backend_switch;
-                accumulate_cpu_run(request.result, std::move(part));
-                request.result.backend_switch = backend_switch;
-            }
-            if (!request.continuation ||
-                (request.cooperation_signal && (!request.native_dispatch ||
+        request.result = request.cpu->run_cooperatively(request.tick_budget,
+            std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - entered), request.execution_slot);
+        while (request.continuation && request.result.reason == Dynarmic::HaltReason::UserDefined5) {
+            if ((request.cooperation_signal && (!request.native_dispatch ||
                     execution::GuestCooperationScope::requested())) ||
                 request.commit_signal ||
                 (request.result.file_page_fault && !request.exclusive_memory) ||
-                request.result.reason != Dynarmic::HaltReason::UserDefined5 ||
                 request.result.host_yielded || request.result.fault ||
                 request.result.architectural_exception ||
                 !request.result.exception.empty() || request.result.debug_breakpoint ||
@@ -832,6 +971,18 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
             // ticks remain in result, while the next run supplies the stop.
             request.result.reason = {};
             request.result.svc.reset();
+            const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                deadline - Clock::now());
+            if (remaining <= std::chrono::nanoseconds::zero() ||
+                (request.absolute_deadline && execution::GuestCooperationScope::requested())) {
+                request.result.host_yielded = true;
+                break;
+            }
+            auto part = request.cpu->run_cooperatively(
+                request.tick_budget - request.result.ticks_consumed,
+                std::min(remaining, request.host_slice_budget), request.execution_slot);
+            request.result.backend_switch = part.backend_switch;
+            accumulate_cpu_run(request.result, std::move(part));
         }
     } catch (...) {
         request.error = std::current_exception();
@@ -850,27 +1001,44 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
     std::unique_lock lock { impl_->mutex };
     auto& channel = impl_->channels[index];
     lock.unlock();
+    std::unique_lock work_lock { channel.work_mutex, std::defer_lock };
     const auto ready = [&] {
         return channel.state.load(std::memory_order_acquire) == Impl::State::Submitted ||
             impl_->stopping.load(std::memory_order_acquire);
     };
     using namespace std::chrono_literals;
+    const auto wait_for_refill = [&](std::chrono::microseconds budget) -> std::pair<bool, bool> {
+#if defined(__aarch64__) && defined(HWCAP_EVTSTRM)
+        if (has_event_stream()) {
+            static_assert(sizeof(channel.state) == sizeof(std::uint32_t));
+            const auto wait = wait_for_event(budget, [&] {
+                std::uint32_t state;
+                asm volatile("ldxr %w0, [%1]" : "=&r"(state) : "r"(&channel.state) : "memory");
+                return state != static_cast<std::uint32_t>(Impl::State::Submitted) &&
+                    !impl_->stopping.load(std::memory_order_acquire);
+            });
+            return { wait.ready, wait.within_budget };
+        }
+#endif
+        const bool hit = spin_until(budget, ready);
+        return { hit, hit };
+    };
     auto refill_spin = 12us;
 #if defined(__ANDROID__)
     unsigned affinity_retry = 0;
 #endif
     for (;;) {
         if (!ready()) {
-            lock.lock();
+            work_lock.lock();
             channel.worker_sleeping.store(true, std::memory_order_seq_cst);
             // Completed may still await collection, and Running may belong
             // to the control owner. Only Submitted gives this worker a turn.
-            channel.work_available.wait(lock, [&] {
+            channel.work_available.wait(work_lock, [&] {
                 return channel.state.load(std::memory_order_seq_cst) == Impl::State::Submitted ||
                     impl_->stopping.load(std::memory_order_acquire);
             });
             channel.worker_sleeping.store(false, std::memory_order_release);
-            lock.unlock();
+            work_lock.unlock();
         }
         if (channel.state.load(std::memory_order_acquire) != Impl::State::Submitted)
             return;
@@ -887,21 +1055,27 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
         channel.state.store(Impl::State::Running, std::memory_order_relaxed);
         const bool async = channel.async;
         execute_on_channel(*channel.request);
-        if (async)
-            completed_count_.fetch_add(1, std::memory_order_acq_rel);
-        channel.state.store(Impl::State::Completed, std::memory_order_seq_cst);
+        // Masked async waiters test only the bit. Its SC publication orders
+        // Completed before collection and precedes wake_control's SC probe.
+        // State-scanning waiters need the same SC edge on Completed itself.
+        if (async && impl_->uses_mask()) {
+            channel.state.store(Impl::State::Completed, std::memory_order_release);
+            completed_mask_.fetch_or(channel_bit(index), std::memory_order_seq_cst);
+        } else {
+            if (async)
+                completed_count_.fetch_add(1, std::memory_order_acq_rel);
+            channel.state.store(Impl::State::Completed, std::memory_order_seq_cst);
+        }
         impl_->wake_control();
         if (async && !ready()) {
-            // A quick refill is evidence for a short burst. Back off when
-            // the owner is still busy with the previous completion. If it
-            // collected us during the spin, keep probing for a nearby refill.
-            bool refilled = spin_until(refill_spin, ready);
+            // Keep the full SVC refill window even after a slow turn.
+            auto [refilled, within_budget] = wait_for_refill(refill_spin);
             // Collection can consume almost the whole probe when the owner
             // had to wake. Allow one short commit-to-refill interval only
             // after ownership has actually returned to the scheduler.
             if (!refilled && channel.state.load(std::memory_order_acquire) == Impl::State::Idle)
-                refilled = spin_until(4us, ready);
-            if (refilled)
+                within_budget = spin_until(4us, ready);
+            if (within_budget)
                 refill_spin = std::min(refill_spin + 2us, 20us);
             else if (channel.state.load(std::memory_order_acquire) == Impl::State::Completed)
                 refill_spin = std::max(refill_spin / 2, 2us);

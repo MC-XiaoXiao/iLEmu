@@ -92,7 +92,7 @@ namespace {
     std::optional<KernelSharedState::MountEntry> mounted_volume_for_path(
         KernelSharedState& state, std::string_view path)
     {
-        const std::scoped_lock lock { state.filesystem_mutex };
+        const std::shared_lock lock { state.filesystem_mutex };
         const KernelSharedState::MountEntry* selected = nullptr;
         for (const auto& mount : state.mounts) {
             if (on_mount(path, mount.path) &&
@@ -219,7 +219,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::filesystem_control(
     if (host.empty())
         return ReturnValue::failure(permission_denied);
     {
-        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        const std::shared_lock lock { shared_state_->filesystem_mutex };
         if (const auto status = check_assumed_guest_search_locked(*path, follow))
             return ReturnValue::failure(status);
         if (const auto status = check_guest_search_locked(host))
@@ -250,7 +250,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::filesystem_control(
         if (mtime) {
             time = *mtime;
         } else {
-            const std::scoped_lock lock { shared_state_->filesystem_mutex };
+            const std::shared_lock lock { shared_state_->filesystem_mutex };
             const auto directory = rootfs_ / std::filesystem::path(mount->path).relative_path();
             const auto metadata = guest_vnode_metadata_locked(directory, true);
             if (!metadata)
@@ -306,7 +306,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getattrlist(
         return ReturnValue::failure(invalid_argument);
     std::vector<std::byte> result;
     {
-        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        const std::shared_lock lock { shared_state_->filesystem_mutex };
         if (const auto status = check_assumed_guest_search_locked(*path, follow))
             return ReturnValue::failure(status);
         const auto& overrides = shared_state_->hfs_metadata_overrides;
@@ -431,7 +431,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getdirentries64(
         return ReturnValue::failure(invalid_argument);
     {
         const auto label = seatbelt_label();
-        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        const std::shared_lock lock { shared_state_->filesystem_mutex };
         if (const auto denied = check_seatbelt_fd_locked(
                 label, "file-read-data", file->second))
             return ReturnValue::failure(denied);
@@ -519,7 +519,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
     if (number == 347) { // getfsstat64
         std::vector<KernelSharedState::MountEntry> mounts;
         {
-            const std::scoped_lock lock { shared_state_->filesystem_mutex };
+            const std::shared_lock lock { shared_state_->filesystem_mutex };
             if (args[0] == 0)
                 return { .first = shared_state_->mounts.size() };
             mounts = shared_state_->mounts;
@@ -533,7 +533,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
         if (count * statfs64_size >
             std::numeric_limits<std::uint64_t>::max() - args[0])
             return ReturnValue::failure(bad_address);
-        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        const std::shared_lock lock { shared_state_->filesystem_mutex };
         for (std::size_t index = 0; index < count; ++index) {
             if (label) {
                 const auto host = rootfs_ / std::filesystem::path(mounts[index].path).relative_path();
@@ -566,7 +566,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
             ::stat(host.c_str(), &status) < 0)
             return ReturnValue::failure(host_error());
         if (label) {
-            const std::scoped_lock lock { shared_state_->filesystem_mutex };
+            const std::shared_lock lock { shared_state_->filesystem_mutex };
             const auto metadata = disk ? std::nullopt : guest_vnode_metadata_locked(host, true);
             const auto mode = disk ? bsd::hfs_disk::node_mode
                 : metadata ? metadata->mode : status.st_mode;
@@ -582,7 +582,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
             guest = "/";
         } else {
             if (label) {
-                const std::scoped_lock lock { shared_state_->filesystem_mutex };
+                const std::shared_lock lock { shared_state_->filesystem_mutex };
                 if (const auto denied = check_seatbelt_fd_locked(
                         label, "file-read-metadata", file->second))
                     return ReturnValue::failure(denied);
@@ -595,7 +595,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
     if (!mount)
         return ReturnValue::failure(no_entry);
     const auto bytes = [&] {
-        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        const std::shared_lock lock { shared_state_->filesystem_mutex };
         return mounted_statfs64(hfs_volumes_, *mount);
     }();
     if (!memory_.copy_to_user(args[1], bytes))
@@ -648,7 +648,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mount_filesystem(
     if (partition->character)
         return ReturnValue::failure(not_block_device);
     {
-        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        const std::shared_lock lock { shared_state_->filesystem_mutex };
         const auto& volume =
             hfs_volumes_.for_mounted_device(partition->block_name());
         if (volume.mounted_device != partition->block_name() ||

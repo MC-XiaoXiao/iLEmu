@@ -34,20 +34,23 @@ public:
     }
     void subscribe(Subscription& task, const Mask& mask)
     {
-        if (source_.matches(task) && task.mask == mask)
+        if (source_.subscribed(task, mask))
             return;
         std::lock_guard lock { writers_ };
-        source_.update_subscription(task, mask);
         // Include a transition racing first registration, but do not count
         // unrelated writes between the negative observation and this lock.
-        task.dirty->generation.store(source_.latest(mask), std::memory_order_release);
+        source_.update_subscription(task, mask, latest(mask));
     }
     [[nodiscard]] bool dirty_since(const Subscription& task, std::uint64_t observed) const
     {
-        return source_.dirty_since(task, observed);
+        return !task.mask.none() && source_.dirty_since(task, observed);
     }
     [[nodiscard]] std::uint64_t snapshot() const { return source_.snapshot(); }
-    [[nodiscard]] std::uint64_t latest(const Mask& mask) const { return source_.latest(mask); }
+    [[nodiscard]] std::uint64_t latest(const Mask& mask) const
+    {
+        // I/O only publishes per-object enqueues, never Mach topology changes.
+        return mask.none() ? 0 : source_.latest(mask);
+    }
 
 private:
     std::mutex writers_;
@@ -137,9 +140,11 @@ public:
             signal_->notify();
     }
 
-    void begin() noexcept
+    // The exchange also observes invalidation of the previous publication.
+    bool begin() noexcept
     {
-        poll_after_.exchange(never, std::memory_order_acq_rel);
+        return poll_after_.exchange(never, std::memory_order_acq_rel) == 0 ||
+            poll_host_after_ns_.load(std::memory_order_relaxed) <= 0;
     }
 
     void publish(std::uint64_t guest, std::int64_t host, std::uint8_t interest) noexcept

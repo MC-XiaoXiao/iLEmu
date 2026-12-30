@@ -397,7 +397,7 @@ std::uint32_t Arm64DarwinKernel::check_seatbelt_file_path_query(
     const bool reads = operation == "file-read-data";
     if (reads && path.front() != '/')
         return error::operation_not_permitted;
-    const std::scoped_lock lock { shared_state_->filesystem_mutex };
+    const std::shared_lock lock { shared_state_->filesystem_mutex };
     const auto search = reads ? check_assumed_guest_search_locked(path)
                               : check_guest_path_search_locked(path, true);
     if (search)
@@ -694,7 +694,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::static_content_hint(int fd)
         return ReturnValue::failure(error::bad_file_descriptor);
     const auto& opened = file->second;
     const auto label = seatbelt_label();
-    const std::scoped_lock lock { shared_state_->filesystem_mutex };
+    const std::shared_lock lock { shared_state_->filesystem_mutex };
     const auto relative = opened.path.lexically_relative(rootfs_);
     if (relative.empty() || *relative.begin() == "..")
         return ReturnValue::failure(error::inappropriate_ioctl);
@@ -1071,8 +1071,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
             if (const auto existing = guest_vnode_metadata_locked(host, follow)) {
                 if (exclusive)
                     return ReturnValue::failure(error::file_exists);
-                const auto permissions = (access != flags::write_only ? R_OK : 0) |
-                                         (writes ? W_OK : 0);
+                const auto permissions = (access != flags::write_only ? R_OK : 0U) |
+                                         (writes ? W_OK : 0U);
                 if (!guest_vnode_allows(*existing, permissions))
                     return ReturnValue::failure(error::permission_denied);
             } else if (creates && writable) {
@@ -1510,7 +1510,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::disk_ioctl(
     case 0x40086419U: { // DKIOCGETBLOCKCOUNT
         std::uint64_t size;
         if (file->second.description->hfs_device_offset.has_value()) {
-            const std::scoped_lock lock { shared_state_->filesystem_mutex };
+            const std::shared_lock lock { shared_state_->filesystem_mutex };
             const auto& volume = hfs_volumes_.for_mounted_device(disk->block_name());
             size = hfs::VolumeLayout::device_size(volume);
         } else {

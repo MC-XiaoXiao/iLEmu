@@ -7,9 +7,13 @@ namespace ilemu {
 bool AddressSpace::prepare_file_access(std::uint32_t address,
     std::size_t size, MemoryPermission access, const ExecutionMemoryContext* context)
 {
-    if (!file_pager_ || !(context ? context->file_faults_ : FilePageFaultScope::enabled()) ||
-        size == 0 ||
+    // A negative probe must not consult mutable VM metadata. Positive
+    // probes still use the live mappings under the gate.
+    const auto span = pager_span_.load(std::memory_order_acquire);
+    if (!span.last || address > span.last || !file_pager_ || !size ||
         size > (std::uint64_t { 1 } << 32U) - address)
+        return true;
+    if (std::uint64_t { address } + size <= span.first)
         return true;
     // A serialized execution scope already owns the metadata. The common
     // resident scalar callback cannot need a pager, even on a file mapping.
@@ -17,6 +21,14 @@ bool AddressSpace::prepare_file_access(std::uint32_t address,
         if (const auto* page = find_page_locked(address); page && page->backing)
             return true;
     }
+    return prepare_file_page_in(address, size, access, context);
+}
+
+bool AddressSpace::prepare_file_page_in(std::uint32_t address,
+    std::size_t size, MemoryPermission access, const ExecutionMemoryContext* context)
+{
+    if (!(context ? context->file_faults_ : FilePageFaultScope::enabled()))
+        return true;
     // Preparation observes mapping metadata only. The checked access drains
     // conflicting native leases before reading or writing guest bytes.
     auto lock = metadata_lock(context);
@@ -41,8 +53,7 @@ bool AddressSpace::prepare_file_access(std::uint32_t address,
         auto& mapping = entry->second;
         // These sources never require asynchronous vnode I/O, including
         // transformed windows. The actual fault still validates each page.
-        if (mapping.backing->immutable_file_view || mapping.backing->immutable_snapshot ||
-            mapping.backing->shared_anonymous_pages) {
+        if (!mapping.needs_pager()) {
             base = mapping.end - page_size;
             continue;
         }

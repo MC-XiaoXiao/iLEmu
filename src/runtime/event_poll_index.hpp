@@ -20,6 +20,11 @@ class EventPollIndex {
     using DirtySet = EventPollGate::DirtySet;
     using Mask = DirtySet::Mask;
 
+    static constexpr std::size_t active_words(std::size_t count)
+    {
+        return (std::min(count, DirtySet::capacity) + 63) / 64;
+    }
+
     static void set(Mask& mask, std::size_t slot, bool enabled)
     {
         const auto bit = std::uint64_t { 1 } << (slot % 64);
@@ -35,14 +40,36 @@ public:
         std::uint64_t repark { }, negative { }, topology { }, race { }, other { };
     } rearms;
 
+    // No epoch fanout or expired deadline. Claim each published word on
+    // the first pass, skipping the clean prefix entirely in next().
+    [[nodiscard]] bool begin_dirty(DirtySet& dirty, std::size_t count)
+    {
+        active_words_ = active_words(count);
+        word_ = active_words_;
+        for (std::size_t w = 0; w < active_words_; ++w) {
+            auto& word = dirty.words[w];
+            if (word.load(std::memory_order_acquire)) {
+                word_ = std::min(word_, w);
+                ready_[w] = dirty_[w] = word.exchange(0, std::memory_order_acq_rel);
+            } else if (w > word_) {
+                ready_[w] = 0;
+            }
+        }
+        return word_ != active_words_;
+    }
+
     void begin(DirtySet& dirty, bool full, bool io_changed, bool hid_changed,
         bool file_changed, bool vnode_changed, bool process_changed, bool fsevents_changed,
-        bool graphics_changed = false, bool mach_changed = false)
+        bool graphics_changed = false, bool mach_changed = false,
+        std::size_t count = DirtySet::capacity)
     {
         word_ = 0;
+        // Above capacity the session visits all runtimes directly.
+        active_words_ = active_words(count);
         const bool epoch_changed = graphics_changed || mach_changed || io_changed || hid_changed ||
             file_changed || vnode_changed || process_changed || fsevents_changed;
-        for (std::size_t w = 0; w < ready_.size(); ++w) {
+        const auto words = full ? ready_.size() : active_words_;
+        for (std::size_t w = 0; w < words; ++w) {
             // Never clear a producer bit after polling its kernel. A racing
             // invalidation either joins this pass or survives for the next.
             // Clean words need no ownership transfer. A publication after
@@ -50,27 +77,27 @@ public:
             auto& word = dirty.words[w];
             dirty_[w] = full || word.load(std::memory_order_acquire)
                 ? word.exchange(0, std::memory_order_acq_rel) : 0;
-            ready_[w] = dirty_[w];
-            if (!epoch_changed)
-                continue;
-            if (graphics_changed)
-                ready_[w] |= graphics_[w];
-            if (mach_changed)
-                ready_[w] |= mach_[w];
-            if (io_changed)
-                ready_[w] |= io_[w];
-            if (hid_changed)
-                ready_[w] |= hid_[w];
-            if (file_changed)
-                ready_[w] |= file_[w];
-            if (vnode_changed)
-                ready_[w] |= vnode_[w];
-            if (process_changed)
-                ready_[w] |= process_[w];
-            if (fsevents_changed)
-                ready_[w] |= fsevents_[w];
+            auto ready = dirty_[w];
+            if (epoch_changed) {
+                if (graphics_changed)
+                    ready |= graphics_[w];
+                if (mach_changed)
+                    ready |= mach_[w];
+                if (io_changed)
+                    ready |= io_[w];
+                if (hid_changed)
+                    ready |= hid_[w];
+                if (file_changed)
+                    ready |= file_[w];
+                if (vnode_changed)
+                    ready |= vnode_[w];
+                if (process_changed)
+                    ready |= process_[w];
+                if (fsevents_changed)
+                    ready |= fsevents_[w];
+            }
+            before_deadlines_[w] = ready_[w] = ready;
         }
-        before_deadlines_ = ready_;
         if (full) {
             armed_.fill(0);
             subscribed_.fill(0);
@@ -94,7 +121,7 @@ public:
         if (now < earliest_.guest && host < earliest_.host)
             return;
         earliest_ = {};
-        for (std::size_t w = 0; w < armed_.size(); ++w) {
+        for (std::size_t w = 0; w < active_words_; ++w) {
             for (auto bits = armed_[w] & ~ready_[w]; bits; bits &= bits - 1U) {
                 const auto slot = w * 64 + static_cast<std::size_t>(std::countr_zero(bits));
                 const auto& deadline = deadlines_[slot];
@@ -108,12 +135,16 @@ public:
 
     [[nodiscard]] std::uint64_t next_guest_deadline() const { return earliest_.guest; }
     [[nodiscard]] std::int64_t next_host_deadline() const { return earliest_.host; }
+    [[nodiscard]] bool was_dirty(std::size_t slot) const noexcept
+    {
+        return (dirty_[slot / 64] & (std::uint64_t { 1 } << (slot % 64))) != 0;
+    }
 
     [[nodiscard]] std::size_t next()
     {
-        while (word_ < ready_.size() && !ready_[word_])
+        while (word_ < active_words_ && !ready_[word_])
             ++word_;
-        if (word_ == ready_.size())
+        if (word_ == active_words_)
             return DirtySet::capacity;
         auto& bits = ready_[word_];
         const auto slot = word_ * 64 + static_cast<std::size_t>(std::countr_zero(bits));
@@ -196,7 +227,7 @@ private:
     Mask vnode_ { }, process_ { }, fsevents_ { }, graphics_ { }, mach_ { };
     Mask dirty_ { }, before_deadlines_ { }, rearm_ { }, subscribed_ { };
     std::array<EventDelivery, DirtySet::capacity> reason_ { };
-    std::size_t word_ { };
+    std::size_t word_ { }, active_words_ { };
 };
 
 } // namespace ilemu::runtime_detail
