@@ -528,16 +528,41 @@ namespace {
         struct Entry {
             std::uint64_t architecture;
             std::shared_ptr<const MachOImage> image;
+            std::uint64_t heap;
+            std::uint64_t mapped;
         };
+        struct Segment {
+            std::size_t capacity;
+            std::uint64_t mapped_budget;
+            std::list<Entry> recent {};
+            std::uint64_t heap {};
+            std::uint64_t mapped {};
+
+            void retire(std::list<Entry>::iterator it, std::list<Entry>& retired)
+            {
+                heap -= it->heap;
+                mapped -= it->mapped;
+                retired.splice(retired.end(), recent, it);
+            }
+        };
+        static constexpr std::uint64_t mib = 1024U * 1024U;
+        static constexpr std::uint64_t heap_budget = 32 * mib; // Per segment.
         std::mutex mutex;
-        std::list<Entry> recent;
-        std::uint64_t bytes {};
+        Segment regular { 64, 64 * mib };
+        Segment large { 6, 128 * mib };
+
+        // Route by the opened container, including for selected FAT slices.
+        Segment& segment(const GuestFileGeneration& generation)
+        {
+            return generation.file_size <= 4 * mib ? regular : large;
+        }
 
         std::shared_ptr<const MachOImage> find(const std::filesystem::path& path,
             const GuestFileGeneration& generation, std::uint64_t architecture,
             const ContentIdentity& identity)
         {
             std::lock_guard lock { mutex };
+            auto& recent = segment(generation).recent;
             for (auto it = recent.begin(); it != recent.end(); ++it) {
                 const auto& image = *it->image;
                 if (it->architecture == architecture && image.file_generation() == generation &&
@@ -550,28 +575,33 @@ namespace {
             return {};
         }
 
-        void insert(const MachOImage& image, std::uint64_t architecture)
+        void insert(const MachOImage& image, std::uint64_t architecture,
+            std::uint64_t heap, std::uint64_t mapped)
         {
-            constexpr auto budget = 32U * 1024U * 1024U;
-            if (image.file_size() > budget)
+            if (!image.file_generation())
+                return;
+            auto& target = segment(*image.file_generation());
+            if (heap > heap_budget || mapped > target.mapped_budget)
                 return;
             auto copy = std::make_shared<const MachOImage>(image);
             std::list<Entry> retired;
             std::lock_guard lock { mutex };
-            for (auto it = recent.begin(); it != recent.end(); ++it) {
-                if (it->architecture == architecture &&
-                    it->image->path().native() == image.path().native()) {
-                    bytes -= it->image->file_size();
-                    retired.splice(retired.end(), recent, it);
-                    break;
+            // A replacement may have crossed the size threshold.
+            for (auto* tier : { &regular, &large }) {
+                for (auto it = tier->recent.begin(); it != tier->recent.end(); ++it) {
+                    if (it->architecture == architecture &&
+                        it->image->path().native() == image.path().native()) {
+                        tier->retire(it, retired);
+                        break;
+                    }
                 }
             }
-            recent.push_front({ architecture, std::move(copy) });
-            bytes += image.file_size();
-            while (recent.size() > 32 || bytes > budget) {
-                bytes -= recent.back().image->file_size();
-                retired.splice(retired.end(), recent, std::prev(recent.end()));
-            }
+            target.recent.push_front({ architecture, std::move(copy), heap, mapped });
+            target.heap += heap;
+            target.mapped += mapped;
+            while (target.recent.size() > target.capacity || target.heap > heap_budget ||
+                   target.mapped > target.mapped_budget)
+                target.retire(std::prev(target.recent.end()), retired);
         }
     };
 
@@ -1055,6 +1085,38 @@ struct MachOImage::SignatureCache {
     std::once_flag once;
     std::optional<CodeSignature> result;
 };
+
+// Charge the retained copy's metadata, including nested allocations. Vector
+// copies retain the live elements, while a shared byte snapshot keeps capacity.
+std::uint64_t MachOImage::cache_heap_bytes() const
+{
+    const auto storage = [](const auto& items) -> std::uint64_t {
+        return std::uint64_t { items.size() } * sizeof(items.front());
+    };
+    std::uint64_t total = sizeof(*this) + path_.native().size() +
+        storage(segments_) + storage(encryption_info_) + storage(dylibs_) +
+        storage(symbols_) + storage(symbol_file_locations_) + storage(stubs_) +
+        storage(function_starts_) + storage(code_signature_entitlements_) +
+        storage(unknown_commands_);
+    if (bytes_)
+        total += bytes_->capacity();
+    if (signature_cache_)
+        total += sizeof(SignatureCache);
+    if (dynamic_linker_)
+        total += dynamic_linker_->size();
+    for (const auto& segment : segments_) {
+        total += segment.name.size() + storage(segment.sections);
+        for (const auto& section : segment.sections)
+            total += section.name.size() + section.segment.size();
+    }
+    for (const auto& dylib : dylibs_)
+        total += dylib.path.size();
+    for (const auto& symbol : symbols_)
+        total += symbol.name.size();
+    for (const auto& stub : stubs_)
+        total += stub.symbol.size();
+    return total;
+}
 
 MachOImage MachOImage::parse(const std::filesystem::path& path,
     ArmArchitectureVersion architecture,
@@ -1584,7 +1646,8 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
         if (image.segment_ranges_validated_) {
             if (code_signature)
                 image.signature_cache_ = std::make_shared<SignatureCache>();
-            parsed_images.insert(image, static_cast<std::uint64_t>(architecture));
+            parsed_images.insert(image, static_cast<std::uint64_t>(architecture),
+                image.cache_heap_bytes(), image.immutable_file_view_ ? image.file_size() : 0U);
         }
     }
     return image;

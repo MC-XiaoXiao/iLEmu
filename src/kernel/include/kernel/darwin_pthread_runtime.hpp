@@ -17,7 +17,7 @@
 #include <deque>
 #include <map>
 #include <optional>
-#include <vector>
+#include <boost/container/static_vector.hpp>
 
 namespace ilemu {
 
@@ -136,7 +136,8 @@ public:
     [[nodiscard]] std::optional<DarwinWorkqueueWorker> worker(
         std::uint32_t processor) const;
     [[nodiscard]] std::optional<DarwinWorkqueueWorker> idle_worker() const;
-    [[nodiscard]] std::vector<std::uint32_t> active_worker_processors() const;
+    using WorkerProcessors = boost::container::static_vector<std::uint32_t, maximum_workqueue_workers>;
+    [[nodiscard]] WorkerProcessors active_worker_processors() const;
     [[nodiscard]] std::size_t workqueue_worker_count() const noexcept
     {
         return workers_.size();

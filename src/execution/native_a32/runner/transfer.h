@@ -20,6 +20,43 @@ static __attribute__((noinline)) void copy_page_bytes(uint8_t *destination, cons
     } while (size);
 }
 
+// Wire records may start at any byte alignment. Keep short journals in
+// registers and use the page copier only for nonempty whole cache lines.
+static inline void copy_wire_bytes(void *destination, const void *source, size_t size)
+{
+    uint8_t *out = destination;
+    const uint8_t *in = source;
+    if (size >= 64) {
+        const size_t bulk = size & ~(size_t)63;
+        copy_page_bytes(out, in, bulk);
+        out += bulk;
+        in += bulk;
+        size -= bulk;
+    }
+    while (size >= sizeof(uint32_t)) {
+        __builtin_memcpy_inline(out, in, sizeof(uint32_t));
+        out += sizeof(uint32_t);
+        in += sizeof(uint32_t);
+        size -= sizeof(uint32_t);
+    }
+    if (size & 2) {
+        __builtin_memcpy_inline(out, in, 2);
+        out += 2;
+        in += 2;
+    }
+    if (size & 1)
+        *out = *in;
+}
+
+static inline void copy_run_result(uint8_t *out, const void *payload, size_t size)
+{
+    __builtin_memcpy_inline(out, payload, sizeof(IlemuA32RunResult));
+    if (size > sizeof(IlemuA32RunResult))
+        copy_wire_bytes(out + sizeof(IlemuA32RunResult),
+                        (const uint8_t *)payload + sizeof(IlemuA32RunResult),
+                        size - sizeof(IlemuA32RunResult));
+}
+
 // The non-match skips exactly three REQUIRE_WORD sequences and ACCEPT.
 #define TRANSFER_DISCARD_FILTER \
     MATCH(__NR_madvise, 0, 10), \

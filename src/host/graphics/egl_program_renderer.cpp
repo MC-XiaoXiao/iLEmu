@@ -3834,7 +3834,11 @@ namespace {
         };
 
         static constexpr std::size_t maximum_targets = 24U;
+#if defined(__ANDROID__)
+        static constexpr std::size_t texture_budget = 32U * 1024U * 1024U;
+#else
         static constexpr std::size_t texture_budget = 64U * 1024U * 1024U;
+#endif
         std::size_t texture_bytes_ { };
         void trim_caches(GlesRenderTargetKey drawing)
         {

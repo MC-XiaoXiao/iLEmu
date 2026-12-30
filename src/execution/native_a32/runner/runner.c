@@ -239,7 +239,19 @@ extern const unsigned char runner_sigreturn_return[];
 #define CALL(number, a, b, c) \
     runner_syscall((number), (uintptr_t)(a), (uintptr_t)(b), (uintptr_t)(c), 0, 0, 0)
 
+// transfer.h also clears its scratch buffer if MADV_DONTNEED fails.
+// Keep that cold fallback and reset-time clears independent of guest TLS.
+static void *runner_fill_bytes(void *destination, int value, size_t size)
+{
+    volatile uint8_t *bytes = destination;
+    for (size_t i = 0; i < size; ++i)
+        bytes[i] = (uint8_t)value;
+    return destination;
+}
+
+#define memset runner_fill_bytes
 #include "transfer.h"
+#undef memset
 
 static int syscall_error(long value)
 {
@@ -284,7 +296,7 @@ static inline bool read_all(void *buffer, size_t size)
 {
     if (!shared_request)
         return read_stream(buffer, size);
-    memcpy(buffer, take_request_bytes(size), size);
+    copy_wire_bytes(buffer, take_request_bytes(size), size);
     return true;
 }
 
@@ -1354,6 +1366,8 @@ static bool enter_thread_kernel(struct Carrier *carrier, mcontext_t *context)
             ++result->fast_traps;
             return true;
         }
+    } else if (ilemu_thread_zero_result(&carrier->request->thread, number, context->arm_r0)) {
+        context->arm_r0 = context->arm_r1 = 0;
     } else if (ilemu_thread_trap(view, &carrier->request->thread, number, context->arm_r1,
                    context->arm_r2, writable_clock_pair, &value)) {
         context->arm_r0 = value;
@@ -2023,7 +2037,7 @@ static int receive_alias_fd(uint32_t expected_token)
         rights->cmsg_len != CMSG_LEN(sizeof(int)) || CMSG_NXTHDR(&message, rights))
         finish(1);
     int fd;
-    memcpy(&fd, CMSG_DATA(rights), sizeof(fd));
+    __builtin_memcpy_inline(&fd, CMSG_DATA(rights), sizeof(fd));
     if (fd != ILEMU_A32_ALIAS_MAP_FD)
         finish(1);
     return fd;
@@ -2256,9 +2270,9 @@ static int transfer_page(uint32_t address, uint8_t *buffer, bool push)
 
     void *memory = (void *)(uintptr_t)address;
     if (push)
-        memcpy(memory, buffer, ILEMU_A32_PAGE_SIZE);
+        copy_page_bytes(memory, buffer, ILEMU_A32_PAGE_SIZE);
     else
-        memcpy(buffer, memory, ILEMU_A32_PAGE_SIZE);
+        copy_page_bytes(buffer, memory, ILEMU_A32_PAGE_SIZE);
 
     if (change && CALL(__NR_mprotect, address, ILEMU_A32_PAGE_SIZE, before) < 0)
         finish(1);
@@ -2274,7 +2288,7 @@ static int push_private_range(const IlemuA32Range *range, const uint8_t *data)
     const uint32_t base = range->address, size = range->size;
     const int error = syscall_error(CALL(__NR_mprotect, base, size, PROT_READ | PROT_WRITE));
     if (!error)
-        memcpy((void *)(uintptr_t)base, data, size);
+        copy_page_bytes((void *)(uintptr_t)base, data, size);
     // Even a failed mprotect may have changed a prefix. Restore the entire
     // range and never retry page by page against unchanged host certificates.
     if (CALL(__NR_mprotect, base, size, PROT_READ) < 0)
@@ -2699,11 +2713,21 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
 
     const size_t result_bytes = count * sizeof(*results);
     const size_t journal_bytes = (size_t)dirty_count * sizeof(uint32_t);
-    transfer_dirty = true;
-    memcpy(transfer, results, result_bytes);
-    memcpy(transfer + result_bytes, run_output.dirty_pages, journal_bytes);
-    reply(header->opcode, 0, transfer, result_bytes + journal_bytes);
-    if (result_bytes + journal_bytes > ILEMU_A32_PAGE_SIZE)
+    const size_t bytes = result_bytes + journal_bytes;
+    uint8_t *out = offered_run_payload(bytes);
+    if (!out) {
+        if (!journal_bytes) {
+            reply(header->opcode, 0, results, result_bytes);
+            return;
+        }
+        transfer_dirty = true;
+        out = transfer;
+    }
+    for (size_t i = 0; i < count; ++i)
+        __builtin_memcpy_inline(out + i * sizeof(*results), &results[i], sizeof(*results));
+    copy_wire_bytes(out + result_bytes, run_output.dirty_pages, journal_bytes);
+    reply(header->opcode, 0, out, bytes);
+    if (out == transfer && bytes > ILEMU_A32_PAGE_SIZE)
         discard_transfer();
 }
 
@@ -2827,12 +2851,18 @@ static void capture_inline_pages(uint8_t *records, const uint32_t *bases, size_t
 
 static void reply_inline_pages(uint32_t opcode, uint32_t result_size, const uint32_t *bases, size_t count)
 {
-    transfer_dirty = true;
-    memcpy(transfer, &run_output, result_size);
-    capture_inline_pages(transfer + result_size, bases, count);
     const uint32_t bytes = result_size + (uint32_t)(count * sizeof(IlemuA32InlineDirtyPage));
-    reply(opcode, 0, transfer, bytes);
-    if (bytes > ILEMU_A32_PAGE_SIZE)
+    // Capture once into an offered reply. If the receiver withdraws,
+    // reply() streams the same snapshot without rearming pages again.
+    uint8_t *out = offered_run_payload(bytes);
+    if (!out) {
+        transfer_dirty = true;
+        out = transfer;
+    }
+    copy_run_result(out, &run_output, result_size);
+    capture_inline_pages(out + result_size, bases, count);
+    reply(opcode, 0, out, bytes);
+    if (out == transfer)
         discard_transfer();
 }
 
@@ -2841,8 +2871,9 @@ static size_t inline_batch_to_publish(uint32_t *bases, size_t previous_count, si
     const size_t count = previous_count + (size_t)dirty_count;
     if (!terminal_guest_stop() || count == 0 || count > limit)
         return 0;
-    memcpy(bases, run_request.inline_data.previous_pages, previous_count * sizeof(*bases));
-    memcpy(bases + previous_count, run_output.dirty_pages, (size_t)dirty_count * sizeof(*bases));
+    for (size_t i = 0; i < count; ++i)
+        bases[i] = i < previous_count ? run_request.inline_data.previous_pages[i]
+                                      : run_output.dirty_pages[i - previous_count];
     return count;
 }
 
@@ -2912,8 +2943,14 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
     if ((header->opcode == ILEMU_A32_RUN_SVC_SAMPLE || header->opcode == ILEMU_A32_RUN_SVC_CLOCK) &&
         (!exchange_active || repair))
         finish(1);
-    if (!read_all(&run_request, request_size))
+    if (shared_request) {
+        const uint8_t *wire = take_request_bytes(request_size);
+        __builtin_memcpy_inline(&run_request.run, wire, sizeof(run_request.run));
+        if (previous_bytes)
+            copy_wire_bytes(&run_request.inline_data, wire + sizeof(run_request.run), previous_bytes);
+    } else if (!read_stream((uint8_t *)&run_request, request_size)) {
         finish(1);
+    }
 
     if (canonical) {
         const int error = install_canonical_page(canonical);
@@ -2950,7 +2987,8 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
 
     reset_run_result(&run_output.result);
     if (!(page_flags(pc) & ILEMU_A32_EXEC)) {
-        run_output.result.state = run_request.run.state;
+        __builtin_memcpy_inline(&run_output.result.state, &run_request.run.state,
+                                sizeof(run_output.result.state));
         run_output.result.reason = ILEMU_A32_FAULT;
         run_output.result.exception_pc = pc;
         run_output.result.fault_address = pc;
@@ -3083,10 +3121,10 @@ static void handle_read_shadow(const IlemuA32Header *header)
 {
     const bool install = header->opcode == ILEMU_A32_READ_SHADOW_INSTALL;
     IlemuA32ReadShadow request;
-    transfer_dirty |= install;
     if (header->payload_size != sizeof(request) + (install ? ILEMU_A32_PAGE_SIZE : 0U) ||
-        !read_all(&request, sizeof(request)) || (install && !read_all(transfer, ILEMU_A32_PAGE_SIZE)))
+        !read_all(&request, sizeof(request)))
         finish(1);
+    const uint8_t *data = install ? read_page_data(ILEMU_A32_PAGE_SIZE) : NULL;
     if (!read_shadow_available || request.base >= READ_SHADOW_LOW_LIMIT ||
         (request.base & (ILEMU_A32_PAGE_SIZE - 1U)) != 0 ||
         (install && page_flags(request.base) != 0)) {
@@ -3101,7 +3139,7 @@ static void handle_read_shadow(const IlemuA32Header *header)
     int error = syscall_error(CALL(__NR_mprotect,
         read_shadows[index], ILEMU_A32_PAGE_SIZE, PROT_READ | PROT_WRITE));
     if (!error) {
-        memcpy(read_shadows[index], transfer, ILEMU_A32_PAGE_SIZE);
+        copy_page_bytes(read_shadows[index], data, ILEMU_A32_PAGE_SIZE);
         error = syscall_error(CALL(__NR_mprotect,
             read_shadows[index], ILEMU_A32_PAGE_SIZE, PROT_READ));
     }
@@ -3132,7 +3170,7 @@ static void restore_immutable(uint32_t count)
                 finish(1);
         if (CALL(__NR_mprotect, range.address, range.size, native_protection(range.protection)))
             finish(1);
-        memset(pages + first, GUEST_MAPPED | range.protection, end - first);
+        fill_page_flags(pages + first, end - first, GUEST_MAPPED | range.protection);
     }
 }
 
@@ -3175,8 +3213,8 @@ static int reset_image(bool keep_immutable)
     dirty_count = 0;
     guarded_run = false;
     last_pair_peer = NULL;
-    memset(&run_request, 0, sizeof(run_request));
-    memset(&run_output, 0, sizeof(run_output));
+    __builtin_memset_inline(&run_request, 0, sizeof(run_request));
+    __builtin_memset_inline(&run_output, 0, sizeof(run_output));
     discard_transfer();
     for (size_t i = 0; i < ILEMU_A32_MAX_THREAD_SLOTS; ++i) {
         const uint32_t state = __atomic_load_n(&worker_states[i], __ATOMIC_ACQUIRE);
@@ -3184,8 +3222,8 @@ static int reset_image(bool keep_immutable)
             continue;
         carriers[i].request = NULL;
         carriers[i].result = NULL;
-        memset(&carriers[i].stop_info, 0, sizeof(carriers[i].stop_info));
-        memset(&carriers[i].stop_context, 0, sizeof(carriers[i].stop_context));
+        runner_fill_bytes(&carriers[i].stop_info, 0, sizeof(carriers[i].stop_info));
+        runner_fill_bytes(&carriers[i].stop_context, 0, sizeof(carriers[i].stop_context));
         const int error = set_timer(&carriers[i], 0);
         if (error)
             return error;
@@ -3285,7 +3323,7 @@ static bool capture_host_load_layout(void)
         }
         layout.loads[i] = (IlemuA32HostLoad){ first, first + extra[n].pages, extra[n].flags };
     }
-    host_load_layout = layout;
+    __builtin_memcpy_inline(&host_load_layout, &layout, sizeof(layout));
     return layout.count != 0;
 }
 
@@ -3382,7 +3420,7 @@ int main(void)
     const IlemuA32HelloV2 greeting = { hello,
         ILEMU_A32_EXT_TRACKED_READ_REPAIR |
         (trampoline_ro && threads_available && runner_frequency && have_host_load_layout ?
-            ILEMU_A32_EXT_FAST_TRAMPOLINES : 0) |
+            ILEMU_A32_EXT_FAST_TRAMPOLINES | ILEMU_A32_EXT_COPYOUT_TRAMPOLINE : 0) |
         (threads_available && staging_base && have_host_load_layout ? ILEMU_A32_EXT_ASYNC_CHANNELS : 0) |
         ILEMU_A32_EXT_KEEP_IMMUTABLE | ILEMU_A32_EXT_REPLY_FUTEX | ILEMU_A32_EXT_COMPACT_CALLS | ILEMU_A32_EXT_IMMUTABLE | ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR | ILEMU_A32_EXT_CALL_INLINE |
             (threads_available ? ILEMU_A32_EXT_KERNEL_ENTRY | ILEMU_A32_EXT_THREAD_VIEW | ILEMU_A32_EXT_TIMEOFDAY_COPYOUT : 0) };

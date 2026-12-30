@@ -230,6 +230,8 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap,
         return false;
     const auto identifier = read_little_word(bytes, 20);
     const auto bits = read_little_word(bytes, 0);
+    if (bytes.size() > 256U && (bits & darwin::mig_wire::message_complex_bit))
+        return false;
     const bool inserting = identifier == xnu::mig::mach_port::id(
         xnu::mig::mach_port::Routine::mach_port_insert_right);
     const bool mapping = identifier == mach_vm_support::mach_vm_map_identifier;
@@ -455,7 +457,9 @@ bool CompatibilityKernel::try_lane_mach_send(Cpu& cpu, std::uint32_t trap, bool 
     using namespace darwin::mig_wire;
     using xnu::ipc::Right;
     const auto& r = cpu.registers();
-    constexpr std::uint32_t maximum_rpc_request = 256U;
+    // Larger requests still pass the same MIG routine and wire checks.
+    // Keep descriptor-bearing requests within the original audited bound.
+    constexpr std::uint32_t maximum_rpc_request = 1024U;
     // libmach handles interrupted-call restarts. SEND_NOTIFY only arms on
     // timeout. Inline replies have no out-of-line data to scatter.
     constexpr auto interrupt_options = 0x40U | 0x400U;
@@ -470,15 +474,24 @@ bool CompatibilityKernel::try_lane_mach_send(Cpu& cpu, std::uint32_t trap, bool 
         !memory_.private_anonymous_range(r[0], r[2]) ||
         !memory_.accessible(r[0], r[2], MemoryPermission::Read))
         return false;
-    // Only a send-only request can outlive this call. Use the same snapshot
-    // for ordinary sends after an unsuccessful kernel RPC probe.
+    // A kernel RPC uses stack storage. A plain combined send needs an
+    // owning copy of that same snapshot for the destination queue.
+    std::optional<std::vector<std::byte>> bytes;
     if (receiving) {
         std::array<std::byte, maximum_rpc_request> storage;
-        const auto bytes = std::span { storage }.first(r[2]);
-        return memory_.copy_out(r[0], bytes) && !read_little_word(bytes, 16) &&
-            try_synchronous_mach_rpc(cpu, trap, allow_vm_mutations, bytes);
+        const auto request = std::span { storage }.first(r[2]);
+        if (!memory_.copy_out(r[0], request) || read_little_word(request, 16))
+            return false;
+        if (read_little_word(request, 12))
+            return try_synchronous_mach_rpc(cpu, trap, allow_vm_mutations, request);
+        if (read_little_word(request, 0) != disposition_copy_send ||
+            !pending_mach_receives_.empty() || output_.enabled("[mach]") ||
+            hid_event_system_hle_.has_pending_or_consumer(process_.pid, cpu.processor_id()))
+            return false;
+        bytes.emplace(request.begin(), request.end());
+    } else {
+        bytes = memory_.read_bytes(r[0], r[2]);
     }
-    auto bytes = memory_.read_bytes(r[0], r[2]);
     if (!bytes)
         return false;
     const auto reply_name = read_little_word(*bytes, 12);
@@ -542,6 +555,45 @@ bool CompatibilityKernel::try_lane_mach_send(Cpu& cpu, std::uint32_t trap, bool 
         (!send_once && state.mach_message_count_locked(object) >= port->queue_limit) ||
         state.preferred_mach_receive_waiter_locked(object))
         return false;
+    std::optional<PendingMachReceive> receive;
+    if (receiving) {
+        // Select only a direct FIFO under the same lock used for enqueue
+        // and dequeue. An empty self-send will receive the inline copy below.
+        const auto target = resolve_receive_object(state, process_.pid, r[4]);
+        if (!target || state.mach_port_sets.contains(*target) ||
+            state.preferred_mach_receive_waiter_locked(*target) ||
+            state.mach_send_waiters.contains(*target) ||
+            state.mach_send_possible_armed_destinations.contains(*target) ||
+            state.mach_notifications.contains({ *target, mach_notify_no_senders }) ||
+            state.task_resume_port_pids.contains(*target) || state.mach_fileports.contains(*target) ||
+            state.mach_vouchers.contains(*target) || state.mach_memory_entries.contains(*target))
+            return false;
+        const auto queue = state.mach_queues.find(*target);
+        auto length = bytes->size();
+        if (queue != state.mach_queues.end() && !queue->second.empty()) {
+            const auto& first = queue->second.front();
+            length = first.bytes.size();
+            if (length < message_header_size || length > maximum_rpc_request ||
+                (read_little_word(first.bytes, 0) & message_complex_bit) ||
+                read_little_word(first.bytes, 12) || first.reply_object || first.reply_right ||
+                first.voucher_object || first.voucher_right || first.importance ||
+                first.destination_send_once_object ||
+                (first.destination_send_object && *first.destination_send_object != *target) ||
+                !first.port_transfers.empty() || !first.ool_port_arrays.empty() ||
+                !first.ool_payloads.empty() || !first.receive_pointer_fixups.empty() ||
+                first.graphics_input_sequence || first.display_vsync_connection_object ||
+                graphics_services_input::event_type(first.bytes))
+                return false;
+        } else if (*target != object || port->importance_receiver) {
+            return false;
+        }
+        const auto address = trap == 32U && r[8] ? r[8] : r[0];
+        const auto size = mach_ipc::receive_buffer_size(length, r[1], state.darwin_version);
+        if (size > r[3] || !memory_.writable_private_data_range(address, static_cast<std::uint32_t>(size)))
+            return false;
+        receive.emplace(PendingMachReceive { address, r[3], r[4], r[1], cpu.processor_id(),
+            0, target, false, HidEventSystemHle::can_retry_receive(cpu), 0, 0 });
+    }
     const bool move = remote == disposition_move_send || (send_once && !mint);
     if (move && state.mach_dead_name_notifications.contains({ process_.pid, remote_name }))
         return false;
@@ -621,13 +673,24 @@ bool CompatibilityKernel::try_lane_mach_send(Cpu& cpu, std::uint32_t trap, bool 
     mach_transport::copyin_message_importance(state, process_, message, r[1], port);
     // No waiting receiver can appear under this lock. Suppress the scheduler
     // search, but retain sender audit data, queue generations and preposts.
-    if (output_.enabled("[mach]")) [[unlikely]] {
+    if (!receive && output_.enabled("[mach]")) [[unlikely]] {
         post_mach_send(cpu, std::move(message), msg_header_size, false, {}, lock, true);
     } else {
         stamp_sender(message, process_, sender == state.processes.end() ? nullptr : &sender->second);
         enqueue_user_mach_message_locked(cpu, std::move(message), owner, true);
+        if (receive) {
+            // Reacquire the queue reference after a possible table insertion.
+            // A nonempty direct queue cannot return a blocking miss.
+            auto& queue = state.mach_queues.at(*receive->receive_object);
+            cpu.registers()[0] = receive_mach_message_locked(*receive, false, false, &queue).value().status;
+            if (pending_event_processors_.empty())
+                process_.waiting_for_events = false;
+            if (allow_vm_mutations)
+                cpu.clear_halt();
+        } else {
+            cpu.registers()[0] = darwin::mach::success;
+        }
         lock.unlock();
-        cpu.registers()[0] = darwin::mach::success;
     }
     if (signal)
         signal->notify();

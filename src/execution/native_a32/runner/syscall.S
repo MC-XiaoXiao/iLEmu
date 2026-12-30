@@ -114,8 +114,12 @@ runner_sigreturn_return:
     cmp ip, #0
     beq \fail
 .if \tod
+    ldr ip, [r4, #(TS_TAIL + 4)]
+    cmp ip, #0
+    moveq r6, #2
+    movne r6, #1
     ldr ip, [r4, #TS_TOD]
-    cmp ip, #1
+    cmp ip, r6
     bne \fail
 .endif
     ldrd r6, r7, [r4, #TS_TICKS]
@@ -164,18 +168,29 @@ runner_sigreturn_return:
 
 .macro mach_clock name, prefix
 entry \name
-    push {r4-r7}
+    // A stale counter can fail after r0-r3 have already been used.
+    // Keep the original SVC inputs and flags until the sequence commits.
+    mrs ip, apsr
+    push {r0-r7, ip, lr}
     label runner_\prefix\()_push_after
     guest_clock .Lmach_fail\@, 0
-    // Z is set by the sequence comparison.
+    strd r0, r1, [sp]
     b .Lmach_pop\@
 .Lmach_fail\@:
     movs ip, #1
 .Lmach_pop\@:
-    pop {r4-r7}
+    pop {r0-r7, ip, lr}
     label runner_\prefix\()_pop_after
+    bne .Lmach_svc\@
+    msr apsr_nzcvq, ip
+    label runner_\prefix\()_ret_flags_after
     mvn ip, #2
-    bxeq lr
+    bx lr
+.Lmach_svc\@:
+    label runner_\prefix\()_svc_start
+    msr apsr_nzcvq, ip
+    label runner_\prefix\()_svc_flags_after
+    mvn ip, #2
     fallback \name
 .endm
 
@@ -183,7 +198,8 @@ label runner_trampoline_start
 mach_clock mach_absolute_time, mach
 
 entry gettimeofday_reg
-    push {r0-r7}
+    mrs ip, apsr
+    push {r0-r7, ip, lr}
     label runner_tod_push_after
     guest_clock runner_tod_restore, 1
     // split_nanoseconds: high half of wall * 0x44b82fa09.
@@ -210,8 +226,54 @@ entry gettimeofday_reg
     cmp r6, r2
     adc r1, r1, #0
     mov r0, r7
-    ldr ip, [r4, #(TS_STUB + 4)]
     ldr r6, [r4, #(TS_TAIL + 4)]
+    cmp r6, #0
+    bne .Ltod_reg
+    // iOS 10: only the common tv != NULL, tz == NULL case. Never
+    // promote a guard, cross a page, or write into our saved frame.
+    ldr ip, [r4, #TS_ALLOW_COPYOUT]
+    cmp ip, #0
+    beq runner_tod_restore
+    ldr r3, [sp, #4]
+    cmp r3, #0
+    bne runner_tod_restore
+    ldr r3, [sp]
+    cmp r3, #0
+    beq runner_tod_restore
+    tst r3, #3
+    bne runner_tod_restore
+    sub r6, r3, sp
+    add r6, r6, #4
+    cmp r6, #44
+    blo runner_tod_restore
+    adds ip, r3, #8
+    bcs runner_tod_restore
+    sub ip, ip, #1
+    eor ip, ip, r3
+    cmp ip, #4096
+    bhs runner_tod_restore
+    ldr ip, [r4, #TS_PAGES]
+    ldrb ip, [ip, r3, lsr #12]
+    cmp ip, #TS_CANONICAL_RW
+    cmpne ip, #TS_PRIVATE_RW
+    cmpne ip, #TS_TRACKED_RW
+    bne runner_tod_restore
+    dmb ish
+    stm r3, {r0, r1}
+    label runner_tod_stored
+    pop {r0-r7, ip, lr}
+    label runner_tod_committed_pop
+    mov r0, #0
+    mov r1, #0
+    mov r2, #0
+    bic ip, ip, #(1 << 29)
+    msr apsr_nzcvq, ip
+    label runner_tod_flags_after
+    mov ip, #116
+    bx lr
+    label runner_tod_committed_end
+.Ltod_reg:
+    ldr ip, [r4, #(TS_STUB + 4)]
     add ip, ip, r6
     // Keep tv and tz live through BX for asynchronous restart.
     ldr r3, [sp]
@@ -220,12 +282,19 @@ entry gettimeofday_reg
     label runner_tod_skip_after
     pop {r4-r7}
     label runner_tod_pop_after
+    add sp, sp, #8
+    label runner_tod_drop_after
     cmp r1, #0x100000
     bx ip
     label runner_tod_restore
-    pop {r0-r7}
+    ldr ip, [r4, #(TS_TAIL + 4)]
+    cmp ip, #0
+    pop {r0-r7, ip, lr}
     label runner_tod_restore_after
-    mov r3, r0
+    moveq r2, #0
+    movne r3, r0
+    msr apsr_nzcvq, ip
+    label runner_tod_restore_flags_after
     mov ip, #116
     fallback gettimeofday_reg
 
@@ -280,10 +349,11 @@ entry gettid
 .macro identity name, offset, number
     entry \name
     load_ro ip
-    ldr r1, [ip, #TS_ENABLED]
-    cmp r1, #0
+    ldr ip, [ip, #TS_ENABLED]
+    cmp ip, #0
     beq .Lslow\@
 .if \offset
+    load_ro ip
     ldr r0, [ip, #\offset]
 .else
     mov r0, #0

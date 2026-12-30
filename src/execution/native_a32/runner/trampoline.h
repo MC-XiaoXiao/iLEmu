@@ -23,6 +23,10 @@
 #define TS_STUB 88
 #define TS_SVC 132
 #define TS_TAIL 176
+#define TS_PAGES 220
+#define TS_CANONICAL_RW 163
+#define TS_PRIVATE_RW 51
+#define TS_TRACKED_RW 59
 
 #ifndef __ASSEMBLER__
 #include <linux/memfd.h>
@@ -36,6 +40,7 @@ typedef struct {
     uint32_t stub_pc[ILEMU_A32_TRAMP_COUNT];
     uint32_t stub_svc_offset[ILEMU_A32_TRAMP_COUNT];
     uint32_t stub_tail_offset[ILEMU_A32_TRAMP_COUNT];
+    const uint8_t *page_flags;
 } IlemuA32TrampolineState;
 
 #define CHECK_OFFSET(member, offset) \
@@ -61,7 +66,10 @@ CHECK_OFFSET(anchor_ns, TS_NS);
 CHECK_OFFSET(stub_pc, TS_STUB);
 CHECK_OFFSET(stub_svc_offset, TS_SVC);
 CHECK_OFFSET(stub_tail_offset, TS_TAIL);
+CHECK_OFFSET(page_flags, TS_PAGES);
 #undef CHECK_OFFSET
+_Static_assert(ILEMU_TIMEOFDAY_COPYOUT == 2 && CANONICAL_RW == TS_CANONICAL_RW &&
+    PRIVATE_RW_PAGE == TS_PRIVATE_RW && TRACKED_RW_PAGE == TS_TRACKED_RW, "copyout ABI");
 _Static_assert(sizeof(IlemuA32TrampolineState) <= ILEMU_A32_PAGE_SIZE, "state page");
 _Static_assert(sizeof(IlemuA32FastTrapSpec) == 8, "wire trap");
 _Static_assert(ILEMU_TIMEOFDAY_REGISTERS == 1, "register ABI");
@@ -99,6 +107,7 @@ static void prepare_trampolines(void)
     trampoline_ro = ro;
     trampoline_rw = rw;
     trampoline_rw->allow_copyout_tod = 1;
+    trampoline_rw->page_flags = pages;
     trampoline_rw->frequency = runner_frequency;
     trampoline_rw->scale_whole = runner_tick_scale.whole;
     trampoline_rw->scale_high = runner_tick_scale.high;
@@ -257,15 +266,28 @@ static void set_fast_traps(const IlemuA32FastTrapSpec *sites, size_t count)
 
 extern const unsigned char runner_trampoline_start[], runner_trampoline_end[];
 extern const unsigned char runner_mach_push_after[], runner_mach_pop_after[];
+extern const unsigned char runner_mach_ret_flags_after[], runner_mach_svc_start[], runner_mach_svc_flags_after[];
 extern const unsigned char runner_mach_alt_push_after[], runner_mach_alt_pop_after[];
+extern const unsigned char runner_mach_alt_ret_flags_after[], runner_mach_alt_svc_start[], runner_mach_alt_svc_flags_after[];
 extern const unsigned char runner_tod_push_after[], runner_tod_skip_after[], runner_tod_pop_after[];
-extern const unsigned char runner_tod_restore[], runner_tod_restore_after[];
+extern const unsigned char runner_tod_restore[], runner_tod_restore_after[], runner_tod_restore_flags_after[], runner_tod_drop_after[];
+extern const unsigned char runner_tod_stored[], runner_tod_committed_pop[];
+extern const unsigned char runner_tod_flags_after[], runner_tod_committed_end[];
 extern const unsigned char runner_kdebug_push_after[], runner_kdebug_10_push_after[];
 
 static void unwind_r4_r7(mcontext_t *context)
 {
     __builtin_memcpy_inline(&context->arm_r4, (const void *)(uintptr_t)context->arm_sp, 16);
     context->arm_sp += 16;
+}
+
+// Both clock entries push {r0-r7, saved APSR, lr}. LR is never clobbered.
+static void unwind_clock(mcontext_t *context)
+{
+    const uint32_t *saved = (const uint32_t *)(uintptr_t)context->arm_sp;
+    __builtin_memcpy_inline(&context->arm_r0, saved, 32);
+    context->arm_cpsr = (context->arm_cpsr & ~0xf8000000U) | (saved[8] & 0xf8000000U);
+    context->arm_sp += 40;
 }
 
 static bool translate_trampoline(mcontext_t *context, bool svc)
@@ -286,16 +308,60 @@ static bool translate_trampoline(mcontext_t *context, bool svc)
     }
     if ((pc >= (uintptr_t)runner_mach_push_after && pc < (uintptr_t)runner_mach_pop_after) ||
         (pc >= (uintptr_t)runner_mach_alt_push_after && pc < (uintptr_t)runner_mach_alt_pop_after)) {
-        unwind_r4_r7(context);
+        unwind_clock(context);
+    } else if ((pc >= (uintptr_t)runner_mach_pop_after && pc < (uintptr_t)runner_mach_svc_flags_after) ||
+               (pc >= (uintptr_t)runner_mach_alt_pop_after && pc < (uintptr_t)runner_mach_alt_svc_flags_after)) {
+        const bool is_primary = pc >= (uintptr_t)runner_mach_pop_after &&
+            pc < (uintptr_t)runner_mach_svc_flags_after;
+        const uintptr_t pop_after = is_primary
+            ? (uintptr_t)runner_mach_pop_after : (uintptr_t)runner_mach_alt_pop_after;
+        const uintptr_t ret_flags_after = is_primary
+            ? (uintptr_t)runner_mach_ret_flags_after : (uintptr_t)runner_mach_alt_ret_flags_after;
+        const uintptr_t svc_start = is_primary
+            ? (uintptr_t)runner_mach_svc_start : (uintptr_t)runner_mach_alt_svc_start;
+        // Restore guest APSR if the interrupt hit before MSR apsr_nzcvq, ip.
+        if (pc < ret_flags_after || pc >= svc_start) {
+            const bool succeeded = pc > pop_after ? (pc < svc_start)
+                : ((context->arm_cpsr & (1U << 30)) != 0);
+            context->arm_cpsr = (context->arm_cpsr & ~0xf8000000U) | (context->arm_ip & 0xf8000000U);
+            if (succeeded) {
+                // r0-r1 already hold the committed clock value; finish return.
+                context->arm_ip = ~2U;
+                context->arm_pc = context->arm_lr;
+                return true;
+            }
+        } else {
+            // Fast-return path after MSR apsr_nzcvq, ip: finish return cleanly.
+            context->arm_ip = ~2U;
+            context->arm_pc = context->arm_lr;
+            return true;
+        }
+    } else if (pc >= (uintptr_t)runner_tod_stored && pc < (uintptr_t)runner_tod_committed_end) {
+        // The single copyout has committed. Finish the return instead of
+        // replaying the store after an asynchronous stop.
+        if (pc < (uintptr_t)runner_tod_committed_pop)
+            unwind_clock(context);
+        else if (pc < (uintptr_t)runner_tod_flags_after)
+            context->arm_cpsr = (context->arm_cpsr & ~0xf8000000U) | (context->arm_ip & 0xf8000000U);
+        context->arm_r0 = context->arm_r1 = context->arm_r2 = 0;
+        context->arm_ip = 116;
+        context->arm_cpsr &= ~(1U << 29);
+        context->arm_pc += 0x24; // verified BX LR
     } else if ((pc >= (uintptr_t)runner_tod_push_after && pc < (uintptr_t)runner_tod_skip_after) ||
                (pc >= (uintptr_t)runner_tod_restore && pc < (uintptr_t)runner_tod_restore_after)) {
-        __builtin_memcpy_inline(&context->arm_r0, (const void *)(uintptr_t)context->arm_sp, 32);
-        context->arm_sp += 32;
+        unwind_clock(context);
+    } else if (pc >= (uintptr_t)runner_tod_restore_after && pc < (uintptr_t)runner_tod_restore_flags_after) {
+        context->arm_cpsr = (context->arm_cpsr & ~0xf8000000U) | (context->arm_ip & 0xf8000000U);
     } else if (pc >= (uintptr_t)runner_tod_skip_after && pc < (uintptr_t)runner_tod_restore) {
         context->arm_r0 = context->arm_r3;
         context->arm_r1 = context->arm_r2;
         if (pc < (uintptr_t)runner_tod_pop_after)
             unwind_r4_r7(context);
+        if (pc < (uintptr_t)runner_tod_drop_after) {
+            const uint32_t saved_apsr = *(const uint32_t *)(uintptr_t)context->arm_sp;
+            context->arm_cpsr = (context->arm_cpsr & ~0xf8000000U) | (saved_apsr & 0xf8000000U);
+            context->arm_sp += 8;
+        }
     } else if ((kind == ILEMU_A32_TRAMP_KDEBUG_TRACE && pc >= (uintptr_t)runner_kdebug_push_after) ||
                (kind == ILEMU_A32_TRAMP_KDEBUG_TRACE_10 && pc >= (uintptr_t)runner_kdebug_10_push_after)) {
         __builtin_memcpy_inline(&context->arm_r4, (const void *)(uintptr_t)context->arm_sp, 8);

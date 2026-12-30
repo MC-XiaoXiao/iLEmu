@@ -248,16 +248,23 @@ std::optional<std::uint32_t> DarwinPsynchRuntime::try_immediate_wait(
     std::uint32_t address, std::uint32_t lock_generation,
     std::uint32_t sequence_word, std::uint32_t flags)
 {
-    if ((flags & process_shared_flag) || kind == DarwinPsynchWaitKind::Condition)
+    if (flags & process_shared_flag)
         return std::nullopt;
     std::lock_guard lock { mutex_ };
-    const auto family = kind == DarwinPsynchWaitKind::Mutex ? QueueFamily::Mutex : QueueFamily::RwLock;
+    const auto family = kind == DarwinPsynchWaitKind::Mutex ? QueueFamily::Mutex :
+        kind == DarwinPsynchWaitKind::Condition ? QueueFamily::Condition : QueueFamily::RwLock;
     const auto key = queue_key(thread.process_id, { address, std::nullopt }, flags, family);
     const auto it = queues_.find(key);
     if (it == queues_.end() || !it->second.waiters.empty())
         return std::nullopt;
     auto& queue = it->second;
     const auto sequence = lock_generation & generation_mask;
+    if (family == QueueFamily::Condition) {
+        if (!consume_condition_prepost(queue, sequence))
+            return std::nullopt;
+        prune_queue_locked(key);
+        return generation_increment;
+    }
     if (family == QueueFamily::Mutex) {
         const auto owner = mutex_owners_.find(key);
         if (owner == mutex_owners_.end() || owner->second.boosted ||
@@ -317,6 +324,20 @@ DarwinPsynchRuntime::WakeOutcome DarwinPsynchRuntime::drop_mutex(
         unlock_generation, flags);
 }
 
+bool DarwinPsynchRuntime::consume_condition_prepost(QueueState& queue, std::uint32_t sequence)
+{
+    const auto prepost = std::find_if(queue.preposts.begin(), queue.preposts.end(),
+        [&](const auto& candidate) {
+            return candidate.kind == DarwinPsynchWaitKind::Condition &&
+                sequence_not_after(sequence, candidate.sequence);
+        });
+    if (prepost == queue.preposts.end())
+        return false;
+    if (--prepost->count == 0U)
+        queue.preposts.erase(prepost);
+    return true;
+}
+
 DarwinPsynchRuntime::WaitOutcome DarwinPsynchRuntime::wait_condition(
     DarwinPsynchThread thread, DarwinPsynchObject object,
     std::uint64_t lock_and_signal_generation,
@@ -340,14 +361,7 @@ DarwinPsynchRuntime::WaitOutcome DarwinPsynchRuntime::wait_condition(
     const auto lock_sequence =
         static_cast<std::uint32_t>(lock_and_signal_generation) &
         generation_mask;
-    const auto prepost = std::find_if(queue.preposts.begin(),
-        queue.preposts.end(), [&](const auto& candidate) {
-            return candidate.kind == DarwinPsynchWaitKind::Condition &&
-                   sequence_not_after(lock_sequence, candidate.sequence);
-        });
-    if (prepost != queue.preposts.end()) {
-        if (--prepost->count == 0U)
-            queue.preposts.erase(prepost);
+    if (consume_condition_prepost(queue, lock_sequence)) {
         outcome.result = generation_increment;
         prune_queue_locked(key);
         return outcome;

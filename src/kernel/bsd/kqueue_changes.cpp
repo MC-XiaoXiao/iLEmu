@@ -13,13 +13,6 @@ namespace ilemu {
 std::uint32_t CompatibilityKernel::apply_kevent_change(
     std::uint32_t queue_fd, const KeventValue& value)
 {
-    // A nested queue can affect any cached parent, including via dup.
-    ++host_poll_descriptor_generation_;
-    note_queue_deadline_transition(false);
-    if (queue_fd == darwin::kqueue::workqueue_descriptor) {
-        ++workqueue_observation_generation_;
-        workqueue_mach_poll_cache_.reset();
-    }
     auto queue = kqueues_.find(queue_fd);
     if (queue == kqueues_.end())
         return bsd_support::bad_file_descriptor;
@@ -46,6 +39,25 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
                    ((flags & darwin::kqueue::event_udata_specific) == 0U ||
                        registration.user_data == user_data);
         });
+    // Validate first. Only changes to enabled read/write edges can alter
+    // recursive host socket subscriptions. Other insertions/removals still
+    // shift timer indices and may change a parent's producer mask.
+    const auto changed = [&](bool membership) {
+        if (membership && (signed_filter == darwin::kqueue::filter_read ||
+                signed_filter == darwin::kqueue::filter_write)) {
+            note_descriptor_topology_changed();
+        } else {
+            if (membership)
+                ++knote_layout_generation_;
+            note_queue_deadline_transition(false);
+        }
+        if (queue_fd == darwin::kqueue::workqueue_descriptor) {
+            ++workqueue_observation_generation_;
+            workqueue_mach_poll_cache_.reset();
+        } else if (workqueue_mach_poll_cache_ && !workqueue_mach_poll_cache_->mach_only) {
+            ++workqueue_observation_generation_;
+        }
+    };
     if ((flags & darwin::kqueue::event_delete) != 0) {
         if (found != queue->second.end() &&
             (flags & darwin::kqueue::event_enable) == 0U &&
@@ -54,19 +66,27 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
                 darwin::kqueue::event_udata_specific)) ==
                 (darwin::kqueue::event_dispatch |
                     darwin::kqueue::event_udata_specific)) {
-            found->deferred_delete = true;
+            if (!found->deferred_delete) {
+                found->deferred_delete = true;
+                changed(false);
+            }
             return bsd_support::operation_in_progress;
         }
-        if (found != queue->second.end())
+        if (found != queue->second.end()) {
             queue->second.erase(found);
+            changed(true);
+        }
         return 0U;
     }
     if (found != queue->second.end() && found->deferred_delete &&
         (flags & darwin::kqueue::event_enable) != 0U) {
         // XNU activates the deferred knote for a final synthetic
         // EV_DELETE event without touching the original filter.
-        found->enabled = true;
-        found->flags &= ~darwin::kqueue::event_disable;
+        if (!found->enabled) {
+            found->enabled = true;
+            found->flags &= ~darwin::kqueue::event_disable;
+            changed(true);
+        }
         return 0U;
     }
     const auto poll_necp = [&](KeventRegistration& registration) {
@@ -202,6 +222,7 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
         poll_necp(registration);
         if (found == queue->second.end()) {
             queue->second.push_back(registration);
+            changed(true);
         } else {
             if (found->ident == ident && found->filter == signed_filter) {
                 if (!(filter_flags & ~found->filter_flags))
@@ -217,9 +238,28 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
                     registration.empty_mach_queue_pid = found->empty_mach_queue_pid;
                 }
             }
+            // An identical EV_ADD still rearms timers and delivered edges.
+            if (!registration.timer && !found->clear_delivered &&
+                found->flags == registration.flags && found->enabled == registration.enabled &&
+                found->filter_flags == registration.filter_flags && found->data == registration.data &&
+                found->user_data == registration.user_data && found->qos == registration.qos &&
+                found->extension == registration.extension &&
+                found->user_triggered == registration.user_triggered &&
+                found->necp_poll_generation == registration.necp_poll_generation)
+                return 0U;
+            const bool membership = found->enabled != registration.enabled;
             *found = registration;
+            changed(membership);
         }
     } else if (found != queue->second.end()) {
+        const auto prior_enabled = found->enabled;
+        const auto prior_flags = found->flags;
+        const auto prior_filter_flags = found->filter_flags;
+        const auto prior_data = found->data;
+        const auto prior_cookie = found->user_data;
+        const auto prior_trigger = found->user_triggered;
+        const auto prior_clear = found->clear_delivered;
+        const auto prior_necp = found->necp_poll_generation;
         poll_necp(*found);
         if (signed_filter == darwin::kqueue::filter_user) {
             if ((flags & darwin::kqueue::event_trigger) != 0U ||
@@ -256,6 +296,11 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
             found->enabled = true;
             found->flags &= ~darwin::kqueue::event_disable;
         }
+        if (prior_enabled != found->enabled || prior_flags != found->flags ||
+            prior_filter_flags != found->filter_flags || prior_data != found->data ||
+            prior_cookie != found->user_data || prior_trigger != found->user_triggered ||
+            prior_clear != found->clear_delivered || prior_necp != found->necp_poll_generation)
+            changed(prior_enabled != found->enabled);
     }
     return 0U;
 }

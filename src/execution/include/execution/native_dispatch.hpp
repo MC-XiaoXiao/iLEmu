@@ -35,6 +35,17 @@ struct NativePeer {
 struct NativeTrapCounts {
     std::atomic_bool active {};
     std::array<std::atomic_uint32_t, 640> bins {};
+    struct LaneCounts {
+        std::atomic_uint32_t serviced {}, rejected {};
+    };
+    std::array<LaneCounts, 640> lanes {};
+    void record_lane(std::uint32_t ip, bool handled) noexcept
+    {
+        if (!active.load(std::memory_order_relaxed) || (ip >= 512U && ip < 0xffffff80U))
+            return;
+        auto& counts = lanes[ip < 512U ? ip : ip + 640U];
+        (handled ? counts.serviced : counts.rejected).fetch_add(1, std::memory_order_relaxed);
+    }
     void record(std::uint32_t immediate, std::uint32_t ip)
     {
         if (immediate == 0x80U && active.load(std::memory_order_relaxed) && (ip < 512U || ip >= 0xffffff80U))
@@ -46,6 +57,14 @@ struct NativeTrapCounts {
         for (unsigned i = 0; i < bins.size(); ++i)
             if (auto n = bins[i].exchange(0, std::memory_order_relaxed))
                 result += std::to_string(i < 512 ? int(i) : int(i) - 640) + ":" + std::to_string(n) + ",";
+        result += " lane-serviced/rejected=";
+        for (unsigned i = 0; i < lanes.size(); ++i) {
+            const auto ok = lanes[i].serviced.exchange(0, std::memory_order_relaxed);
+            const auto miss = lanes[i].rejected.exchange(0, std::memory_order_relaxed);
+            if (ok || miss)
+                result += std::to_string(i < 512 ? int(i) : int(i) - 640) + ":" +
+                    std::to_string(ok) + "/" + std::to_string(miss) + ",";
+        }
         return result;
     }
 };
@@ -80,7 +99,6 @@ struct NativeDispatch {
     // the number of virtual CPUs never select the host thread.
     static constexpr unsigned capacity = 576;
     static constexpr std::chrono::milliseconds max_watchdog { 12 };
-    bool wide_placement = false;
     bool background = false;
     std::uint32_t slot = 0;
     std::span<NativePeer> peers {};

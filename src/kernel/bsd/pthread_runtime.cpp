@@ -432,9 +432,14 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
         if (!contract.resource_qos_overrides)
             anonymous.clear_peak_if_balanced();
         const auto priority = std::max(anonymous.priority(), resources.priority());
-        if (!thread_qos_override_handler_ ||
-            !thread_qos_override_handler_(processor, priority))
+        if (!thread_qos_override_handler_)
             return false;
+        if (thread_only) {
+            if (priority != pthread_runtime_.effective_qos_override_priority(processor))
+                return false;
+        } else if (!thread_qos_override_handler_(processor, priority)) {
+            return false;
+        }
         pthread_runtime_.set_qos_override(processor, anonymous);
         pthread_runtime_.set_resource_qos_overrides(processor, std::move(resources));
         return true;
@@ -871,11 +876,11 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
             }
             std::optional<DarwinWorkqueueItem> lane_item;
             if (thread_only) {
-                if (worker->idle || !pthread_runtime_.has_pending_workitems())
+                // Only recycle the calling frame. A different idle worker
+                // requires a thread-state update and scheduler wake.
+                if (!pthread_runtime_.has_pending_workitems())
                     return false;
-                const auto resources = pthread_runtime_.resource_qos_overrides(processor);
                 if ((signal_state_.pending(processor) & ~DarwinSignalState::workqueue_mask) ||
-                    resources.dispatch_active() || resources.workqueue_active() ||
                     (operation == thread_kevent_return && affinity) ||
                     std::ranges::any_of(workqueue_kevent_processors_,
                         [processor](const auto& bucket) { return bucket.second.contains(processor); }))
@@ -896,12 +901,12 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
                 const bool legacy_policy = shared_state_->darwin_version == DarwinGeneration::Ios7 ||
                     process_.execution_policy->type() == DarwinProcessType::LegacyAppleDaemon;
                 if (legacy_policy) {
-                    if (worker->priority != next->priority)
+                    if (next->priority >= 4U || worker->priority != next->priority)
                         return false;
                 } else if (contract.supports_bsdthread_ctl && !next->event_manager &&
                     next->delivery == DarwinWorkqueueDelivery::DispatchThread &&
-                    requested_qos != XnuThreadQosPolicy {
-                        PthreadPriority::qos_tier_for_class(next->thread_class), 0 }) {
+                    (!thread_policy_handler_ || requested_qos != XnuThreadQosPolicy {
+                        PthreadPriority::qos_tier_for_class(next->thread_class), 0 })) {
                     return false;
                 }
                 // A blocked peer can change eligibility. Both extremes must
@@ -913,9 +918,11 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
                         first->event_manager != next->event_manager)
                         return false;
                 }
-                lane_item = pthread_runtime_.take_workitem(active, processor);
-                if (!lane_item)
+                // The peek and removal use identical eligibility under the
+                // task lock. After the reset succeeds there is no fallback.
+                if (!reset_dispatch_override(processor, true))
                     return false;
+                lane_item = pthread_runtime_.take_workitem(active, processor).value();
             }
             // Workqueue return also retires dispatch donations when userspace
             // has not issued a separate reset. Explicit lock donations survive.
@@ -1112,7 +1119,7 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
         }
         if (reset) {
             if (thread_only) {
-                if (pthread_runtime_.resource_qos_overrides(processor).dispatch_active())
+                if (!reset_dispatch_override(processor, false))
                     return false;
                 bsd_success(cpu, 0);
                 return true;
@@ -1168,7 +1175,7 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
             bsd_error(cpu, bsd_support::bad_address);
             return true;
         }
-        if (thread_only && (thread_qos_override_handler_ || (dispatch && registers[3]))) {
+        if (thread_only && thread_qos_override_handler_) {
             const auto previous = std::max(pthread_runtime_.qos_override(processor).priority(),
                 pthread_runtime_.resource_qos_overrides(processor).priority());
             if (processor != cpu.processor_id() ||

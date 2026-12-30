@@ -4,6 +4,7 @@
 #pragma once
 
 #include "process.hpp"
+#include "foundation/native_canonical_storage.hpp"
 #include "runtime/physical_input.hpp"
 
 #include <atomic>
@@ -179,6 +180,9 @@ private:
                 released_since_purge_ = 0;
                 retired_since_purge_ = 0;
                 lock.unlock();
+                // Revisit scattered holes whose final pins were owned by
+                // asynchronous runner reapers during the original trim.
+                NativeCanonicalArena::sweep_released();
 #if defined(__ANDROID__) && defined(M_PURGE)
                 mallopt(M_PURGE, 0);
 #elif defined(__GLIBC__)
@@ -218,6 +222,7 @@ private:
                 lock.unlock();
                 for (auto& runtime : final_runtimes_)
                     runtime.reset();
+                NativeCanonicalArena::sweep_released();
                 return;
             } else if (purge_pending_ || idle_purge_ == IdlePurge::Pending) {
                 work_available_.wait_until(lock, next_purge);

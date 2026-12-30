@@ -72,7 +72,11 @@ void CompatibilityKernel::dispatch_mach_clock_trap(Cpu& cpu, std::uint32_t trap)
                 std::lock_guard mach_lock { shared_state_->mach_mutex };
                 const auto pending =
                     shared_state_->pending_bootstrap_retries.find(process_.pid);
-                if (pending != shared_state_->pending_bootstrap_retries.end()) {
+                // The Mach object distinguishes recycled processor slots.
+                if (pending != shared_state_->pending_bootstrap_retries.end() &&
+                    pending->second.thread_object &&
+                    pending->second.thread_object == shared_state_->display_thread_object_locked(
+                        process_.pid, static_cast<std::uint32_t>(cpu.processor_id()))) {
                     bootstrap_retry = std::move(pending->second);
                     shared_state_->pending_bootstrap_retries.erase(pending);
                 }

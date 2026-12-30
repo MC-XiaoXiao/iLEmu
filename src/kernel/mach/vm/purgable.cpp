@@ -11,30 +11,56 @@
 #include "kernel/kernel.hpp"
 
 #include "foundation/vm_purgable.hpp"
+#include "foundation/host_memory.hpp"
 #include "mach/mig_wire_abi.hpp"
 #include "mach/vm_map_mig_ids.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <string>
 
 #include "../support.hpp"
+#include "wire_format.hpp"
 #include "wire_reply.hpp"
 
 namespace ilemu {
 namespace {
 
-    // Darwin also publishes this routine in the mach_vm subsystem. ARM32 keeps
-    // the same scalar request/reply layout while the subsystem-relative ID
-    // moves.
     constexpr std::uint32_t mach_vm_purgable_control_identifier = 4818U;
-    constexpr std::uint32_t request_size = 44U;
     constexpr std::uint32_t reply_size = 40U;
     constexpr std::uint32_t kern_invalid_argument = 4U;
 
-    constexpr std::uint32_t page_base(std::uint32_t address)
+    bool pressure_sweep_due()
     {
-        return address & ~(AddressSpace::page_size - 1U);
+#if defined(__ANDROID__)
+        // Bound both procfs reads and sweeps. Continuously purging on every
+        // unlock during sustained pressure would defeat cache regeneration.
+        using Clock = std::chrono::steady_clock;
+        thread_local Clock::time_point next_sample;
+        const auto now = Clock::now();
+        if (now < next_sample)
+            return false;
+        next_sample = now + std::chrono::seconds { 1 };
+        std::ifstream input { "/proc/meminfo" };
+        HostMemoryBudgetSnapshot sample;
+        std::string key, unit;
+        std::uint64_t kib {};
+        while (input >> key >> kib >> unit) {
+            if (key == "MemTotal:") {
+                sample.physical_known = true;
+                sample.physical_bytes = kib * 1024U;
+            } else if (key == "MemAvailable:") {
+                sample.available_known = true;
+                sample.available_bytes = kib * 1024U;
+                break;
+            }
+        }
+        return host_memory_is_pressured(sample);
+#else
+        return false;
+#endif
     }
 
 } // namespace
@@ -58,16 +84,15 @@ bool CompatibilityKernel::dispatch_mach_vm_purgable_message(
         registers[0] = mach_receive_invalid_data;
         return true;
     };
-    if (registers[2] < request_size || registers[3] < reply_size)
+    const auto wire = MachVmWireFormat::for_interface(is_mach_vm, shared_state_->darwin_version);
+    const auto control_offset = 32U + wire.address_size();
+    if (registers[2] < control_offset + 8U || registers[3] < reply_size ||
+        !message_range_fits(request.address, control_offset + 8U))
         return fail_transport();
 
-    const auto& arguments = xnu::mig::vm_map::vm_purgable_control_arguments;
-    const auto address =
-        memory_.read32(request.address + arguments[1].request_offset);
-    const auto control =
-        memory_.read32(request.address + arguments[2].request_offset);
-    const auto input_state =
-        memory_.read32(request.address + arguments[3].request_offset);
+    const auto address = wire.read_address(memory_, request.address + 32U);
+    const auto control = memory_.read32(request.address + control_offset);
+    const auto input_state = memory_.read32(request.address + control_offset + 4U);
     if (!address || !control || !input_state)
         return fail_transport();
 
@@ -81,27 +106,49 @@ bool CompatibilityKernel::dispatch_mach_vm_purgable_message(
                 request.remote_port) == process_.pid;
     }
 
-    if (!targets_current_task) {
+    if (!targets_current_task || *control > vm_purgable::purge_all ||
+        (*control == vm_purgable::set_state && (*input_state & ~vm_purgable::argument_mask))) {
         result = kern_invalid_argument;
-    } else if (!memory_.mapped(*address)) {
+    } else if (*control != vm_purgable::purge_all && *address > UINT32_MAX) {
         result = kern_invalid_address;
-    } else if (*control == vm_purgable::get_state) {
-        const auto state = vm_purgable_states_.find(page_base(*address));
-        output_state = state == vm_purgable_states_.end()
-                           ? vm_purgable::nonvolatile
-                           : state->second;
-    } else if (*control == vm_purgable::set_state &&
-               *input_state <= vm_purgable::empty) {
-        const auto key = page_base(*address);
-        const auto previous = vm_purgable_states_.find(key);
-        output_state = previous == vm_purgable_states_.end()
-                           ? vm_purgable::nonvolatile
-                           : previous->second;
-        vm_purgable_states_[key] = *input_state;
     } else {
-        result = kern_invalid_argument;
+        const bool pressure = *control != vm_purgable::purge_all && pressure_sweep_due();
+        const bool unlocking = *control == vm_purgable::set_state &&
+            (*input_state & vm_purgable::state_mask) == vm_purgable::volatile_memory;
+        if (pressure && !unlocking)
+            memory_.purge_volatile_objects();
+        using Result = AddressSpace::PurgableResult;
+        switch (memory_.purgable_control(static_cast<std::uint32_t>(*address),
+                    *control, output_state)) {
+        case Result::Success:
+            if (pressure && unlocking)
+                memory_.purge_volatile_objects();
+            if (*control == vm_purgable::purge_all) {
+                // A named object may outlive its last mapping.
+                std::lock_guard lock { shared_state_->mach_mutex };
+                for (const auto& [name, entry] : shared_state_->mach_memory_entries)
+                    if (entry.object && entry.object->purgable)
+                        entry.object->purgable->purge_if_volatile();
+            }
+            break;
+        case Result::InvalidAddress:
+            result = kern_invalid_address;
+            break;
+        case Result::ProtectionFailure:
+            result = 2U;
+            break;
+        case Result::InvalidArgument:
+            result = kern_invalid_argument;
+            break;
+        }
     }
 
+    if (result != kern_success) {
+        if (!write_simple_reply(memory_, request.address, request.local_port, request.identifier, result))
+            return fail_transport();
+        registers[0] = kern_success;
+        return true;
+    }
     const std::array<std::uint32_t, reply_size / sizeof(std::uint32_t)> reply {
         darwin::mig_wire::message_bits(
             darwin::mig_wire::disposition_move_send_once),

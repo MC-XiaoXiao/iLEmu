@@ -86,7 +86,7 @@ bool CompatibilityKernel::dispatch_mach_port_kernel_rpc_trap(
                 if (!surviving_send && (!(entry->type & type_mask(Right::Receive)) ||
                     (entry->type & type_mask(Right::SendOnce)) || !port || port->send_once_rights ||
                     port->kernel_owned || port->receive_owner != *target || port->importance_receiver ||
-                    state.mach_receive_waiters.first(object) || !state.mach_send_waiters.empty() ||
+                    state.mach_receive_waiters.first(object) || state.mach_send_waiters.contains(object) ||
                     !receive_queue_empty_locked(state, object) ||
                     state.mach_port_set_links_by_member.contains(object) ||
                     state.mach_notifications.contains({ object, mach_notify_port_destroyed }) ||

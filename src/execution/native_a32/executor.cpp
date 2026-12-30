@@ -25,6 +25,7 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <sstream>
 #include <string>
 #include <type_traits>
 #include <unistd.h>
@@ -54,7 +55,7 @@ void NativeA32Executor::prepare(InstructionSource& source, const std::function<b
     if (!native || !runner_pool_)
         return;
     auto lease = native->acquire_native_memory();
-    if (!lease || lease->session())
+    if (!lease || lease->session() || lease->hibernated())
         return;
     const auto image = lease->image_probe_address();
     const bool retry = lease->allows_initial_image_retry();
@@ -75,9 +76,9 @@ void NativeA32Executor::prepare(InstructionSource& source, const std::function<b
     }
     lease = native->acquire_native_memory();
     startup.checkpoint();
-    if (lease && !lease->session() && lease->image_probe_address() == image &&
+    if (lease && !lease->session() && !lease->hibernated() && lease->image_probe_address() == image &&
         !lease->host_image_overlap(candidate->host_image_loads()))
-        lease->session() = std::move(candidate);
+        lease->attach_session(std::move(candidate));
 #else
     (void)source;
     (void)cancelled;
@@ -120,6 +121,49 @@ using native_a32::WriteGuard;
 using native_a32::low_address_limit;
 using native_a32::native_quantum;
 using native_a32::page_base;
+
+// A wake must admit the entire already published VM, including guards,
+// anonymous ranges and lazy file mappings.
+// The immutable plan outlives the launching lease. No gate covers IPC.
+std::unique_ptr<RunnerSession> open_wake_runner(const std::filesystem::path& path,
+    NativeWakePlan& memory, const native_a32::RunnerStartupControl& startup,
+    native_a32::RunnerPool* pool)
+{
+    constexpr unsigned attempts = 8;
+    for (unsigned i = 0;; ++i) {
+        startup.checkpoint();
+        if (Clock::now() >= startup.deadline)
+            throw std::runtime_error("native-a32 runner wake timed out");
+        // Never recycle a rejected layout or draw a second cached candidate.
+        auto candidate = pool && !i ? pool->take_for_wake() : nullptr;
+        if (!candidate)
+            candidate = std::make_unique<RunnerSession>(path, nullptr, &startup,
+                pool ? pool->reaper : nullptr);
+        candidate->runner.set_startup_control(&startup);
+        try {
+            if (candidate->host_image_loads().empty())
+                candidate->load_private_layout();
+            if (const auto conflict = memory.overlap(*candidate)) {
+                std::ostringstream message;
+                message << "native-a32 wake overlaps live guest VM at 0x" << std::hex << *conflict;
+                throw native_a32::InitialImageCollision(message.str());
+            }
+            candidate->probe_image(memory.image_probe_address(), true);
+        } catch (const native_a32::InitialImageCollision& error) {
+            native_memory_census.hibernate_reattach_collisions.fetch_add(1, std::memory_order_relaxed);
+            if (i + 1 == attempts)
+                throw std::runtime_error(std::string(error.what()) + " after " +
+                    std::to_string(attempts) + " worker starts");
+            continue;
+        }
+        startup.checkpoint();
+        candidate->runner.set_startup_control(nullptr);
+        if (pool)
+            candidate->pool = pool->weak_from_this();
+        return candidate;
+    }
+}
+
 // Allow one retry for a straddling instruction fetch and two for its data
 // pages. The page containing the entry PC is prepared before the first RUN.
 constexpr unsigned initial_instruction_attempts = 4;
@@ -470,6 +514,9 @@ GuestExit run_guest(CpuThreadState& thread,
             return session.run(thread, timeout_ms, *pending_repair,
                 std::exchange(svc_batch, nullptr), std::exchange(calls, nullptr), checked_at);
         });
+        // Every continuation of this loop follows an internal hardware fault.
+        if (attempts > 1)
+            native_memory_census.fault_repair_entries.fetch_add(1, std::memory_order_relaxed);
         if (dispatch) {
             ++dispatch->runs;
             if (journal)
@@ -827,10 +874,11 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                     },
                 };
                 try {
-                    session = measure(timing, &NativeTurnTiming::startup, [&] {
+                    auto candidate = measure(timing, &NativeTurnTiming::startup, [&] {
                         return native_a32::open_initial_runner(runner_, memory->image_probe_address(),
                             memory->allows_initial_image_retry(), startup, runner_pool_.get(), memory).session;
                     });
+                    memory->attach_session(std::move(candidate));
                 } catch (const native_a32::InitialRunnerInterrupted& stopped_startup) {
                     return stopped(stopped_startup.reason, thread.registers[15]);
                 }
@@ -862,8 +910,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                 buffers.emplace(*active);
                 active->runner.set_thread_slot(dispatch ? dispatch->slot : 0,
                     dispatch && dispatch->background,
-                    dispatch && dispatch->entry.view ? &*dispatch->entry.view : nullptr,
-                    dispatch && dispatch->wide_placement);
+                    dispatch && dispatch->entry.view ? &*dispatch->entry.view : nullptr);
             }
             active->probe_image(memory->image_probe_address());
             publish(false);
@@ -917,7 +964,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
             }
             // Returning lanes still hold references to their channel storage.
             if (!memory->has_running_peer())
-                session.reset();
+                memory->reset_session();
             throw;
         }
     };
@@ -933,19 +980,47 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
         bool first_attempt = true;
         for (;;) {
             const bool allow_setup_overrun = std::exchange(first_attempt, false);
-            // Entry already checked the deadline. Only a software assist can
-            // return here for a subsequent native attempt.
+            // Entry checked the first deadline. Check again after an
+            // off-gate wake or software assist before entering the runner.
             if (!allow_setup_overrun) {
                 if (const auto reason = checkpoint(); reason != StopReason::None)
                     return finish(stopped(reason, thread.registers[15]));
             }
             std::optional<GuestExit> exit;
+            std::unique_ptr<NativeWakePlan> wake;
             auto attempt = [&](NativeMemoryLease& memory) {
+                if (!memory.session() && memory.hibernated()) {
+                    wake = memory.begin_wake();
+                    if (!wake)
+                        exit.emplace(stopped(StopReason::HostDeadline, thread.registers[15]));
+                    return;
+                }
                 exit.emplace(native_attempt(allow_setup_overrun, &memory));
             };
             native->with_native_memory(&attempt, [](void* context, NativeMemoryLease& memory) {
                 (*static_cast<decltype(attempt)*>(context))(memory);
             });
+            if (wake) {
+                const native_a32::RunnerStartupControl startup {
+                    Clock::now() + native_a32::initial_runner_timeout,
+                    [this] {
+                        if (const auto reason = stop_.consume(); reason != StopReason::None)
+                            throw native_a32::InitialRunnerInterrupted { reason };
+                    }
+                };
+                try {
+                    std::unique_ptr<NativeMemorySession> candidate =
+                        measure(timing, &NativeTurnTiming::startup, [&] {
+                            return open_wake_runner(runner_, *wake, startup, runner_pool_.get());
+                        });
+                    if (wake->attach(candidate))
+                        continue;
+                } catch (const native_a32::InitialRunnerInterrupted& interrupted) {
+                    return finish(stopped(interrupted.reason, thread.registers[15]));
+                }
+                // A stale candidate is destroyed here, outside the VM gate.
+                return finish(stopped(StopReason::HostDeadline, thread.registers[15]));
+            }
             if (!exit)
                 throw std::runtime_error("native-a32 requires a compatible guest address space");
             const auto& outcome = *exit;

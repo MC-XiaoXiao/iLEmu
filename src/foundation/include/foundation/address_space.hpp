@@ -12,6 +12,7 @@
 #include <atomic>
 #include <bit>
 #include <bitset>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -45,6 +46,32 @@
 
 namespace ilemu {
 class NativeCanonicalArena;
+class NativeColdPageStore;
+
+enum class NativeRunnerState : std::uint8_t { Unattached, Attached, Detaching, Hibernated, Waking };
+static_assert(std::atomic<NativeRunnerState>::is_always_lock_free);
+
+enum class NativeTrimStatus : std::uint8_t {
+    Detached, MirrorsTrimmed, Compressed, Busy, Cooldown, ProtectedMapping,
+    ExclusiveTracking, DirtyPublicationFailed, RunnerFloor, AlreadyDetached
+};
+
+struct NativeTrimExclusions {
+    std::size_t protection {}, file {}, shared {}, observed {}, leased {}, pinned {};
+    std::size_t incompressible {}, changed {};
+};
+
+struct NativeTrimOutcome {
+    NativeTrimStatus status { NativeTrimStatus::AlreadyDetached };
+    bool detached {};
+    bool more_pages {};
+    std::size_t reclaimed_bytes {}, zero_pages {}, compressed_pages {};
+    std::size_t compressed_bytes_saved {}, slots_released {};
+    NativeTrimExclusions exclusion_reason {};
+};
+
+[[nodiscard]] std::string native_memory_census_summary();
+
 class FilePageTransform;
 
 class HostFilePager;
@@ -113,6 +140,13 @@ public:
     // The firmware, checked reads and the software CPU keep the original STR.
     void set_native_release_store(std::uint32_t entry,
         const FirmwareRoutine& routine, std::uint32_t offset);
+    [[nodiscard]] NativeRunnerState native_runner_state_atomic() const noexcept
+    { return native_runner_state_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool native_runner_hibernated_atomic() const noexcept
+    { return native_runner_state_atomic() == NativeRunnerState::Hibernated; }
+    NativeTrimOutcome trim_idle_native_memory_detailed(bool allow_detach,
+        bool allow_compress, std::size_t compress_page_budget = 256,
+        bool clear_idle_exclusive_tracking = false);
     std::size_t trim_idle_native_memory();
     [[nodiscard]] std::uint64_t native_shared_read_mask() const noexcept { return native_shared_read_mask_.load(); }
     [[nodiscard]] std::uint64_t native_shared_write_mask() const noexcept { return native_shared_write_mask_.load(); }
@@ -331,6 +365,12 @@ public:
         const std::shared_ptr<GuestFileBacking>& atlas, std::uint32_t page_index,
         std::uint32_t count);
     bool unmap(std::uint32_t address, std::uint32_t size);
+    // Discard only whole, private pages. The VM interval remains mapped.
+    std::size_t discard_private_pages(std::uint32_t address, std::uint32_t size);
+    enum class PurgableResult { Success, InvalidAddress, ProtectionFailure, InvalidArgument };
+    PurgableResult purgable_control(std::uint32_t address,
+        std::uint32_t command, std::uint32_t& state);
+    void purge_volatile_objects();
     enum class FileSyncResult { Success, Unmapped, IoError };
     // Writes shared file pages through their retained backing descriptors.
     // Synchronous requests additionally flush each backing file once. Private
@@ -434,13 +474,18 @@ public:
         CopyOnWrite,
         Shared,
         SharedFile,
+        Snapshot, // Frozen private COW pages, with null demand-zero holes.
     };
     // Publishes a validated file range without creating resident pages. Shared
     // ranges fault through the supplied vnode cache and retain writeback mode.
     bool map_file_backing(std::uint32_t address, std::uint32_t size,
         MemoryPermission permissions, std::shared_ptr<GuestFileBacking> backing,
         std::shared_ptr<FilePageCache> cache, PageMappingMode mode,
-        VmMappingAttributes attributes = {});
+        VmMappingAttributes attributes = {}, std::shared_ptr<VmPurgableObject> purgable = {});
+    // Named-entry slots retain the sparse object's identity and byte offset
+    // even when a child entry maps only an interior slice.
+    static std::vector<std::shared_ptr<GuestPageBacking>> named_memory_pages(
+        std::uint32_t size, const std::shared_ptr<VmPurgableObject>& purgable = {});
     // Install a loader recipe on a private file interval before its first
     // page fault. No untransformed resident page may already be visible.
     bool transform_file_mapping(std::uint32_t address,
@@ -468,6 +513,8 @@ public:
         MemoryPermission maximum_permissions { permissions };
     };
     [[nodiscard]] std::optional<SharedMapping> share_mapping(
+        std::uint32_t address, std::uint32_t size);
+    [[nodiscard]] std::optional<SharedMapping> snapshot_mapping(
         std::uint32_t address, std::uint32_t size);
     bool map_shared_mapping(std::uint32_t address, const SharedMapping& mapping,
         PageMappingMode mode, VmInheritance inheritance);
@@ -694,6 +741,11 @@ public:
 private:
     friend class ExecutionMemory;
     class NativeLease;
+    class WakePlan;
+    void set_runner_state_locked(NativeRunnerState state) noexcept;
+    void attach_native_session_locked(std::unique_ptr<execution::NativeMemorySession>) noexcept;
+    void compress_native_pages(NativeTrimOutcome&, std::size_t budget);
+    std::size_t trim_file_mirrors_locked();
     static void retire_native_session(std::unique_ptr<execution::NativeMemorySession> session);
     void reclaim_canonical_storage(std::size_t min_run);
     void with_native_memory(std::optional<MemoryFault>&, void*, execution::NativeMemory::LeaseCallback);
@@ -730,6 +782,7 @@ private:
         std::shared_ptr<GuestPageBacking> backing;
         std::uint64_t write_generation { };
         bool file_cached { };
+        bool cold {};
         bool shared_writable { };
         bool file_writeback_capable { };
         // Writable file-backed MAP_SHARED mappings use coarse release-time
@@ -875,6 +928,18 @@ private:
     {
         return const_cast<Page*>(static_cast<const AddressSpace&>(*this).find_page_locked(address));
     }
+    // Raw lookups are nonfaulting (including gate conflict predicates).
+    // Only checked byte accesses can allocate and restore a cold backing.
+    void restore_cold_page_locked(std::uint32_t base, Page& page);
+    void restore_cold_range_locked(std::uint32_t first, std::uint64_t end);
+    [[nodiscard]] const Page* resolve_page_locked(std::uint32_t address) const
+    {
+        const auto* page = find_page_locked(address);
+        if (page && page->cold)
+            const_cast<AddressSpace*>(this)->restore_cold_page_locked(
+                address & ~(page_size - 1U), *const_cast<Page*>(page));
+        return page;
+    }
     // Snapshot each word before visiting its slots so the callback may
     // erase the current page, including the last page in a chunk.
     template <typename Predicate>
@@ -959,6 +1024,8 @@ private:
     bool admit_native_mapping_locked(std::uint32_t first, std::uint64_t end);
     void map_range_locked(std::uint32_t address, std::uint64_t end,
         MemoryPermission permissions, VmMappingAttributes attributes);
+    std::size_t discard_private_pages_locked(std::uint32_t first, std::uint64_t end);
+    void unmap_anonymous_extents_locked(std::uint32_t first, std::uint64_t end);
     void unmap_range_locked(std::uint32_t address, std::uint64_t end,
         bool flush_shared_files = true);
     [[nodiscard]] MappingObservation observe_mapping_locked(
@@ -1065,6 +1132,17 @@ private:
     mutable GuestMemoryGate mutex_;
     bool parallel_access_ { true };
     VmMap vm_map_;
+    // VmMap coalesces adjacent ranges with identical rights. Keep anonymous
+    // allocation boundaries separately so purging never crosses objects.
+    struct PurgableState {
+        std::uint32_t value {};
+        bool debug_empty {};
+    };
+    struct AnonymousExtent {
+        std::uint64_t end;
+        std::shared_ptr<PurgableState> state {};
+    };
+    std::map<std::uint32_t, AnonymousExtent> anonymous_extents_;
     VmMap translation_profile_map_;
     // Guarded by the memory gate; count mapped backings, including aliases.
     // COW replacement does not change residency. Never update per load/store.
@@ -1211,6 +1289,12 @@ private:
     };
     std::optional<NativeReleaseStore> native_release_store_;
     std::vector<execution::NativeFastTrapSite> native_fast_traps_;
+    std::atomic<NativeRunnerState> native_runner_state_ { NativeRunnerState::Unattached };
+    std::uint64_t native_image_epoch_ {}, native_layout_generation_ {}, native_residency_epoch_ {};
+    std::uint32_t native_compress_cursor_ {};
+    std::weak_ptr<void> native_retirement_fence_;
+    std::unique_ptr<NativeColdPageStore> native_cold_pages_;
+    std::chrono::steady_clock::time_point native_hibernate_after_ {};
     bool native_exec_after_worker_ = false;
     bool native_layout_staging_exec_ = false;
     bool writable_page_locked(std::uint32_t address) const;

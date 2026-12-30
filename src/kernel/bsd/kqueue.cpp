@@ -30,23 +30,37 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
 {
     using namespace darwin::kqueue;
     const auto& r = cpu.registers();
-    const auto queue = kqueues_.find(r[0]);
-    if (r[2] > 64 || r[4] > 4096 ||
-        r[0] == workqueue_descriptor || queue == kqueues_.end())
-        return false;
     std::optional<std::uint32_t> flags;
     if (number == 374U) {
-        // The QoS data size is input-only here. Changelists that use it
-        // stay on the serial path so we never re-read guest memory there.
-        if ((r[6] && (r[2] || !memory_.read_resident_u32(r[6]))) || r[13] > UINT32_MAX - 31U ||
-            !memory_.private_anonymous_range(r[13] + 28U, 4))
+        // Validate both inputs before returning even an immediate error.
+        // The ordinary adapter checks the data-size pointer before flags.
+        if (r[13] > UINT32_MAX - 31U || !memory_.private_anonymous_range(r[13] + 28U, 4))
             return false;
         flags = memory_.read_resident_u32(r[13] + 28U);
-        if (!flags || (*flags & (kevent_flag_workqueue | 0x0cU)))
+        if (!flags || (r[6] && !memory_.read_resident_u32(r[6])))
             return false;
+        *flags &= 0x2fU;
+        if (*flags & 0x0cU) {
+            bsd_error(cpu, darwin::error::not_supported);
+            return true;
+        }
     } else {
         flags = number == 369U ? r[5] & 3U : 0U;
     }
+    const bool workqueue = (*flags & kevent_flag_workqueue) != 0;
+    const auto queue = kqueues_.find(workqueue ? workqueue_descriptor : r[0]);
+    if (!workqueue && r[0] == workqueue_descriptor)
+        return false;
+    if (number == 374U && ((!workqueue && queue == kqueues_.end()) ||
+            r[2] > 4096U || r[4] > 4096U || (workqueue && r[4] && !(*flags & 2U)) ||
+            (r[2] && !r[1]) || (r[4] && !r[3]))) {
+        // Preserve error precedence and creation of the private kqueue.
+        // These branches all finish before the first changelist read.
+        dispatch_bsd_kqueue(cpu, number, *flags, {});
+        return true;
+    }
+    if (r[2] > 64U || r[4] > 4096U || (!workqueue && queue == kqueues_.end()))
+        return false;
     const auto timeout = number == 374U ? 0U : r[number == 369U ? 6U : 5U];
     bool zero_timeout = false;
     if (timeout && !(*flags & 3U)) {
@@ -78,6 +92,18 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
             return false;
         receipt |= (change->flags & event_receipt) != 0;
         changes.push_back(*change);
+    }
+    if (workqueue) {
+        // request_workqueue_kevents returns before probing or assigning a
+        // worker in these states. Socket watch refresh must be inert too.
+        if (!host_sockets_.empty() || !host_socket_watches_.empty() ||
+            (pthread_runtime_.workqueue_open() &&
+                (!workqueue_kevent_queued_ || !workqueue_kevent_processors_.empty())))
+            return false;
+        for (const auto& change : changes)
+            if (change.filter != filter_user && change.filter != filter_timer &&
+                change.filter != filter_mach_port && change.filter != filter_signal)
+                return false;
     }
     // Receipts end the call before collection. In-place or earlier copyout
     // cannot overwrite a change the serial loop has yet to read.
@@ -133,39 +159,18 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
         return true;
     }
 
-    // A wait-capable call can still complete immediately. Keep a bounded
-    // undo copy for mixed calls. A pure miss can only reset EV_CLEAR edges
-    // and populate negative readiness caches.
-    std::vector<KeventRegistration> saved;
-    boost::container::small_vector<std::size_t, 4> cleared;
-    if (!changes.empty()) {
-        if (queue->second.size() > 64U)
-            return false;
-        saved = queue->second;
-        for (const auto& change : changes) {
-            if (const auto error = apply_kevent_change(r[0], change)) {
-                note_kevent_changes_locked();
-                bsd_error(cpu, error);
-                return true;
-            }
-        }
-    } else if (may_wait) {
-        for (std::size_t i = 0; i < queue->second.size(); ++i)
-            if (queue->second[i].clear_delivered)
-                cleared.push_back(i);
-    }
-    const auto ready = collect_ready_kevents(cpu.processor_id(), queue, r[3], r[4], format);
-    if (may_wait && ready && !*ready) {
-        if (!changes.empty()) {
-            queue->second = std::move(saved);
-            note_queue_deadline_transition(false);
-        }
-        for (const auto i : cleared)
-            queue->second[i].clear_delivered = true;
-        return false;
-    }
+    // A wait-capable changelist may rearm timers or publish watch changes.
+    // Never speculate and try to undo those changes on a blocking miss.
     if (!changes.empty())
-        note_kevent_changes_locked();
+        return false;
+    // A negative scan can reset EV_CLEAR. Leave those edges to the owner
+    // if a miss could block. Other negative scans only cache readiness.
+    if (may_wait && std::ranges::any_of(queue->second,
+            [](const auto& note) { return note.clear_delivered; }))
+        return false;
+    const auto ready = collect_ready_kevents(cpu.processor_id(), queue, r[3], r[4], format);
+    if (may_wait && ready && !*ready)
+        return false;
     if (ready)
         bsd_success(cpu, *ready);
     else
@@ -208,7 +213,7 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
                                    ? memory_.read32(registers[13] + 28U)
                                    : std::nullopt;
             if (!flags ||
-                (registers[6] != 0U && !memory_.read32(registers[6]))) {
+                (!lane_flags && registers[6] != 0U && !memory_.read32(registers[6]))) {
                 bsd_error(cpu, bsd_support::bad_address);
                 return;
             }

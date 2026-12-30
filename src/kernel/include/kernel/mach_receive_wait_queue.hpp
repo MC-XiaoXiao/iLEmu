@@ -41,6 +41,7 @@ public:
                 [](const Ticket* item, auto sequence) { return item->receive.wait_queue_sequence < sequence; });
             fifo.insert(pos, &it->second);
             indexed_[*receive.receive_object].push_back(&it->second);
+            by_task_[task].push_back(&it->second);
         }
     }
     Ticket* find(std::uint64_t sequence)
@@ -99,9 +100,14 @@ public:
         if (node.empty())
             return;
         auto& ticket = node.mapped();
+        auto task = by_task_.find(ticket.task);
+        auto& entries = task->second;
+        entries.erase(std::find(entries.begin(), entries.end(), &ticket));
+        if (entries.empty())
+            by_task_.erase(task);
         remove(ticket);
         // Rights destruction can reenter IPC. The extracted node owns the
-        // message until the discard finishes, outside both wait indices.
+        // message until the discard finishes, outside all wait indices.
         if (ticket.message)
             discard(*ticket.message);
     }
@@ -113,20 +119,28 @@ public:
     void cancel(std::uint32_t task, std::optional<std::uint32_t> processor,
         Discard discard)
     {
-        // Rights destruction can reenter IPC. Detach first, then destroy.
+        const auto found = by_task_.find(task);
+        if (found == by_task_.end())
+            return;
+        // Completed tickets still own rights. Unlink the entire selection
+        // before any discard can reenter IPC and register another receive.
         std::map<std::uint64_t, Message> messages;
-        for (auto it = tickets_.begin(); it != tickets_.end();) {
-            auto& ticket = it->second;
-            if (ticket.task != task ||
-                (processor && ticket.receive.processor != *processor)) {
-                ++it;
+        auto& entries = found->second;
+        auto retained = entries.begin();
+        for (auto* ticket : entries) {
+            if (processor && ticket->receive.processor != *processor) {
+                *retained++ = ticket;
                 continue;
             }
-            remove(ticket);
-            if (ticket.message)
-                messages.emplace(it->first, std::move(*ticket.message));
-            it = tickets_.erase(it);
+            const auto sequence = ticket->receive.wait_queue_sequence;
+            remove(*ticket);
+            if (ticket->message)
+                messages.emplace(sequence, std::move(*ticket->message));
+            tickets_.erase(sequence);
         }
+        entries.erase(retained, entries.end());
+        if (entries.empty())
+            by_task_.erase(found);
         for (auto& [sequence, message] : messages)
             discard(message);
     }
@@ -155,6 +169,6 @@ private:
     }
     std::function<void(std::uint32_t)> completion_handler_;
     std::unordered_map<std::uint64_t, Ticket> tickets_;
-    std::unordered_map<std::uint32_t, boost::container::small_vector<Ticket*, 2>> waiting_, indexed_;
+    std::unordered_map<std::uint32_t, boost::container::small_vector<Ticket*, 2>> waiting_, indexed_, by_task_;
 };
 } // namespace ilemu

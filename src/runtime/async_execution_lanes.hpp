@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -62,12 +63,14 @@ class AsyncExecutionLanes {
         execution::NativeDispatch dispatch;
         std::shared_ptr<execution::NativeInterrupt> idle_interrupt;
         execution::NativeTurnTiming timing;
+        Clock::time_point completed_at {};
     };
     GuestExecutionCoordinator& coordinator_;
     NativeProcessRuntime& native_;
     XnuScheduler& scheduler_;
     PollDirtySet* poll_dirty_;
     const bool native_mode_;
+    const std::size_t fast_workers_;
     std::vector<std::uint32_t> pending_suspend_quiesces_;
     std::vector<Lane> lanes_;
     std::array<std::size_t, NativeProcessRuntime::max_host_lanes> staged_;
@@ -84,6 +87,8 @@ class AsyncExecutionLanes {
     {
         const auto cursor = ready.size() - pending_.size();
         ready.push_back(std::move(*lane.slice));
+        lane.slice.reset();
+        lane.parallel_svc.kernel = nullptr;
         pending_ = std::span(ready).subspan(cursor);
     }
 
@@ -102,7 +107,9 @@ class AsyncExecutionLanes {
         }
         --outstanding_;
         if (native_mode_) {
-            vm.last_native_run = now;
+            lane.completed_at = request.completed_at;
+            if (!request.skipped_before_entry)
+                vm.last_native_run = now;
             native_.completed(lane.dispatch);
             native_.account_calls(*vm.kernel, request);
             if (lane.dispatch.timing)
@@ -150,7 +157,9 @@ public:
         XnuScheduler& scheduler, std::size_t count, std::span<PreparedGuestSlice>& pending,
         PollDirtySet* poll_dirty, bool native_mode)
         : coordinator_(coordinator), native_(native), scheduler_(scheduler),
-          poll_dirty_(poll_dirty), native_mode_(native_mode), lanes_(count), pending_(pending)
+          poll_dirty_(poll_dirty), native_mode_(native_mode),
+          fast_workers_(native_mode ? std::min(count, coordinator.fast_worker_count()) : count),
+          lanes_(count), pending_(pending)
     {
         // One result per channel plus the direct owner. Targeted joins
         // during dispatch must never move a live request or continuation.
@@ -169,6 +178,14 @@ public:
     std::size_t outstanding() const { return outstanding_; }
     std::size_t available() const { return lanes_.size() - outstanding_; }
 
+    std::size_t available_fast() const
+    {
+        std::size_t free = 0;
+        for (std::size_t i = 0; i < fast_workers_; ++i)
+            free += !lanes_[i].owner;
+        return free;
+    }
+
     void set_direct_owner(Runtime* vm) { direct_owner_ = vm; }
 
     void start_direct_turn()
@@ -179,7 +196,7 @@ public:
             direct_reads_ = direct_owner_->memory->native_shared_read_mask();
             direct_writes_ = direct_owner_->memory->native_shared_write_mask();
         }
-        refill_deadline_ = Clock::now() + std::chrono::microseconds { 250 };
+        refill_deadline_ = Clock::now() + std::chrono::microseconds { 50 };
     }
 
     // An immediate or deferred mapping RPC can add an alias after admission.
@@ -213,8 +230,13 @@ public:
 
     bool refill_due() const
     {
-        return direct_owner_ && outstanding_ && coordinator_.has_completed_async() &&
-            Clock::now() >= refill_deadline_;
+        if (!direct_owner_ || !outstanding_ || !coordinator_.has_completed_async())
+            return false;
+        // A completion may itself make the next peer runnable on commit.
+        // Allow up to 150 us in total when the run queue is empty.
+        const auto now = Clock::now();
+        return now >= refill_deadline_ && (scheduler_.runnable_count() ||
+            now >= refill_deadline_ + std::chrono::microseconds { 100 });
     }
 
     bool eligible(const Runtime& vm) const
@@ -325,17 +347,35 @@ public:
 
     // Build each request in its final channel. Staging is control-only and
     // preserves reservation order until the entire batch is configured.
-    PreparedGuestSlice& stage()
+    PreparedGuestSlice& stage(bool allow_silver = true)
     {
+        const auto limit = allow_silver ? lanes_.size() : fast_workers_;
         auto index = staged_count_ ? staged_[staged_count_ - 1] + 1 : 0;
-        while (lanes_[index].owner)
+        while (index < limit && lanes_[index].owner)
             ++index;
+        if (index >= limit || staged_count_ >= staged_.size())
+            throw std::logic_error { "no free execution lane to stage" };
         staged_[staged_count_++] = index;
         return lanes_[index].slice.emplace();
     }
 
     std::size_t staged_count() const { return staged_count_; }
     PreparedGuestSlice& staged(std::size_t i) { return *lanes_[staged_[i]].slice; }
+
+    // Only unpublished reservations belong to this batch. Leave previously
+    // submitted peers and their completion records alone.
+    void discard_staged()
+    {
+        while (staged_count_)
+            lanes_[staged_[--staged_count_]].slice.reset();
+    }
+
+    // A lane left idle after the next admission has no refill sample.
+    void end_refill_window()
+    {
+        for (auto& lane : lanes_)
+            lane.completed_at = {};
+    }
 
     void submit(std::size_t offset = 0)
     {
@@ -382,6 +422,11 @@ public:
             } else {
                 try {
                     coordinator_.submit_async(index, request);
+                    if (native_mode_ && lane.completed_at != Clock::time_point {}) {
+                        const auto delay = Clock::now() - std::exchange(lane.completed_at, {});
+                        performance_counters().record_latency(PerfLatencyKind::WorkerCompletionToRefill,
+                            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(delay).count()));
+                    }
                 } catch (...) {
                     if (!native_mode_)
                         request.cpu->set_parallel_svc_handler({});
@@ -391,13 +436,14 @@ public:
                 vm->worker_processors |= std::uint64_t { 1 } << slice.scheduled.processor;
                 ++outstanding_;
                 if (native_mode_)
-                    native_.submitted(outstanding_);
+                    native_.submitted(outstanding_ + (direct_owner_ ? 1U : 0U));
                 else
-                    performance_counters().record_async_dispatch(
-                        outstanding_ + (direct_owner_ ? 1U : 0U), outstanding_ > 1U || direct_owner_ != nullptr);
+                    performance_counters().record_async_dispatch(outstanding_, outstanding_ > 1U);
             }
         }
         staged_count_ = 0;
+        if (native_mode_ && available() && performance_counters().enabled())
+            end_refill_window();
     }
 
     void try_collect()

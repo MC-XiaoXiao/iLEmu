@@ -71,15 +71,24 @@ namespace {
     constexpr std::size_t guest_slot_count = 6;
     constexpr std::size_t present_slot_count = 2;
     constexpr std::size_t command_ring_size = guest_slot_count + present_slot_count;
-    constexpr VkDeviceSize minimum_vertex_arena_bytes = 1U << 20U;
-    constexpr VkDeviceSize minimum_staging_arena_bytes = 4U << 20U;
+    constexpr VkDeviceSize minimum_vertex_arena_bytes = 512U << 10U;
+    constexpr VkDeviceSize minimum_staging_arena_bytes = 2U << 20U;
     constexpr VkDeviceSize staging_alignment = 256U;
     constexpr std::uintmax_t maximum_pipeline_cache_bytes = 64U * 1024U * 1024U;
     constexpr VkDeviceSize mebibyte = 1024U * 1024U;
+#if defined(__ANDROID__)
+    constexpr VkDeviceSize default_texture_cache_budget = 64U * mebibyte;
+    constexpr VkDeviceSize maximum_texture_cache_budget = 64U * mebibyte;
+    constexpr VkDeviceSize color_image_block_bytes = 16U * mebibyte;
+    constexpr VkDeviceSize render_target_pool_budget = 24U * mebibyte;
+#else
     constexpr VkDeviceSize default_texture_cache_budget = 128U * mebibyte;
     constexpr VkDeviceSize maximum_texture_cache_budget = 256U * mebibyte;
-    constexpr std::size_t maximum_texture_cache_entries = 4096;
+    constexpr VkDeviceSize color_image_block_bytes = 32U * mebibyte;
     constexpr VkDeviceSize render_target_pool_budget = 32U * mebibyte;
+#endif
+    constexpr std::size_t minimum_color_blocks = 1;
+    constexpr std::size_t maximum_texture_cache_entries = 4096;
     constexpr std::size_t maximum_render_target_pool_entries = 64;
     constexpr HostSurfaceKey quad_white_surface_key {
         std::numeric_limits<std::uint64_t>::max(),
@@ -971,6 +980,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             Buffer uniform;
             VkDeviceSize staging_bytes_used { };
             VkDeviceSize vertex_bytes_used { };
+            unsigned small_staging_batches {}, small_vertex_batches {};
             std::size_t draw_count { };
             bool in_flight { };
         };
@@ -1118,10 +1128,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         VkInstance instance_ { };
         bool native_program_target_ { };
 #if defined(__ANDROID__)
-        ProgramTargetPool<VulkanProgramTargetAllocation> program_pool_;
-        // Allow the eight-entry immutable sample cache and a capture batch
-        // to coexist without evicting every full-resolution retired image.
-        ProgramTargetPool<VulkanProgramTargetAllocation, 12ULL * 1024U * 1024U> sample_pool_;
+        // ProgramTargetPool counts RGBA8 pixels, not bytes.
+        ProgramTargetPool<VulkanProgramTargetAllocation, 16U * mebibyte / 4U> program_pool_;
+        ProgramTargetPool<VulkanProgramTargetAllocation, 32U * mebibyte / 4U> sample_pool_;
         PFN_vkGetSemaphoreFdKHR get_semaphore_fd_ {};
         PFN_vkImportSemaphoreFdKHR import_semaphore_fd_ {};
 #endif
@@ -1217,6 +1226,16 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         void complete_slot(CommandSlot& slot)
         {
             slot.in_flight = false;
+            // Recycle only after this slot's fence. Reallocate on demand after
+            // 32 consecutive low-use submissions, never on an isolated dip.
+            if (slot.small_staging_batches >= 32) {
+                slot.staging = {};
+                slot.small_staging_batches = 0;
+            }
+            if (slot.small_vertex_batches >= 32) {
+                slot.vertex = {};
+                slot.small_vertex_batches = 0;
+            }
             slot.depth_stencil_allocations.clear();
             completed_serial_ = std::max(completed_serial_, slot.serial);
             std::erase_if(retired_images_, [this](const auto& item) {
@@ -1912,8 +1931,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             allocator_info.device = device_;
             allocator_info.instance = instance_;
             allocator_info.vulkanApiVersion = VK_API_VERSION_1_0;
-            allocator_info.preferredLargeHeapBlockSize =
-                render_target_pool_budget;
+            allocator_info.preferredLargeHeapBlockSize = color_image_block_bytes;
             require_success(
                 vmaCreateAllocator(&allocator_info, &image_allocator_),
                 "vmaCreateAllocator");
@@ -2779,8 +2797,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 
         VmaPoolCreateInfo pool_info { };
         pool_info.memoryTypeIndex = memory_type;
-        pool_info.blockSize = render_target_pool_budget;
-        pool_info.minBlockCount = 1U;
+        pool_info.blockSize = color_image_block_bytes;
+        pool_info.minBlockCount = minimum_color_blocks;
         static_cast<void>(
             vmaCreatePool(image_allocator_, &pool_info, &color_image_pool_));
     }
@@ -2815,10 +2833,15 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         if (format == color_format)
             allocation_info.pool = color_image_pool_;
         VmaAllocationInfo allocated { };
-        require_success(
-            vmaCreateImage(image_allocator_, &image_info, &allocation_info,
-                &result.image, &result.allocation, &allocated),
-            "vmaCreateImage");
+        auto status = vmaCreateImage(image_allocator_, &image_info, &allocation_info,
+            &result.image, &result.allocation, &allocated);
+        // Fixed-size VMA pools cannot service images larger than one block.
+        if (status == VK_ERROR_OUT_OF_DEVICE_MEMORY && allocation_info.pool) {
+            allocation_info.pool = nullptr;
+            status = vmaCreateImage(image_allocator_, &image_info, &allocation_info,
+                &result.image, &result.allocation, &allocated);
+        }
+        require_success(status, "vmaCreateImage");
         result.allocation_size = allocated.size;
 
         auto view_info = make_vulkan_structure<VkImageViewCreateInfo>(
@@ -3546,6 +3569,15 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         submitted.vertex.dirty_end = submitted.uniform.dirty_end = submitted.staging.dirty_end = 0;
         submitted.used_sets = 0;
         submitted.draw_count = 0;
+        const auto count_small_batch = [](unsigned& count, const Buffer& arena,
+                                           VkDeviceSize used, VkDeviceSize minimum) {
+            count = arena.size > 4U * mebibyte && used <= minimum && used <= arena.size / 4
+                ? count + 1U : 0U;
+        };
+        count_small_batch(submitted.small_staging_batches, submitted.staging,
+            submitted.staging_bytes_used, minimum_staging_arena_bytes);
+        count_small_batch(submitted.small_vertex_batches, submitted.vertex,
+            submitted.vertex_bytes_used, minimum_vertex_arena_bytes);
         submitted.staging_bytes_used = 0;
         submitted.vertex_bytes_used = 0;
         if (++batch_sequence_ == 0)
@@ -7291,9 +7323,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     }
                 }
             }
-            ensure_buffer(command_slot().staging,
-                std::max(staging_end, minimum_staging_arena_bytes),
-                VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            if (staging_end != 0)
+                ensure_buffer(command_slot().staging,
+                    std::max(staging_end, minimum_staging_arena_bytes),
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
             // The staging-capacity check may submit the current batch and
             // rotate to another command slot. Allocate per-slot draw buffers
             // only after that final rotation decision.

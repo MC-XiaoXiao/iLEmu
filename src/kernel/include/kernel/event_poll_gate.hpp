@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -81,18 +82,41 @@ public:
         std::atomic_bool policy_changed { };
         std::atomic_size_t interactive_callbacks { };
         std::atomic_uint64_t page_completions { };
+
+        // Installed before any signal is shared. Only the serial owner arms
+        // this after polling, then checks the words again before wait_any().
+        std::function<void()> wake;
+        std::atomic_bool waiting {};
+        void publish(std::size_t index) noexcept
+        {
+            const auto bit = std::uint64_t { 1 } << (index % 64);
+            auto& word = words[index / 64];
+            if (word.fetch_or(bit, std::memory_order_seq_cst) & bit)
+                return;
+            // Pair with the owner's SC arm and final word check. Only one
+            // producer claims the wake, even when several slots turn dirty.
+            if (waiting.load(std::memory_order_seq_cst) &&
+                waiting.exchange(false, std::memory_order_seq_cst) && wake)
+                wake();
+        }
     };
     struct Signal final : xnu::ipc::ReceiveQueueGeneration::Notifier {
         explicit Signal(const std::shared_ptr<DirtySet>& set) : dirty { set } { }
 
         void notify() noexcept override
         {
-            // Pair with reindex() on runtime removal. Either the following
-            // full poll acquires this publication or we mark the new slot.
-            const auto index = slot.fetch_add(0, std::memory_order_release);
-            if (index < DirtySet::capacity)
-                dirty->words[index / 64].fetch_or(
-                    std::uint64_t { 1 } << (index % 64), std::memory_order_release);
+            // Publish before validating the slot. A subsequent reindex
+            // acquires the bit and moves it, or this producer retries at the
+            // new position. A late old-slot bit is merely an extra visit.
+            auto index = slot.load(std::memory_order_relaxed);
+            for (;;) {
+                if (index < DirtySet::capacity)
+                    dirty->publish(index);
+                const auto current = slot.fetch_add(0, std::memory_order_release);
+                if (current == index)
+                    return;
+                index = current;
+            }
         }
 
         std::shared_ptr<DirtySet> dirty;
@@ -104,8 +128,16 @@ public:
     void attach(const std::shared_ptr<Signal>& signal) noexcept { signal_ = signal; }
     void reindex(std::size_t slot) noexcept
     {
-        if (signal_)
-            signal_->slot.exchange(slot, std::memory_order_acq_rel);
+        if (!signal_)
+            return;
+        const auto old = signal_->slot.exchange(slot, std::memory_order_acq_rel);
+        if (old == slot || old >= DirtySet::capacity)
+            return;
+        const auto bit = std::uint64_t { 1 } << (old % 64);
+        auto& words = signal_->dirty->words;
+        if ((words[old / 64].fetch_and(~bit, std::memory_order_acq_rel) & bit) &&
+            slot < DirtySet::capacity)
+            words[slot / 64].fetch_or(std::uint64_t { 1 } << (slot % 64), std::memory_order_release);
     }
     [[nodiscard]] std::size_t slot() const noexcept
     {

@@ -62,11 +62,18 @@ CompatibilityKernel::kevent_source_state(
                 };
             }
         }
+        // Share only a negative result across the poll and QoS scan. A
+        // revision sampled before pending() cannot mask a racing update.
+        const auto revision = registration.vnode_watch ? registration.vnode_watch->revision() : 0;
+        if (revision && registration.inactive_source_io_generation == revision)
+            return KeventSourceState {};
         const auto flags = registration.vnode_watch
             ? registration.vnode_watch->pending(
                   *shared_state_->guest_file_generation_registry) &
                   registration.filter_flags
             : 0U;
+        if (!flags && revision)
+            registration.inactive_source_io_generation = revision;
         return KeventSourceState {
             .ready = flags != 0U,
             .filter_flags = flags,

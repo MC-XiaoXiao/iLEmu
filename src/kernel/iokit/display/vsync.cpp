@@ -741,6 +741,11 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline,
             state.enqueue_mach_message_locked(registration.notification_port,
                 make_vsync_message(
                     connection_object, registration, frame_time, period));
+            // Include missed periods and time spent delivering earlier clients.
+            // Both timestamps are in guest monotonic nanoseconds.
+            if (performance_counters().enabled())
+                performance_counters().record_latency(PerfLatencyKind::VsyncEdgeToEnqueue,
+                    std::max(deadline, state.clock.now()) - indexed_deadline);
             performance_counters().record_vsync_due(registration.owner_pid,
                 static_cast<std::uint32_t>(registration.async_reference
                         [iokit_abi::display_vsync::async_refcon_index]),

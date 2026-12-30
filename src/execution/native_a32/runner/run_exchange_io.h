@@ -300,6 +300,17 @@ static void receive_next_frame(void)
     request_end = length;
 }
 
+// Only publication commits the offer. On withdrawal the same payload is
+// still available to reply() for writev, including after a batch prefix.
+static uint8_t *offered_run_payload(size_t size)
+{
+    if (!exchange_active || streaming_reply ||
+        sizeof(IlemuA32Header) + size > sizeof(exchange->reply_bytes) - reply_bytes ||
+        !reply_offered(&exchange->reply))
+        return NULL;
+    return exchange->reply_bytes + reply_bytes + sizeof(IlemuA32Header);
+}
+
 static bool exchange_reply(const IlemuA32Header *header, const void *payload)
 {
     if (!exchange_active)
@@ -310,7 +321,7 @@ static bool exchange_reply(const IlemuA32Header *header, const void *payload)
     if (shared_request && request_offset == request_end && request_offer == NO_OFFER &&
         !header->payload_size && !reply_bytes && !streaming_reply) {
         offer_next_request();
-        memcpy(exchange->reply_bytes, header, sizeof(*header));
+        __builtin_memcpy_inline(exchange->reply_bytes, header, sizeof(*header));
         return publish_reply(sizeof(*header));
     }
     const size_t size = sizeof(*header) + header->payload_size;
@@ -331,9 +342,16 @@ static bool exchange_reply(const IlemuA32Header *header, const void *payload)
 
     IlemuA32FrameSlot *slot = &exchange->reply;
     if (fits && reply_offered(slot)) {
-        memcpy(exchange->reply_bytes + reply_bytes, header, sizeof(*header));
-        if (header->payload_size)
-            memcpy(exchange->reply_bytes + reply_bytes + sizeof(*header), payload, header->payload_size);
+        __builtin_memcpy_inline(exchange->reply_bytes + reply_bytes, header, sizeof(*header));
+        uint8_t *out = exchange->reply_bytes + reply_bytes + sizeof(*header);
+        if (header->payload_size && out != payload) {
+            if (header->opcode == ILEMU_A32_PULL)
+                copy_page_bytes(out, payload, header->payload_size);
+            else if (header->payload_size >= sizeof(IlemuA32RunResult) && is_run_frame(header->opcode))
+                copy_run_result(out, payload, header->payload_size);
+            else
+                copy_wire_bytes(out, payload, header->payload_size);
+        }
         if (!complete) {
             reply_bytes += size;
             return true;

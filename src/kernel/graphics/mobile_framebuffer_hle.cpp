@@ -426,7 +426,31 @@ std::shared_ptr<HostSurface> MobileFramebufferHle::acquire_composition_surface()
 {
     if (!activate_composition_owner())
         return { };
-    constexpr std::size_t composition_ring_size = 8;
+    constexpr std::size_t composition_ring_size = 4;
+    // Keep one free destination even during a burst of queued presentations.
+    // Dropping a HostSurface alone would leave its renderer binding alive.
+    if (composition_surfaces_.size() > composition_ring_size) {
+        bool spare = false;
+        for (auto it = composition_surfaces_.begin();
+             it != composition_surfaces_.end() && composition_surfaces_.size() > composition_ring_size;) {
+            const auto& surface = *it;
+            if (!surface) {
+                it = composition_surfaces_.erase(it);
+                continue;
+            }
+            if (surface != scanout_surface_ && !surface->presentation_leased()) {
+                if (spare && surface.use_count() == 1) {
+                    const auto key = surface->key();
+                    if (host_graphics_->release(std::span { &key, 1U })) {
+                        it = composition_surfaces_.erase(it);
+                        continue;
+                    }
+                }
+                spare = true;
+            }
+            ++it;
+        }
+    }
     const auto descriptor =
         HostSurfaceDescriptor { display_->width(), display_->height(),
             display_->width() * core_surface_abi::bytes_per_bgra_pixel,

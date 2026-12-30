@@ -19,9 +19,18 @@ struct HostProcessImagePreparer::Admission {
     std::shared_ptr<std::atomic<std::size_t>> count;
 };
 
+void ProcessImagePreparation::watch(std::function<void()> notify)
+{
+    std::lock_guard lock { mutex_ };
+    if (!ready())
+        notify_ = std::move(notify);
+}
+
 HostProcessImagePreparer::HostProcessImagePreparer(std::filesystem::path rootfs,
-    ArmArchitectureVersion architecture, ExecutableCatalog* catalog)
+    ArmArchitectureVersion architecture, ExecutableCatalog* catalog,
+    std::function<void()> wake, bool reliable)
     : rootfs_ { std::move(rootfs) }, architecture_ { architecture }, catalog_ { catalog }
+    , wake_ { std::move(wake) }, reliable_ { reliable && bool(wake_) }
     , worker_ { HostResourceBudget { .worker_count = std::thread::hardware_concurrency() >= 4 ? 2U : 1U } }
 {
 }
@@ -42,7 +51,7 @@ std::shared_ptr<ProcessImagePreparation> HostProcessImagePreparer::prepare(
         [pending = std::weak_ptr { preparation }, admission = std::move(admission),
             // Snapshot the copy-on-write index on the coordinator before refresh.
             catalog = catalog_ ? std::optional { *catalog_ } : std::nullopt,
-            rootfs = rootfs_, architecture = architecture_,
+            rootfs = rootfs_, architecture = architecture_, wake = wake_,
             path = std::move(path), cwd = std::move(working_directory),
             arguments = std::move(arguments)]() mutable {
             auto request = pending.lock();
@@ -64,7 +73,16 @@ std::shared_ptr<ProcessImagePreparation> HostProcessImagePreparer::prepare(
             } catch (const std::exception&) {
                 request->error_ = 8; // ENOEXEC
             }
-            request->ready_.store(true, std::memory_order_release);
+            std::function<void()> notify;
+            {
+                std::lock_guard lock { request->mutex_ };
+                request->ready_.store(true, std::memory_order_release);
+                notify = std::move(request->notify_);
+            }
+            if (notify)
+                notify();
+            if (wake)
+                wake();
         });
     return task ? preparation : nullptr;
 }

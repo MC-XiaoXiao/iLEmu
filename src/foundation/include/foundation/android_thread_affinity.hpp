@@ -20,17 +20,17 @@ struct AndroidCpuClusters {
         return CPU_COUNT(&prime) == 1 && CPU_COUNT(&fast) >= 4;
     }
 
-    // Use the owner's actual affinity. A requested Prime reservation can fail.
+    // Keep known efficiency cores out even on a restricted cpuset with one fast CPU.
     cpu_set_t worker_mask(const cpu_set_t& allowed, const cpu_set_t& owner) const noexcept
     {
-        if (CPU_COUNT(&fast) >= 2) {
+        if (CPU_COUNT(&fast)) {
             auto workers = fast;
             if (CPU_COUNT(&fast) >= 3 && CPU_COUNT(&prime) == 1 && CPU_EQUAL(&owner, &prime))
                 CPU_XOR(&workers, &fast, &prime);
             return workers;
         }
-        // Unknown capacities or too few fast CPUs. Preserve the old peer
-        // fallback without ever adding an owner outside the session mask.
+        // Unknown topologies use every permitted peer.
+        // Exclude only an actually pinned owner, never a guessed Prime.
         auto workers = allowed;
         if (CPU_COUNT(&allowed) > 1 && CPU_COUNT(&owner) == 1) {
             cpu_set_t common {};

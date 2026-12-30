@@ -483,6 +483,9 @@ public:
     // Includes unmapped cache entries and other sessions, so this is an
     // upper bound on the resident backing count of any single session.
     [[nodiscard]] static std::size_t live_count() noexcept;
+    // Count physical slots until the last pin goes away, including pins
+    // held by a stopped helper awaiting reap.
+    inline static std::atomic_size_t owned_backing_pages {}, borrowed_backing_pages {}, canonical_slot_pages {};
     // ARM64's direct page tables use one pointer type for read and write
     // entries. File-cached pages are installed read-only and detached before
     // a store. Other consumers use bytes() for a const view.

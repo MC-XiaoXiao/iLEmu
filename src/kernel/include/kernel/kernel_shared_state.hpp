@@ -97,6 +97,7 @@
 #include "kernel/baseband_device.hpp"
 #include "kernel/offline_serial_device.hpp"
 #include "kernel/darwin_memorystatus_abi.hpp"
+#include "kernel/darwin_proc_info_abi.hpp"
 #include "kernel/darwin_packet_filter_device.hpp"
 #include "kernel/darwin_psynch_runtime.hpp"
 #include "kernel/darwin_resource_abi.hpp"
@@ -487,6 +488,7 @@ struct PendingTimer {
     struct BootstrapRetry {
         std::string service_name;
         std::uint64_t observed_generation { };
+        std::uint32_t thread_object { };
     };
 
     std::uint64_t deadline { };
@@ -1002,6 +1004,13 @@ struct KernelSharedState {
         std::uint32_t dirty_tracking_flags { };
         bool dirty_self { };
         bool dirty_shutdown { };
+        [[nodiscard]] const darwin::memorystatus::MemoryLimit& current_memory_limit() const
+        {
+            const bool active = (dirty_tracking_flags & darwin::proc_info::dirty_track)
+                ? dirty_self || dirty_shutdown
+                : memory_status.priority >= darwin::memorystatus::foreground_priority;
+            return active ? memory_status.limits.active : memory_status.limits.inactive;
+        }
         std::uint32_t dyld_all_image_info_address { };
         std::uint32_t dyld_all_image_info_size { };
         KeyboardWireProfile keyboard_wire_profile {
@@ -1326,6 +1335,7 @@ struct KernelSharedState {
         std::uint32_t requester_process_id { };
         std::uint64_t origin_touch_sequence { };
         bool application_launch_candidate { };
+        std::uint32_t requester_thread_object { };
     };
     struct PendingApplicationEventLaunch {
         std::uint32_t springboard_process_id { };

@@ -66,6 +66,24 @@ public:
         }
     }
 
+    // Wakes do not start a launch burst. Only take pristine workers, so a
+    // previous task's retained PROT_NONE reservations cannot shadow live VM.
+    std::unique_ptr<RunnerSession> take_for_wake()
+    {
+        std::unique_ptr<RunnerSession> spare;
+        {
+            std::lock_guard lock(mutex_);
+            if (count_ && !ready_.front()->reused)
+                spare = pop_oldest();
+            target_ = 2;
+            retry_ = true;
+        }
+        work_.notify_all();
+        if (spare && (spare->reused || !spare->runner.waiting_for_first_command()))
+            return {};
+        return spare;
+    }
+
     std::unique_ptr<RunnerSession> take()
     {
         std::unique_ptr<RunnerSession> spare;

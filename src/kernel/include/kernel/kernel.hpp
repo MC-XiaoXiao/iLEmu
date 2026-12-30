@@ -293,6 +293,7 @@ public:
         process_sockets_shutdown_handler_ = std::move(handler);
     }
     void shutdown_process_sockets(std::uint32_t level);
+    void shutdown_peer_sockets(std::uint32_t level);
     void set_thread_wake_handler(ThreadWakeHandler handler)
     {
         thread_wake_handler_ = std::move(handler);
@@ -727,6 +728,8 @@ public:
     // guest timer deadlines. Reuse the indexed readiness/polling state.
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
     next_host_event_poll_deadline(bool use_poll_interest = false);
+    [[nodiscard]] std::chrono::steady_clock::time_point next_file_poll_deadline(
+        std::chrono::steady_clock::time_point now) const;
     [[nodiscard]] std::uint64_t mach_message_generation() const
     {
         return shared_state_->mach_queue_generation_snapshot();
@@ -882,7 +885,7 @@ private:
     void dispatch_arm_fast_trap(Cpu& cpu);
     [[nodiscard]] bool can_batch_svc(const Cpu& cpu) const;
     [[nodiscard]] bool can_dispatch_parallel(const Cpu&) const;
-    [[nodiscard]] bool can_continue_thread(const Cpu& cpu) const;
+    [[nodiscard]] bool can_continue_thread(const Cpu& cpu, bool check_io = true) const;
     void dispatch_bsd(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_process_sockets(Cpu& cpu);
     [[nodiscard]] bool dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
@@ -968,6 +971,8 @@ private:
     void dispatch_bsd_filesystem(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_lseek(Cpu& cpu);
     void dispatch_bsd_readlink(Cpu& cpu, const std::string& path);
+    bool dispatch_on_lane(Cpu&, std::uint32_t immediate,
+        std::optional<XnuThreadQosPolicy> requested_qos, bool allow_vm_mutations);
     bool try_lane_filesystem(Cpu& cpu, std::uint32_t number);
     bool try_lane_file_read(Cpu& cpu, std::uint32_t fd, bool positioned);
     void dispatch_bsd_getdirentries(Cpu& cpu, bool extended_entries);
@@ -1359,7 +1364,21 @@ private:
     VisitedDescriptors workqueue_visited_;
     std::vector<std::uint32_t> workqueue_qos_buckets_;
     boost::container::small_vector<std::size_t, 16> workqueue_qos_candidates_;
-    // Close, dup, transfer and BSD dispatch advance the descriptor epoch.
+    // Automatic EV_ONESHOT removal and EV_DISPATCH disabling during
+    // copyout also advance the legacy host-poll stamp. Include both edges
+    // without invalidating socket watches on unrelated knote updates.
+    std::uint64_t descriptor_topology_generation_ { 1 };
+    std::uint64_t knote_layout_generation_ { 1 };
+    [[nodiscard]] std::uint64_t socket_watch_generation() const noexcept
+    {
+        return descriptor_topology_generation_ + host_poll_descriptor_generation_;
+    }
+    [[nodiscard]] std::uint64_t descriptor_source_generation() const noexcept
+    {
+        return socket_watch_generation() + knote_layout_generation_;
+    }
+    void note_descriptor_topology_changed() noexcept;
+    [[nodiscard]] std::size_t defunct_socket_count() const noexcept;
     struct DescriptorInterest {
         std::uint64_t generation {};
         std::uint32_t fd {};
@@ -1752,13 +1771,80 @@ private:
     };
     mutable boost::container::small_vector<WorkqueueMachIndex, 8> workqueue_mach_indices_;
     mutable boost::container::small_vector<std::size_t, 8> workqueue_other_indices_;
+    // When every Mach bucket is unchanged, retain bucket order without
+    // walking each empty port during a descriptor or timer redrive.
+    mutable boost::container::small_vector<std::size_t, 8> workqueue_qos_indices_;
     mutable std::optional<WorkqueueMachPollCache> workqueue_mach_poll_cache_;
-    std::map<std::uint32_t, std::filesystem::path> file_descriptors_;
+    // These three tables define the fd namespace (see allocate_file_descriptor).
+    // BSD adapters, completion paths and SCM_RIGHTS install entries directly.
+    // Expose only their audited mutation operations. Subscript is assignment
+    // only, including dup2 replacement. Fork retains the destination owner.
+    template<class Table>
+    class DescriptorTable : private Table {
+        CompatibilityKernel& owner_;
+    public:
+        explicit DescriptorTable(CompatibilityKernel& owner) : owner_(owner) {}
+        DescriptorTable(const DescriptorTable&) = delete;
+        DescriptorTable& operator=(const DescriptorTable& source)
+        {
+            if (this != &source && (!empty() || !source.empty())) {
+                Table::operator=(source);
+                owner_.note_descriptor_topology_changed();
+            }
+            return *this;
+        }
+        using Table::at;
+        using Table::begin;
+        using Table::contains;
+        using Table::empty;
+        using Table::end;
+        using Table::find;
+        using Table::size;
+
+        auto emplace(auto&&... args)
+        {
+            auto result = Table::emplace(std::forward<decltype(args)>(args)...);
+            if (result.second)
+                owner_.note_descriptor_topology_changed();
+            return result;
+        }
+        auto& operator[](std::uint32_t fd)
+        {
+            auto& entry = Table::operator[](fd);
+            owner_.note_descriptor_topology_changed();
+            return entry;
+        }
+        auto erase(std::uint32_t fd)
+        {
+            const auto removed = Table::erase(fd);
+            if (removed)
+                owner_.note_descriptor_topology_changed();
+            return removed;
+        }
+        void clear()
+        {
+            if (!empty()) {
+                Table::clear();
+                owner_.note_descriptor_topology_changed();
+            }
+        }
+    };
+    DescriptorTable<std::map<std::uint32_t, std::filesystem::path>> file_descriptors_ { *this };
     std::map<std::uint32_t, std::shared_ptr<bsd::RegularFileOpenDescription>>
         regular_file_open_descriptions_;
     std::map<std::uint32_t, std::pair<std::uint32_t, bool>>
         virtual_block_descriptors_;
     std::map<std::uint32_t, OpenFileOffset> file_offsets_;
+    // Bounded by eight 64 KiB scalar reads. Never pin a fileglob or guest page.
+    struct FirmwareRead {
+        GuestFileGeneration generation;
+        std::uint64_t epoch {}, offset {};
+        std::vector<std::byte> bytes;
+    };
+    std::array<FirmwareRead, 8> firmware_reads_ {};
+    std::size_t next_firmware_read_ {};
+    [[nodiscard]] std::optional<std::uint32_t> cached_firmware_read(
+        int host, const std::filesystem::path& path, std::uint64_t offset, std::span<std::byte> output) const;
     struct CachedDirectory {
         std::array<std::uint64_t, 6> host_generation;
         std::vector<DirectoryEntry> entries;
@@ -1768,7 +1854,7 @@ private:
     std::map<std::uint32_t, std::uint32_t> descriptor_flags_;
     std::map<std::uint32_t, DarwinFileGuard> descriptor_guards_;
     std::map<std::uint32_t, AioCompletion> aio_completions_;
-    std::unordered_map<std::uint32_t, std::string> virtual_descriptors_;
+    DescriptorTable<std::unordered_map<std::uint32_t, std::string>> virtual_descriptors_ { *this };
     boost::container::flat_map<std::uint32_t,
         std::shared_ptr<darwin::necp::Clients::Session>>
         network_policy_descriptors_;
@@ -1815,7 +1901,7 @@ private:
         std::shared_ptr<KernelSharedState::UnixListener>>
         unix_listener_states_;
     boost::container::flat_map<std::uint32_t, std::shared_ptr<SocketOptions>> socket_options_;
-    boost::container::flat_map<std::uint32_t, std::uint32_t> duplicated_descriptors_;
+    DescriptorTable<boost::container::flat_map<std::uint32_t, std::uint32_t>> duplicated_descriptors_ { *this };
     std::map<std::uint32_t, std::shared_ptr<SystemEventSocket>>
         system_event_sockets_;
     std::map<std::uint32_t,
@@ -1849,6 +1935,7 @@ private:
     {
         if (workqueue_entry_locked() == kqueues_.end()) {
             workqueue_entry_ = kqueues_.try_emplace(darwin::kqueue::workqueue_descriptor).first;
+            note_descriptor_topology_changed();
             workqueue_entry_kqueue_count_ = kqueues_.size();
         }
     }
@@ -1891,12 +1978,17 @@ private:
         std::make_shared<KernelSharedState>()
     };
     struct ThreadEntryRoutes {
-        bool kdebug, thread_self_id, signal_mask;
+        bool kdebug, thread_self_id, signal_mask, cancel_query, downgrade_stub, upgrade_stub;
     } entry_routes_ {
         shared_state_->bsd_dispatch_table.has_direct_handler(180),
         shared_state_->bsd_dispatch_table.has_direct_handler(372),
         shared_state_->bsd_dispatch_table.has_direct_handler(48) &&
-            shared_state_->bsd_dispatch_table.has_direct_handler(329)
+            shared_state_->bsd_dispatch_table.has_direct_handler(329),
+        shared_state_->bsd_dispatch_table.has_direct_handler(333),
+        shared_state_->darwin_version >= DarwinGeneration::Ios4 &&
+            shared_state_->bsd_dispatch_table.has_direct_handler(299),
+        shared_state_->darwin_version >= DarwinGeneration::Ios4 &&
+            shared_state_->bsd_dispatch_table.has_direct_handler(300)
     };
     std::shared_ptr<TaskSyscallCounters> task_syscalls_;
     std::shared_ptr<TaskVmEvents> task_vm_events_;

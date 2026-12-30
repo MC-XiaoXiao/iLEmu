@@ -13,6 +13,9 @@ namespace ilemu::execution {
 // Charge BSD entries before the next observable kernel operation.
 struct KernelEntry {
     std::optional<IlemuKernelView> view;
+    // A pending file operation suppresses runner shortcuts. The host lane
+    // may still check a different vnode under the task and namespace locks.
+    bool file_service_only {};
     std::uint32_t unix_calls {};
     std::uint32_t fast_traps {};
     std::uint32_t charged {};

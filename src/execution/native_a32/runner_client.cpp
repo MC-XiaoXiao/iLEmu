@@ -709,10 +709,10 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         environment[environment_count] = v4 ? exchange_environment : control_environment;
     pid_t child = -1;
     const auto launch = [&] { return spawn.launch(child, executable.c_str(), args, environment); };
-#if defined(__ANDROID__)
-    error = ExchangeScope::spawn_helper_runner(launch);
-#else
     error = launch();
+#if defined(__ANDROID__)
+    if (!error)
+        ExchangeScope::place_new_runner(child);
 #endif
     if (error != 0)
         system_error("launch runner " + executable, error);
@@ -750,6 +750,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         thread_view_supported_ = (greeting.extensions & ILEMU_A32_EXT_THREAD_VIEW) != 0;
         kernel_entry_supported_ = (greeting.extensions & ILEMU_A32_EXT_KERNEL_ENTRY) != 0;
         fast_trampolines_ = (greeting.extensions & ILEMU_A32_EXT_FAST_TRAMPOLINES) != 0;
+        copyout_trampoline_ = (greeting.extensions & ILEMU_A32_EXT_COPYOUT_TRAMPOLINE) != 0;
         timeofday_copyout_supported_ =
             (greeting.extensions & ILEMU_A32_EXT_TIMEOFDAY_COPYOUT) != 0;
         call_inline_supported_ = (greeting.extensions & ILEMU_A32_EXT_CALL_INLINE) != 0;
@@ -837,7 +838,7 @@ RunnerClient::AsyncChannel& RunnerClient::acquire_channel(std::uint32_t slot, bo
 #if defined(__ANDROID__)
     const auto policy = ExchangeScope::dispatch_policy(background);
     best->host_background = policy.host_background;
-    ExchangeScope::place_carrier(best->tid, policy.placement, best->placement, best->placement_uses);
+    ExchangeScope::place_carrier(best->tid, policy.placement, best->placement);
 #else
     best->host_background = background;
 #endif
@@ -1024,6 +1025,12 @@ std::optional<IlemuA32TrampolineTable> RunnerClient::set_fast_traps(
         return {};
     IlemuA32TrampolineTable table;
     command(ILEMU_A32_SET_FAST_TRAPS, std::as_bytes(sites), {}, writable_bytes_of(table));
+    // Older helpers only know the register-return stub. Never branch
+    // into their legacy fallback with copyout arguments.
+    if (!copyout_trampoline_)
+        for (const auto& site : sites)
+            if (site.kind == ILEMU_A32_TRAMP_GETTIMEOFDAY_REG && !site.tail_offset)
+                table.entry_pc[site.kind] = 0;
     return table;
 }
 
@@ -1489,11 +1496,11 @@ void RunnerClient::receive_pulled_page(std::uint32_t base, PulledPage& page,
 }
 
 void RunnerClient::set_thread_slot(std::uint32_t slot, bool background,
-    const IlemuKernelView* view, bool wide_placement)
+    const IlemuKernelView* view)
 {
     std::lock_guard control_lock(control_mutex_);
 #if defined(__ANDROID__)
-    const auto policy = ExchangeScope::dispatch_policy(background, wide_placement);
+    const auto policy = ExchangeScope::dispatch_policy(background);
     background = policy.host_background;
     const auto placement = policy.placement;
     if (placement_target_ != placement) {
@@ -1515,11 +1522,9 @@ void RunnerClient::set_thread_slot(std::uint32_t slot, bool background,
                 placement_retry_ = 64;
             }
             for (auto& carrier : carriers)
-                carrier.placement_uses = 0;
+                carrier.placement = {};
         }
     }
-#else
-    (void)wide_placement;
 #endif
     if (!thread_slots_supported_ || slot >= ILEMU_A32_MAX_THREAD_SLOTS)
         slot = 0;

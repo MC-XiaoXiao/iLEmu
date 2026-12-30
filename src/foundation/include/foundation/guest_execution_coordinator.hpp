@@ -89,8 +89,9 @@ struct GuestExecutionRequest {
 class GuestExecutionCoordinator {
 public:
     using CpuTimeSource = std::function<std::uint64_t()>;
+    enum class WorkerAffinity { Inherit, Fast, Split };
     explicit GuestExecutionCoordinator(std::size_t worker_count,
-        CpuTimeSource cpu_time_source = {});
+        CpuTimeSource cpu_time_source = {}, WorkerAffinity affinity = WorkerAffinity::Inherit);
     ~GuestExecutionCoordinator();
 
     GuestExecutionCoordinator(const GuestExecutionCoordinator&) = delete;
@@ -107,6 +108,8 @@ public:
     void submit(GuestExecutionRequest& request);
     // Single control owner. Request storage must remain stable through collection.
     void submit_async(std::size_t channel, GuestExecutionRequest& request);
+    // Channels below this boundary are reserved for the fast cluster.
+    [[nodiscard]] std::size_t fast_worker_count() const noexcept;
     // Caller owns an independent VM. No worker slot or processor is borrowed.
     void execute_direct_on_control_owner(GuestExecutionRequest& request,
         const std::function<void()>& service_host = {});

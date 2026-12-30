@@ -33,6 +33,26 @@ class NativeProcessRuntime {
     static_assert(maximum_guest_threads <= execution::NativeDispatch::capacity);
 
 public:
+    enum class Admission { WorkersOnly, DirectWithWorkers };
+
+    static constexpr std::size_t capacity(Admission mode, std::size_t available)
+    {
+        return available + (mode == Admission::DirectWithWorkers ? 1U : 0U);
+    }
+
+    static constexpr bool background_peer(unsigned rank, bool realtime)
+    {
+        return rank < 2 && !realtime;
+    }
+
+    static constexpr auto housekeeping_interval = std::chrono::milliseconds { 1 };
+    static constexpr bool refill_candidate(bool workers, std::size_t outstanding,
+        std::size_t runnable, std::chrono::steady_clock::time_point now,
+        std::chrono::steady_clock::time_point last_service)
+    {
+        return workers && (outstanding || runnable) && now < last_service + housekeeping_interval;
+    }
+
     static constexpr auto checkpoint_interval = std::chrono::milliseconds { 4 };
     static constexpr std::size_t max_host_lanes = 16;
     static constexpr auto compute_checkpoint_interval = execution::NativeDispatch::max_watchdog;
@@ -53,22 +73,52 @@ public:
         siblings_.reserve(2 * width);
     }
 
-    // Return only an unactivated UP reservation. The next admit rebuilds
-    // dispatch_ and the ordinary commit path never sees this token.
+    // No member of the batch may be activated or published before this
+    // check. Count retries per batch so SMP cannot strand a reservation.
     [[nodiscard]] bool defer_for_panel(XnuScheduler& scheduler,
-        const XnuScheduledSlice& slice, bool overdue)
+        std::span<const XnuScheduledSlice> batch, bool overdue)
     {
-        if (!overdue || processor_threads_.size() != 1 || panel_retries_ >= 2) {
+        if (!overdue || panel_retries_ >= 2) {
             panel_retries_ = 0;
             return false;
         }
-        if (!scheduler.native_slice_pending(slice) ||
-            !scheduler.complete_slice(slice.thread, 0, XnuSliceCompletion::HostCooperate,
-                XnuTimeAccounting::Deferred))
-            throw std::logic_error { "lost native panel reservation" };
+        for (const auto& slice : batch) {
+            if (!scheduler.cancel_native_slice(slice))
+                throw std::logic_error { "lost native panel reservation" };
+        }
         ++panel_retries_;
         return true;
     }
+
+    [[nodiscard]] bool defer_for_panel(XnuScheduler& scheduler,
+        const XnuScheduledSlice& slice, bool overdue)
+    {
+        return defer_for_panel(scheduler, std::span { &slice, 1 }, overdue);
+    }
+
+    static constexpr auto panel_reserve = std::chrono::milliseconds { 6 };
+
+    struct BootState {
+        using Clock = std::chrono::steady_clock;
+        static constexpr auto settle_interval = std::chrono::seconds { 20 };
+        std::optional<Clock::time_point> ui_ready_at;
+        bool ui_ready {};
+
+        void observe(Clock::time_point now, bool presented, std::uint64_t submissions)
+        {
+            if (!ui_ready && presented && submissions >= 15) {
+                ui_ready_at = now;
+                ui_ready = true;
+            }
+        }
+
+        bool maintenance_allowed(Clock::time_point now, bool interacting,
+            std::optional<Clock::time_point> panel) const
+        {
+            return ui_ready && ui_ready_at && now - *ui_ready_at >= settle_interval &&
+                !interacting && (!panel || *panel > now + panel_reserve);
+        }
+    };
 
     // Local sequence numbers are unrelated across connections. Match the
     // physical edge, even after either notification leaves its Mach queue.
@@ -92,19 +142,19 @@ public:
         return {};
     }
 
-    // The caller retains the first runnable preference, including any client
-    // selected on the same edge before considering the panel.
+    // Near the next edge, an unfinished panel callback can already be
+    // older than the normal preference window.
     template<class Snapshot, class Prefer>
     static void prefer_panel(const Snapshot& panel, std::uint32_t scanout,
-        std::chrono::steady_clock::time_point frame_now, Prefer&& prefer)
+        std::chrono::steady_clock::time_point frame_now, Prefer&& prefer, bool urgent = false)
     {
         prefer(scanout, panel.preceding_receiver);
         if (panel.callback_pending)
             prefer(scanout, panel.callback);
-        if (panel.queued_at && frame_now - *panel.queued_at < std::chrono::milliseconds { 12 })
+        if (panel.queued_at && (urgent || frame_now - *panel.queued_at < std::chrono::milliseconds { 12 }))
             prefer(scanout, panel.dependency);
         for (const auto& frame : panel.inflight)
-            if (frame_now - frame.started < std::chrono::milliseconds { 12 })
+            if (urgent || frame_now - frame.started < std::chrono::milliseconds { 12 })
                 prefer(scanout, frame.processor);
     }
 
@@ -121,7 +171,7 @@ public:
                    (ready(hint.realtime_receiver_thread) || ready(hint.realtime_callback_thread))) ||
             (hint.realtime_inflight && ready(hint.realtime_inflight_thread)) ||
             ready(hint.frame_preference_thread) || ready(hint.frame_dependency_thread) ||
-            ready(hint.input_target_thread) ||
+            ready(hint.frame_continuation_thread) || ready(hint.input_target_thread) ||
             ready(hint.queued_input_thread) || ready(hint.ipc_dependency_thread);
     }
 
@@ -176,28 +226,38 @@ public:
     // Use the policy's exact pick if available. A busy VM may still have
     // runnable siblings at the head of every virtual processor queue.
     template<class Eligible, class Score, class Busy = std::nullptr_t>
-    void admit_async(XnuScheduler& scheduler, std::optional<XnuThreadId>& handoff,
+    Admission admit_async(XnuScheduler& scheduler, std::optional<XnuThreadId>& handoff,
         GuestDispatchPolicy& policy, const GuestDispatchObservation& observation,
         const RuntimeIndex& index, std::vector<XnuScheduledSlice>& batch,
-        std::size_t free_lanes, Eligible eligible, Score score, Busy&& busy = {},
+        std::size_t available_lanes, Eligible eligible, Score score, Busy&& busy = {},
         std::span<Runtime*> owners = {}, bool native_mode = true, bool workers_idle = true,
-        unsigned max_peer_rank = 3)
+        unsigned max_peer_rank = 3, bool reserve_lane = false,
+        std::optional<XnuThreadId> urgent = {}, std::size_t fast_lanes = SIZE_MAX)
     {
         const auto prefix = batch.size();
-        if (prefix >= max_host_lanes || ((prefix || !native_mode) && !free_lanes))
-            return;
+        auto mode = Admission::WorkersOnly;
+        const bool uniprocessor = native_mode && processor_threads_.size() == 1;
+        const bool may_direct = native_mode && !prefix && (!uniprocessor || workers_idle);
+        if (prefix >= max_host_lanes || (!available_lanes && !may_direct) ||
+            (uniprocessor && !workers_idle) || !scheduler.runnable_count())
+            return mode;
         if (native_mode)
             dispatch_.clear();
-        if (!scheduler.runnable_count())
-            return;
+        // The policy pick can lose to an alias conflict. Grant the control
+        // slot only to the actual first reservation, never a predicted owner.
+        auto free_lanes = capacity(mode, available_lanes);
         // Independent VMs may share a processor. Return owners in batch order
         // so the session can prepare each reservation without another lookup.
         std::array<Runtime*, max_host_lanes> scratch;
         auto selected = owners.empty() ? std::span<Runtime*> { scratch } : owners;
-        const auto capacity = std::max<std::size_t>(1, prefix) + std::min(free_lanes, max_host_lanes);
-        if (selected.size() < std::min(max_host_lanes, capacity))
+        const auto required = prefix + std::min(free_lanes + may_direct, max_host_lanes);
+        if (selected.size() < std::min(max_host_lanes, required))
             throw std::logic_error { "native reservation storage too small" };
-        auto preferred = handoff;
+        // Keep the last worker free until a real receiver or dependency is ready.
+        // Do not consume handoff/FIFO debt on a turn with no usable capacity.
+        if (!may_direct && reserve_lane && free_lanes == 1 && !urgent)
+            return mode;
+        auto preferred = reserve_lane && free_lanes == 1 && urgent ? urgent : handoff;
         if (!preferred || !scheduler.is_runnable(*preferred)) {
             handoff.reset();
             preferred = policy.choose_native_thread(scheduler, observation);
@@ -215,6 +275,8 @@ public:
             return vm.native_compute_credits[thread.thread] >= (native_mode ? 2U : 3U);
         };
         const auto better = [&](const AsyncCandidate& a, const AsyncCandidate& b) {
+            if (urgent && (a.queue.thread == urgent) != (b.queue.thread == urgent))
+                return a.queue.thread == urgent;
             if ((a.queue.thread == preferred) != (b.queue.thread == preferred))
                 return a.queue.thread == preferred;
             if (a.rank != b.rank)
@@ -273,17 +335,16 @@ public:
             auto& state = async_vms_[vm_index(slice.thread.process)];
             auto* vm = state.runtime;
             if (!vm || slice.processor >= processors || slice.thread.thread >= maximum_guest_threads)
-                return;
+                return mode;
             selected[count++] = vm;
             state.occupied |= std::uint64_t { 1 } << slice.processor;
             if (!native_mode && (vm->pending_exec || needs_recovery(*vm, slice.thread)))
-                return;
+                return mode;
             if (!has_credit(*vm, slice.thread))
                 state.shareable = false;
         }
 
-        const bool single_reservation = batch.empty() && (native_mode ? !free_lanes : free_lanes == 1);
-        const bool single_jit = single_reservation && !native_mode;
+        const bool single_jit = batch.empty() && !native_mode && free_lanes == 1;
         const auto reserve = [&](std::size_t queue_limit) {
             independent_.clear();
             siblings_.clear();
@@ -298,7 +359,7 @@ public:
                     state.occupied == all_processors)
                     return false;
                 // Only the image owner may consume the synthetic exec boundary.
-                if (vm->pending_exec && (!free_lanes || vm->pending_exec->processor != queue.thread.thread))
+                if (vm->pending_exec && vm->pending_exec->processor != queue.thread.thread)
                     return false;
                 // Let existing workers drain instead of refilling around a
                 // sibling waiting for a serial progress step.
@@ -342,15 +403,15 @@ public:
                         // The policy pick is first. Only the ordinary shared
                         // FIFO has an ordered tail after all local queues.
                         // Count distinct leaders that tail cannot displace.
-                        if (native_mode && !single_reservation)
+                        if (native_mode)
                             return false; // Keep conflict alternatives and siblings.
                         if (queue.thread != preferred && (state.rank < max_peer_rank ||
                                 queue.local || queue.front_continuation || queue.realtime ||
                                 queue.priority == xnu::scheduler::minimum_priority))
                             return false;
                         if (needs_recovery(*vm, queue.thread))
-                            return workers_idle && single_reservation;
-                        if (single_reservation)
+                            return workers_idle && single_jit;
+                        if (single_jit)
                             return true;
                         return !vm->pending_exec && ++settled == free_lanes;
                     }
@@ -363,7 +424,7 @@ public:
                 if (state.shareable && has_credit(*vm, candidate.queue.thread))
                     siblings_.push_back(candidate);
                 return false;
-            }, queue_limit, preferred);
+            }, queue_limit, urgent ? urgent : preferred);
 
             const auto worse = [&](const auto& a, const auto& b) { return better(b, a); };
             if (single_jit && independent_.size() > 1) {
@@ -399,6 +460,15 @@ public:
                         continue;
                     auto* vm = state.runtime;
                     const auto thread = candidate.queue.thread;
+                    const bool direct = may_direct && !count && !state.occupied &&
+                        !vm->pending_exec && !vm->event_delivery_pending && vm->warm_native_runner();
+                    const bool background = background_peer(candidate.rank, candidate.queue.realtime);
+                    // Staging consumes Gold first, in exactly this order. Skip
+                    // a blocked critical task before taking its scheduler token.
+                    if (!direct && (count - prefix >= free_lanes ||
+                            (native_mode && !background && !fast_lanes) ||
+                            (reserve_lane && count - prefix + 1 == free_lanes && thread != urgent)))
+                        continue;
                     // A JIT recovery step runs exclusively and serially with no
                     // concurrent workers; a synthetic exec boundary takes a solo slot.
                     const bool jit_recovery = needs_recovery(*vm, thread);
@@ -417,9 +487,16 @@ public:
                     const auto tail = available & (UINT64_MAX << next_processor_);
                     const auto processor = candidate.bound ? *candidate.bound : !state.occupied
                         ? next_processor_ : static_cast<std::size_t>(std::countr_zero(tail ? tail : available));
-                    if (!admit_one(scheduler, thread, batch, processor,
-                            candidate.rank == 0 && !candidate.queue.realtime, native_mode))
+                    if (!admit_one(scheduler, thread, batch, processor, background, native_mode))
                         continue;
+                    if (direct) {
+                        mode = Admission::DirectWithWorkers;
+                        free_lanes = capacity(mode, available_lanes);
+                        // Immediate SVCs require exclusive ownership of this VM.
+                        state.shareable = false;
+                    } else if (fast_lanes) {
+                        --fast_lanes;
+                    }
                     state.occupied |= std::uint64_t { 1 } << processor;
                     if (!has_credit(*vm, thread))
                         state.shareable = false;
@@ -436,9 +513,9 @@ public:
                             if (selected[i]->memory.get() == memory)
                                 dispatch_[i - prefix].same_vm = true;
                     }
-                    if (native_mode && count == 1 && !vm->pending_exec)
-                        ++free_lanes; // The control owner carries the first reservation.
-                    if (jit_recovery || (!native_mode && vm->pending_exec))
+                    if (thread == urgent)
+                        reserve_lane = false;
+                    if (uniprocessor || jit_recovery || (!native_mode && vm->pending_exec))
                         return;
                     if (count - prefix >= free_lanes || count >= max_host_lanes || queue_limit == SIZE_MAX)
                         return;
@@ -456,7 +533,10 @@ public:
                 state.leader = SIZE_MAX;
             reserve(SIZE_MAX);
         }
+        return mode;
     }
+
+    bool background(std::size_t index) const { return dispatch_[index].background; }
 
     execution::NativeDispatch take_dispatch(std::size_t index)
     {
@@ -722,6 +802,8 @@ public:
             bool reused;
             if (const auto pid = ExecutionMemory::native_runner_pid(*runtime.memory, &reused)) {
                 runtime.reported_native_runner = true;
+                runtime.native_hibernated_hint = false;
+                runtime.native_compression_pending = false;
                 const auto guest = std::to_string(runtime.kernel->process().pid);
                 const auto host = std::to_string(*pid);
                 if (runtime.last_native_runner_pid == *pid)

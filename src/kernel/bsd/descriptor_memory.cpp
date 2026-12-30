@@ -1584,10 +1584,11 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             bsd_error(cpu, darwin::error::no_memory);
             return;
         }
-        // XNU's madvise contract is advisory. Keeping resident data is a valid
-        // conservative implementation for every supported behavior, including
-        // MADV_FREE: its contents may be discarded under pressure, but need not
-        // be discarded immediately and the mapping must remain intact.
+        // Darwin MADV_DONTNEED is strictly a paging hint and must preserve
+        // guest data; only MADV_FREE / MADV_FREE_REUSABLE may discard pages.
+        if (advice == darwin::memory_advice::free ||
+            advice == darwin::memory_advice::free_reusable)
+            memory_.discard_private_pages(address, size);
         bsd_success(cpu, 0);
         return;
     }

@@ -340,6 +340,7 @@ public:
 
 private:
     friend class DyldSharedCache;
+    [[nodiscard]] std::uint64_t cache_heap_bytes() const;
     [[nodiscard]] static MachOImage64 parse_arm64_cache_image(
         const std::filesystem::path& path,
         std::shared_ptr<const ImmutableFileView> cache,

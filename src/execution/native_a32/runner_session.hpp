@@ -31,7 +31,7 @@ namespace ilemu::execution::native_a32 {
 
 static_assert(low_address_limit == READ_SHADOW_LOW_LIMIT);
 static_assert(native_page_size == ILEMU_A32_PAGE_SIZE);
-static_assert(native_max_canonical_range == ILEMU_A32_MAX_CANONICAL_RANGE);
+static_assert(native_max_canonical_range <= ILEMU_A32_MAX_CANONICAL_RANGE);
 static_assert(unsigned(NativeAccess::Read) == ILEMU_A32_READ);
 static_assert(unsigned(NativeAccess::Write) == ILEMU_A32_WRITE);
 static_assert(unsigned(NativeAccess::Execute) == ILEMU_A32_EXEC);
@@ -68,8 +68,10 @@ public:
 };
 
 class RunnerSession final : public NativeMemorySession {
-    static constexpr std::size_t canonical_cluster_pages = 8;
+    static constexpr std::size_t canonical_cluster_pages = 16;
     static_assert(canonical_cluster_pages <= native_max_canonical_range);
+    static constexpr std::size_t active_floor = 24;
+    bool attached_ = false;
 
     struct Extent : NativeMemoryLease::ImmutableExtent {
         bool stale = false;
@@ -151,13 +153,33 @@ public:
     {
     }
 
+    void attached() noexcept override
+    {
+        if (std::exchange(attached_, true))
+            return;
+        auto& census = native_memory_census;
+        const auto count = census.active_runners.fetch_add(1, std::memory_order_relaxed) + 1;
+        auto peak = census.peak_active_runners.load(std::memory_order_relaxed);
+        while (peak < count && !census.peak_active_runners.compare_exchange_weak(
+                   peak, count, std::memory_order_relaxed)) {}
+    }
+
+    void detached() noexcept override
+    {
+        if (std::exchange(attached_, false))
+            native_memory_census.active_runners.fetch_sub(1, std::memory_order_relaxed);
+    }
+
     ~RunnerSession() override
     {
-        if (canonical_pages_.empty() && !has_mapped_data_alias_)
+        detached();
+        if (!retirement_fence && canonical_pages_.empty() && !has_mapped_data_alias_)
             return;
         // Retain just the borrowed slots and alias owners, never the VM or
         // its full 4 KiB mirror snapshots. Allocation failure stays synchronous.
         struct Pins {
+            // Destroyed last, after the child exited and its slots were released.
+            std::shared_ptr<void> fence;
             decltype(canonical_pages_) canonical;
             std::vector<std::shared_ptr<DataAliasBacking>> aliases;
         };
@@ -168,6 +190,7 @@ public:
                     if (const auto& alias = entry.page->second.alias)
                         pins->aliases.push_back(alias);
             pins->canonical.swap(canonical_pages_);
+            pins->fence = std::move(retirement_fence);
             runner.finish(std::move(pins));
         } catch (...) {
             runner.retire();
@@ -356,15 +379,71 @@ public:
         return canonical_pages_.contains(base);
     }
 
+    IdleTrim trim_for_idle(NativeMemoryLease& memory, bool may_hibernate) override
+    {
+        // Same lock order as CarrierTurn. The metadata lock covers synchronous
+        // exchanges. A channel remains active through reply/journal consumption.
+        std::unique_lock metadata(session_mutex_, std::try_to_lock);
+        if (!metadata || retired || active_carriers || memory.has_running_peer())
+            return { 0, false, TrimBlock::Busy };
+        if (trim_error_)
+            return { 0, false, TrimBlock::DirtyPublication };
+        std::unique_lock stopped(vm_quiesce_mutex_, std::try_to_lock);
+        if (!stopped || !runner.waiting_for_first_command())
+            return { 0, false, TrimBlock::Busy };
+        try {
+            runner.flush_restores();
+            publish_writes(memory);
+        } catch (...) {
+            // A partial exchange cannot certify a clean image. Preserve the
+            // session and report it through the normal runner failure path.
+            trim_error_ = std::current_exception();
+            return { 0, false, TrimBlock::DirtyPublication };
+        }
+        if (has_dirty_pages())
+            return { 0, false, TrimBlock::DirtyPublication };
+        if (may_hibernate && attached_) {
+            auto& active = native_memory_census.active_runners;
+            auto count = active.load(std::memory_order_relaxed);
+            while (count > active_floor) {
+                if (!active.compare_exchange_weak(count, count - 1, std::memory_order_relaxed))
+                    continue;
+                attached_ = false;
+                retired = true;
+                exclusive_hints_.clear();
+                // Pins travel with the child even when it is the last slot
+                // owner. The reaper releases them before the retirement fence.
+                // Charge a conservative fixed helper cost plus private copies.
+                // Canonical slots and immutable file extents remain guest-owned.
+                std::size_t bytes = 1024 * 1024;
+                for (const auto& [base, page] : pages_)
+                    bytes += native_page_size * (!page.alias + page.bytes.owned());
+                return { bytes, true };
+            }
+        }
+        const auto bytes = trim_stopped();
+        if (trim_error_)
+            return { bytes, false, TrimBlock::DirtyPublication };
+        if (may_hibernate && attached_)
+            return { bytes, false, TrimBlock::RunnerFloor };
+        return { bytes, false };
+    }
+
     void trim_idle() override
     {
         std::unique_lock stopped(vm_quiesce_mutex_);
+        trim_stopped();
+    }
+
+    std::size_t trim_stopped()
+    {
+        std::size_t released = 0;
         runner.trim_idle();
         // Called between leases. No RUN can observe a half-retired range.
-        // Leave aliases, guards and every outstanding write journal intact.
+        // Retire merge baselines only after publication and acknowledged UNMAP.
         if (!trim_error_ && dirty_pages_.empty()) {
             try {
-                trim_clean_mirrors();
+                trim_clean_mirrors(released);
             } catch (const RunnerResponseError&) {
                 // A rejected UNMAP leaves the affected mirror installed.
             } catch (...) {
@@ -384,6 +463,7 @@ public:
         discard(scratch().bytes, 32 * 1024);
         discard(scratch().neighbors, ILEMU_A32_MAX_READ_AHEAD);
         released_since_trim_ = 0;
+        return released;
     }
 
     std::size_t mirror_count() const noexcept { return pages_.size(); }
@@ -422,10 +502,22 @@ public:
             static_assert(sizeof(NativeFastTrapSite) == sizeof(IlemuA32FastTrapSpec));
             static_assert(std::size(native_fast_trap_signatures) == ILEMU_A32_TRAMP_COUNT);
             std::array<IlemuA32FastTrapSpec, ILEMU_A32_TRAMP_COUNT> specs;
+            if (sites.size() > specs.size())
+                throw std::runtime_error("too many native-a32 fast traps");
             for (std::size_t i = 0; i < sites.size(); ++i) {
                 const auto& site = sites[i];
+                if (site.kind >= specs.size() || (site.address & 3U))
+                    throw std::runtime_error("invalid native-a32 fast trap");
                 specs[i] = { site.address, site.kind, site.svc_offset, site.tail_offset, 0 };
             }
+            // An already mapped RX page can still have current backing
+            // generations when only its trampoline overlay has changed.
+            for (const auto& old : fast_traps_)
+                if (std::ranges::find(sites, old) == sites.end())
+                    revoke_trap_page(page_base(old.address));
+            for (const auto& site : sites)
+                if (std::ranges::find(fast_traps_, site) == fast_traps_.end())
+                    revoke_trap_page(page_base(site.address));
             trampoline_table_ = runner.set_fast_traps(std::span(specs).first(sites.size()));
             fast_traps_.assign(sites.begin(), sites.end());
         }
@@ -436,6 +528,83 @@ public:
     }
 
 private:
+    static void drop_prefix(NativeMemoryLease::ImmutableExtent& extent, std::uint32_t skip)
+    {
+        const auto* bytes = extent.bytes.get() + skip;
+        extent.bytes = { std::move(extent.bytes), bytes };
+        extent.offset_pages += skip / ILEMU_A32_PAGE_SIZE;
+        extent.base += skip;
+        extent.size -= skip;
+    }
+
+    // Keep both neighboring mappings and their original file pins. Used
+    // for first-write COW and for traps discovered after MAP_IMMUTABLE.
+    void unmap_extent_page(std::vector<Extent>& ranges, Extent* extent, std::uint32_t base)
+    {
+        const auto index = extent - ranges.data();
+        const auto prefix = base - extent->base;
+        const auto skip = prefix + ILEMU_A32_PAGE_SIZE;
+        const bool split = prefix && skip < extent->size;
+        reset_extent_cache();
+        // Allocate before UNMAP, but leave the interval intact on rejection.
+        if (split && ranges.size() == ranges.capacity()) {
+            ranges.reserve(ranges.size() * 2);
+            extent = ranges.data() + index;
+        }
+        runner.unmap(base);
+        if (extent->size == ILEMU_A32_PAGE_SIZE) {
+            ranges.erase(ranges.begin() + index);
+            return;
+        }
+        if (!prefix || split) {
+            auto tail = *extent;
+            drop_prefix(tail, skip);
+            if (tail.stale && &ranges == &extents_)
+                stale_count_ = stale_keys_.size() + 1;
+            if (!prefix) {
+                *extent = std::move(tail);
+                return;
+            }
+            ranges.insert(ranges.begin() + index + 1, std::move(tail));
+        }
+        extent->size = prefix;
+    }
+
+    void revoke_trap_page(std::uint32_t base)
+    {
+        if (auto* extent = extent_at(base)) {
+            unmap_extent_page(extents_, extent, base);
+        } else if (auto old = first_preserved_after(base);
+                   old != preserved_immutable_.end() && old->base <= base) {
+            unmap_extent_page(preserved_immutable_, &*old, base);
+        } else if (auto page = pages_.find(base); page &&
+                   page->second.permissions == (ILEMU_A32_READ | ILEMU_A32_EXEC) &&
+                   !page->second.shared_storage) {
+            runner.unmap(base);
+            erase_shared_page(page);
+            pages_.erase(page);
+        }
+    }
+
+    bool clip_trap_pages(std::uint32_t base, NativeMemoryLease::ImmutableExtent& offer) const
+    {
+        if (!(offer.permissions & ILEMU_A32_EXEC))
+            return true;
+        for (const auto& site : fast_traps_) {
+            const auto page = page_base(site.address);
+            if (page - offer.base >= offer.size)
+                continue;
+            if (page == base)
+                return false;
+            if (page > base) {
+                offer.size = page - offer.base;
+            } else {
+                drop_prefix(offer, page + ILEMU_A32_PAGE_SIZE - offer.base);
+            }
+        }
+        return true;
+    }
+
     void patch_fast_traps(std::uint32_t base, NativePage& page) const
     {
         if (!trampoline_table_ || page.permissions != (ILEMU_A32_READ | ILEMU_A32_EXEC) ||
@@ -445,9 +614,9 @@ private:
             if (page_base(site.address) != base)
                 continue;
             auto stub = std::span(page.bytes).subspan(site.address - base);
-            const auto& signature = native_fast_trap_signatures[site.kind];
-            if (signature.svc_offset != site.svc_offset || signature.tail_offset != site.tail_offset ||
-                !signature.matches(stub))
+            const auto* signature = match_native_fast_trap(site.kind, stub);
+            if (!signature || signature->svc_offset != site.svc_offset ||
+                signature->tail_offset != site.tail_offset || !trampoline_table_->entry_pc[site.kind])
                 continue;
             // Only this session's copy contains the runner's relocated entry.
             const std::uint32_t patch[] { 0xe51ff004U, trampoline_table_->entry_pc[site.kind] };
@@ -845,7 +1014,8 @@ public:
             if (const auto* current = lookup.extent) {
                 if (!current->stale && (current->permissions & unsigned(access)))
                     return {};
-            } else if (auto offer = memory.immutable_extent(base, access, ILEMU_A32_MAX_RANGE)) {
+            } else if (auto offer = memory.immutable_extent(base, access, ILEMU_A32_MAX_RANGE);
+                       offer && clip_trap_pages(base, *offer)) {
                 // A prior COW split or a demand mirror can occupy part of
                 // a newly eligible window. Map only the hole containing
                 // the miss. An unknown runner collision still falls back.
@@ -865,12 +1035,8 @@ public:
                     if (occupied)
                         end = std::min(end, occupied->first);
                 }
-                if (const auto skip = first - offer->base) {
-                    offer->offset_pages += skip / ILEMU_A32_PAGE_SIZE;
-                    const auto* bytes = offer->bytes.get() + skip;
-                    offer->bytes = { std::move(offer->bytes), bytes };
-                    offer->base = first;
-                }
+                if (const auto skip = first - offer->base)
+                    drop_prefix(*offer, skip);
                 offer->size = end - first;
                 reset_extent_cache();
                 unmap_preserved_for_probe(first, offer->size);
@@ -888,33 +1054,8 @@ public:
                 extents_.erase(it);
             }
         }
-        if (access == NativeAccess::Write) {
-            // Revoke only the faulting page. Both neighbours retain the
-            // original pin and protection, including across a COW detach.
-            if (auto* extent = lookup.extent) {
-                const auto after = base + ILEMU_A32_PAGE_SIZE;
-                if (after < extent->end()) {
-                    auto tail = *extent;
-                    const auto skip = after - extent->base;
-                    tail.base = after;
-                    tail.size -= skip;
-                    tail.offset_pages += skip / ILEMU_A32_PAGE_SIZE;
-                    tail.bytes = { std::move(tail.bytes), extent->bytes.get() + skip };
-                    if (tail.stale)
-                        stale_count_ = stale_keys_.size() + 1;
-                    const auto index = extent - extents_.data();
-                    reset_extent_cache();
-                    extents_.insert(extents_.begin() + index + 1, std::move(tail));
-                    extent = extents_.data() + index;
-                }
-                runner.unmap(base);
-                if (base == extent->base) {
-                    reset_extent_cache();
-                    extents_.erase(extents_.begin() + (extent - extents_.data()));
-                } else
-                    extent->size = base - extent->base;
-            }
-        }
+        if (access == NativeAccess::Write && lookup.extent)
+            unmap_extent_page(extents_, lookup.extent, base);
         const bool upgrade = existing != pages_.end() && repair && access == NativeAccess::Write &&
             existing->second.permissions == ILEMU_A32_READ && !existing->second.alias;
         // Only a current, non-reflected private source can certify that the
@@ -1001,7 +1142,7 @@ public:
                 if (repair->mapping->bytes.retained()) {
                     repair->command.data = repair->mapping->bytes.view();
                 } else {
-                    // A private RW mirror deliberately keeps no baseline.
+                    // Baseline-free repairs borrow scratch until the retry.
                     auto& bytes = scratch().bytes;
                     bytes.assign(result.page->bytes.begin(), result.page->bytes.end());
                     repair->command.data = bytes;
@@ -1438,7 +1579,13 @@ private:
         bool private_file;
         std::uint32_t base;
 
-        auto operator<=>(const SharedKey&) const = default;
+        bool operator==(const SharedKey&) const = default;
+        bool operator<(const SharedKey& other) const noexcept
+        {
+            if (storage != other.storage)
+                return storage < other.storage;
+            return private_file != other.private_file ? !private_file : base < other.base;
+        }
         bool aliases(std::uint64_t id) const { return !private_file && storage == id; }
     };
 
@@ -1747,7 +1894,7 @@ private:
         return StopReason::None;
     }
 
-    void trim_clean_mirrors()
+    void trim_clean_mirrors(std::size_t& released)
     {
         reset_extent_cache();
         // Pool recycling deliberately retains PROT_NONE exec reservations.
@@ -1758,9 +1905,8 @@ private:
         }
         stale_count_ = 0;
         const auto clean = [](const MirrorPage& page) {
-            return !(page.permissions & ILEMU_A32_WRITE) && !page.dirty &&
-                !page.alias && !page.shared_storage && !page.external_write_token &&
-                !page.exclusive_store && !page.incoming_generation;
+            return !page.dirty && !page.alias &&
+                (page.bytes.owned() || !(page.permissions & ILEMU_A32_WRITE));
         };
         for (auto it = pages_.begin(); it != pages_.end();) {
             if (!clean(it->second)) {
@@ -1775,8 +1921,11 @@ private:
             } while (it != pages_.end() && bytes < ILEMU_A32_MAX_RANGE &&
                 it->first == first->first + bytes && clean(it->second));
             runner.unmap(first->first, bytes);
-            while (first != it)
+            while (first != it) {
+                released += native_page_size * (1U + first->second.bytes.owned());
+                erase_shared_page(first);
                 pages_.erase(first++);
+            }
         }
     }
 
@@ -2113,9 +2262,10 @@ private:
         // resident neighbors. Require a stream before prefaulting sparse holes.
         const bool known = extent != allocations_.end();
         const bool prefault = known &&
-            (extent->end - extent->base <= native_max_canonical_range * native_page_size ||
+            (extent->end - extent->base <= 128U * 1024U ||
                 (consecutive_private_stores_ >= 3 && base - extent->base >= 2 * native_page_size));
-        const auto window = consecutive_private_stores_ > 1 ? canonical_cluster_pages : 4U;
+        const auto window = consecutive_private_stores_ >= 3 ? canonical_cluster_pages
+            : (consecutive_private_stores_ == 2 ? 8U : 4U);
         auto limit = extent_free_end(base);
         if (known && extent->end < limit)
             limit = static_cast<std::uint32_t>(extent->end);
@@ -2146,8 +2296,10 @@ private:
                 throw std::logic_error("invalid native canonical range offer");
         }
         unmap_preserved_for_probe(base, static_cast<std::uint32_t>(length * native_page_size));
-        if (stage_canonical_run(memory, repair, std::span(offer).first(length)))
+        if (stage_canonical_run(memory, repair, std::span(offer).first(length))) {
+            last_private_store_ = base + static_cast<std::uint32_t>((length - 1) * native_page_size);
             return true;
+        }
         install_range(std::span(offer).first(length));
         const auto& first = canonical_pages_.at(base);
         try {
@@ -2185,6 +2337,7 @@ private:
     {
         for (std::size_t i = 0; i < length; ++i)
             canonical_pages_.erase(static_cast<std::uint32_t>(base + i * native_page_size));
+        last_private_store_ = base;
         rebuild_canonical_mirror(memory, base);
     }
 
@@ -2350,6 +2503,7 @@ private:
             runner.unmap(peer_base);
             runner.map_data_alias(peer_base, alias->fd);
             entry->page->second.alias = alias;
+            entry->page->second.bytes.clear(); // DataAliasBacking owns the sole merge image.
         }
         has_mapped_data_alias_ = true;
         return alias;
@@ -2388,7 +2542,17 @@ private:
 
     std::vector<SharedPage>::iterator find_shared_page(SharedKey key)
     {
-        return std::ranges::lower_bound(shared_pages_, key, {}, &SharedPage::key);
+        // New storage identities usually append. Alias scans need only
+        // the first physical match, regardless of VA or private-file tag.
+        if (shared_pages_.empty() || key.storage > shared_pages_.back().key.storage)
+            return shared_pages_.end();
+        if (!key.private_file && !key.base)
+            return std::lower_bound(shared_pages_.begin(), shared_pages_.end(), key.storage,
+                [](const SharedPage& entry, std::uint64_t id) { return entry.key.storage < id; });
+        if (shared_pages_.back().key < key)
+            return shared_pages_.end();
+        return std::lower_bound(shared_pages_.begin(), shared_pages_.end(), key,
+            [](const SharedPage& entry, SharedKey target) { return entry.key < target; });
     }
 
     void erase_shared_page(MirrorPageMap::iterator page)
@@ -2463,17 +2627,23 @@ private:
             if (!same_image)
                 runner.push(base, updated.bytes);
         }
-        if (old.shared_storage != updated.shared_storage ||
-            (!old.shared_storage && old.external_write_token &&
-                (!updated.external_write_token || old.storage != updated.storage)))
+        const bool reindex = old.shared_storage != updated.shared_storage ||
+            (!old.shared_storage && old.storage != updated.storage);
+        const bool update_index = reindex || old.external_write_token != updated.external_write_token ||
+            old.external_write_generation != updated.external_write_generation;
+        if (reindex || (old.external_write_token && !updated.external_write_token && !old.shared_storage))
             erase_shared_page(page);
         if (old.storage != updated.storage || old.permissions != updated.permissions)
             old.writebacks = 0;
         if (reconsider)
             old.alias = std::move(replacement);
         static_cast<NativePageState&>(old) = std::move(updated);
-        old.bytes.reset(std::move(updated), same_image);
-        update_shared_page(page);
+        if (old.alias)
+            old.bytes.clear();
+        else
+            old.bytes.reset(std::move(updated), same_image);
+        if (update_index)
+            update_shared_page(page);
         if (grant_write)
             record_dirty(page);
     }
@@ -2602,7 +2772,7 @@ private:
         return MirrorImage::View { extent->bytes.get() + (base - extent->base), native_page_size };
     }
 
-    Extent* extent_at(std::uint32_t address) noexcept
+    [[gnu::always_inline]] Extent* extent_at(std::uint32_t address) noexcept
     {
         // Extents cannot wrap. Unsigned subtraction tests both live bounds,
         // including a prefix shortened in place by a first write.
@@ -2618,7 +2788,17 @@ private:
         // Neither exterior gap needs a search or eviction of an interior gap.
         if (address < extents_.front().base || address >= extents_.back().end())
             return nullptr;
-        for (std::size_t i = 1; i < extents_mru_.size(); ++i) {
+        // Alternating instruction and data extents need only two probes.
+        if (auto* second = extents_mru_[1]; second && address - second->base < second->size) {
+            std::swap(extents_mru_[0], extents_mru_[1]);
+            return second;
+        }
+        return find_extent(address);
+    }
+
+    [[gnu::noinline]] Extent* find_extent(std::uint32_t address) noexcept
+    {
+        for (std::size_t i = 2; i < extents_mru_.size(); ++i) {
             auto* extent = extents_mru_[i];
             if (!extent)
                 break;

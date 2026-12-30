@@ -1572,6 +1572,12 @@ void record_bootstrap_lookup_locked(KernelSharedState& state,
     if (reply_object != 0 && !service_name.empty()) {
         const auto origin_touch_sequence =
             springboard_launch_origin_touch_sequence_locked(state);
+        // The lookup observer receives a PID. Only a sole live thread
+        // identifies the caller unambiguously. Never guess from reply-port
+        // ownership, which is task-wide.
+        const auto task = state.task_thread_port_objects.find(requester_process_id);
+        const auto origin = task != state.task_thread_port_objects.end() && task->second.size() == 1
+            ? task->second.begin()->second : 0U;
         state.pending_bootstrap_service_requests[reply_object].push_back(
             KernelSharedState::PendingBootstrapServiceRequest {
                 KernelSharedState::PendingBootstrapServiceRequest::Kind::Lookup,
@@ -1580,7 +1586,7 @@ void record_bootstrap_lookup_locked(KernelSharedState& state,
                 process_is_springboard_locked(state, requester_process_id) &&
                     !state.springboard_unlock_touch_pending &&
                     !state.springboard_unlock_touch_active &&
-                    origin_touch_sequence != 0U });
+                    origin_touch_sequence != 0U, origin });
     }
 }
 
@@ -1641,11 +1647,12 @@ ServiceResolution record_bootstrap_reply_locked(KernelSharedState& state,
                               ? reply_port->receive_owner
                               : receiver_process_id;
     if (service == transfers.end()) {
-        if (!check_in && receiver != 0U) {
+        if (!check_in && receiver != 0U && receiver == request.requester_process_id &&
+            request.requester_thread_object) {
             const auto generation =
                 state.bootstrap_service_generations[service_name];
             state.pending_bootstrap_retries[receiver] =
-                PendingTimer::BootstrapRetry { service_name, generation };
+                PendingTimer::BootstrapRetry { service_name, generation, request.requester_thread_object };
         }
         return ServiceResolution { 0, 0, false, service_name };
     }

@@ -2018,6 +2018,7 @@ GuestPageBacking::GuestPageBacking()
     , reservation_identity_ { next_reservation_identity.fetch_add(
           1, std::memory_order_relaxed) }
 {
+    owned_backing_pages.fetch_add(1, std::memory_order_relaxed);
     live_page_backings.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -2045,6 +2046,7 @@ GuestPageBacking::GuestPageBacking(BorrowedBytes source)
     , reservation_identity_ { next_reservation_identity.fetch_add(
           1, std::memory_order_relaxed) }
 {
+    borrowed_backing_pages.fetch_add(1, std::memory_order_relaxed);
     live_page_backings.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -2059,12 +2061,17 @@ GuestPageBacking::GuestPageBacking(const GuestPageBacking& other)
     std::ranges::copy(other.bytes(), writable_bytes().begin());
     verified_code_range_.store(other.verified_code_range_.load(std::memory_order_acquire),
         std::memory_order_relaxed);
+    owned_backing_pages.fetch_add(1, std::memory_order_relaxed);
     live_page_backings.fetch_add(1, std::memory_order_relaxed);
 }
 
 GuestPageBacking::~GuestPageBacking()
 {
     delete reservation_granules_.load(std::memory_order_relaxed);
+    if (owned_bytes_)
+        owned_backing_pages.fetch_sub(1, std::memory_order_relaxed);
+    else if (!native_slot_)
+        borrowed_backing_pages.fetch_sub(1, std::memory_order_relaxed);
     live_page_backings.fetch_sub(1, std::memory_order_relaxed);
 }
 

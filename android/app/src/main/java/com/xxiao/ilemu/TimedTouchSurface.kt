@@ -50,8 +50,8 @@ internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface
     private var count = 0
 
     // After the initial pan samples, keep the newest point of a straight
-    // single-finger run. A timer delivers the endpoint even if motion stops
-    // without an Up. xs/ys always hold the most recent physical position.
+    // single-finger run within one MotionEvent history. Always send its
+    // endpoint in the same batch, even if motion stops without an Up.
     private val sampleFinger = device == "iPhone5,1" || device == "iPhone5,2"
     private var nextScanNs = 0L
     private var initialMoves = 0
@@ -61,14 +61,8 @@ internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface
     private var heldNs = 0L
     private var heldPressure = 0f
     private var pathError = 0f
-    private val finishMove = Runnable {
-        drainMove()
-        flush()
-    }
-
     private fun drainMove() {
         if (heldNs == 0L) return
-        removeCallbacks(finishMove)
         sendMove(heldNs, heldPressure)
         nextScanNs = sentNs + SCAN_NS
     }
@@ -117,19 +111,11 @@ internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface
         } else if (timeNs + MILLIS_NS >= nextScanNs) {
             nextScanNs += SCAN_NS
         } else {
-            if (heldNs == 0L) postDelayed(finishMove, (SCAN_NS + MILLIS_NS - 1) / MILLIS_NS)
             heldNs = timeNs
             heldPressure = pressure
             return
         }
-        if (heldNs != 0L) removeCallbacks(finishMove)
         sendMove(timeNs, pressure)
-    }
-
-    override fun onDetachedFromWindow() {
-        drainMove()
-        flush()
-        super.onDetachedFromWindow()
     }
 
     private fun find(device: Int, finger: Int): Int {
@@ -163,10 +149,7 @@ internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface
         val sample = sampleFinger && action == MotionEvent.ACTION_MOVE &&
             active == 1 && event.pointerCount == 1 && devices[0] == device &&
             fingers[0] == event.getPointerId(0) && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
-        if (!sample) {
-            drainMove()
-            initialMoves = 0
-        }
+        if (!sample) initialMoves = 0
         when (action) {
             MotionEvent.ACTION_MOVE -> {
                 for (h in 0 until event.historySize) {
@@ -175,6 +158,7 @@ internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface
                     movePointers(device, event, ns, history = h, sample = sample)
                 }
                 movePointers(device, event, timeNs, sample = sample)
+                if (sample) drainMove()
             }
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 if (action == MotionEvent.ACTION_DOWN) cancel(device, timeNs)

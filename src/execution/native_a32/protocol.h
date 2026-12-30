@@ -291,6 +291,8 @@ enum {
     /* MAP_ZERO/DATA/RANGE repairs may install a tracked, read-only guard. */
     ILEMU_A32_EXT_TRACKED_READ_REPAIR = 16384U,
     ILEMU_A32_EXT_FAST_TRAMPOLINES = 32768U,
+    /* GETTIMEOFDAY_REG with tail_offset == 0 uses the iOS 10 copyout ABI. */
+    ILEMU_A32_EXT_COPYOUT_TRAMPOLINE = 65536U,
 };
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.

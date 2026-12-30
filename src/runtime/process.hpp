@@ -41,6 +41,7 @@
 
 #include "resource_policy.hpp"
 #include "jit_frame_continuation.hpp"
+#include "native_residency_policy.hpp"
 #include "foundation/address_space.hpp"
 #include "foundation/cpu.hpp"
 #include "foundation/host_resource_controller.hpp"
@@ -141,11 +142,59 @@ struct Runtime {
     JitCodeCacheClass jit_cache_class { JitCodeCacheClass::Background };
     std::uint8_t static_peer_rank { 0 };
     JitCacheActivity jit_cache_activity;
-    JitFrameContinuation frame_continuation;
+    FrameContinuation frame_continuation;
     std::optional<std::chrono::steady_clock::time_point> large_slab_eligible_since;
     std::uint64_t last_recycled_code_bytes { };
     bool task_suspended { };
+    // Control-owner state. A fresh image is cold until a worker confirms its runner.
+    bool native_hibernated_hint { };
+    bool native_compression_pending { };
     std::optional<std::chrono::steady_clock::time_point> last_native_run;
+    std::chrono::steady_clock::time_point native_trim_retry {};
+
+    bool warm_native_runner() const
+    {
+        return reported_native_runner && !native_hibernated_hint && !pending_exec &&
+            (!memory || memory->native_runner_state_atomic() == NativeRunnerState::Attached);
+    }
+
+    void note_native_trim(const NativeTrimOutcome& outcome, std::chrono::steady_clock::time_point now)
+    {
+        if (outcome.detached) {
+            last_native_run.reset();
+            native_hibernated_hint = true;
+            reported_native_runner = false;
+            native_compression_pending = true;
+            native_trim_retry = now + std::chrono::milliseconds { 250 };
+            return;
+        }
+        if (memory && memory->native_runner_hibernated_atomic()) {
+            native_hibernated_hint = true;
+            reported_native_runner = false;
+            if (outcome.status == NativeTrimStatus::Busy) {
+                native_compression_pending = true;
+                native_trim_retry = now + std::chrono::milliseconds { 250 };
+                return;
+            }
+            const bool made_progress = outcome.more_pages || outcome.zero_pages ||
+                outcome.compressed_pages || outcome.slots_released ||
+                outcome.status == NativeTrimStatus::Compressed;
+            if (made_progress) {
+                native_compression_pending = true;
+                native_trim_retry = now + std::chrono::milliseconds { 150 };
+            } else {
+                native_compression_pending = false;
+                last_native_run.reset();
+                native_trim_retry = {};
+            }
+            return;
+        }
+        auto cooldown = runtime_detail::NativeResidencyPolicy::retry_cooldown(outcome.status);
+        if (cooldown <= std::chrono::steady_clock::duration::zero())
+            cooldown = std::chrono::seconds { 5 };
+        native_trim_retry = now + cooldown;
+    }
+
     std::unique_ptr<AddressSpace> memory;
     std::unique_ptr<CpuCluster> cpus;
     std::shared_ptr<JitTranslationProfile> jit_translation_profile;
@@ -213,6 +262,11 @@ struct Runtime {
     {
         const auto next_epoch = work_epoch.begin_transition();
         empty_cooperations.fill(0);
+        last_native_run.reset();
+        native_trim_retry = {};
+        native_hibernated_hint = false;
+        native_compression_pending = false;
+        reported_native_runner = false;
         // Spawn creates and installs the child synchronously. There is no
         // previous image, compiler work or activation hold to tear down.
         if (fresh_spawn_address_space && !execution_prepare_task && precompile_tasks.empty()) {
@@ -230,7 +284,6 @@ struct Runtime {
         quiesce_jit_work(host_resources);
         execution_prepare_task.reset();
         resume_after_execution_prepare = false;
-        reported_native_runner = false;
         native_compute_credits.fill(initial_compute_credit);
         set_image_activation_pending(false);
         activation_release_deadline.reset();

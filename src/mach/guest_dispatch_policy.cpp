@@ -249,7 +249,8 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
     if (yielded) {
         auto& hints = filtered.emplace(supplied);
         for (auto* target : { &hints.input_target_thread, &hints.queued_input_thread,
-                 &hints.frame_dependency_thread, &hints.ipc_dependency_thread })
+                 &hints.frame_dependency_thread, &hints.frame_continuation_thread,
+                 &hints.ipc_dependency_thread, &hints.deferred_thread })
             if (*target == yielded)
                 target->reset();
     }
@@ -271,7 +272,10 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
     // IPC hints identify a provider task by its oldest runnable member.
     // Honor the task's run queue so a low-QoS sibling cannot take the
     // donated turn ahead of a boosted receiver.
-    if (decision.reason == GuestDispatchReason::IpcDependency && preferred)
+    // A deferred boot grant also names a task by age. Keep the same FIFO
+    // burst limit as other native hints and honor the task's own priorities.
+    if ((decision.reason == GuestDispatchReason::IpcDependency ||
+            decision.reason == GuestDispatchReason::DeferredThread) && preferred)
         preferred = scheduler.highest_priority_runnable_thread(preferred->process, yielded);
     const auto ordinary_dependency = preferred &&
         ((decision.reason == GuestDispatchReason::RealtimeDependency &&

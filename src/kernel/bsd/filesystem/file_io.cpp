@@ -2,7 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "../support.hpp"
+#include "mounted_volume.hpp"
 #include "kernel/kernel.hpp"
+#include <algorithm>
+#include <cerrno>
 #include <system_error>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -13,6 +16,93 @@
 #endif
 
 namespace ilemu {
+static bool firmware_mount(const KernelSharedState& state,
+    const hfs::VolumeLayout& volumes, const std::filesystem::path& root,
+    const std::filesystem::path& path)
+{
+    if (root.empty() || state.filesystem_renames_pending.load(std::memory_order_acquire))
+        return false;
+    const auto relative = path.lexically_relative(root);
+    if (relative.empty() || *relative.begin() == "..")
+        return false;
+    const auto* mount = kernel_bsd::mounted_entry_for_host_path(root, state.mounts, path);
+    return mount && (mount->flags & 1U) && (volumes.volume_for_path(relative.native()).mount_flags & 1U);
+}
+
+bool independent_firmware_read(const KernelSharedState& state,
+    const hfs::VolumeLayout& volumes, const std::filesystem::path& root,
+    const std::filesystem::path& path, int descriptor)
+{
+    // A hard link could also be reachable through a writable mount.
+    struct stat target {};
+    if (!firmware_mount(state, volumes, root, path) || ::fstat(descriptor, &target) ||
+        !S_ISREG(target.st_mode) || target.st_nlink != 1 ||
+        (!state.file_io.empty() && state.file_io.conflicts_with_read(descriptor)))
+        return false;
+
+    // FilePageCache keys live descriptor-backed mappings and pending VM
+    // snapshots by device/inode. Conservatively exclude even private aliases.
+    // New file mappings and namespace changes wait for the queue to drain.
+    const auto vnode = state.shared_mapping_page_cache->retain_file_object(descriptor);
+    return vnode && vnode.use_count() == 1;
+}
+
+// Probe only already published bytes. Never open a mapping, hash a file,
+// or replace RWF_NOWAIT with a blocking host read on a worker.
+std::optional<std::uint32_t> CompatibilityKernel::cached_firmware_read(
+    int host, const std::filesystem::path& path, std::uint64_t offset, std::span<std::byte> output) const
+{
+    const auto generation = file_descriptor_generation(host);
+    if (!generation)
+        return {};
+    if (offset >= generation->file_size)
+        return 0;
+    const auto count = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(output.size(), generation->file_size - offset));
+    const auto epoch = shared_state_->guest_file_generation_registry->mutation_generation();
+    for (const auto& cached : firmware_reads_) {
+        if (cached.bytes.empty() || cached.epoch != epoch || cached.generation != *generation ||
+            offset < cached.offset || offset - cached.offset > cached.bytes.size() ||
+            count > cached.bytes.size() - (offset - cached.offset))
+            continue;
+        std::copy_n(cached.bytes.data() + (offset - cached.offset), count, output.data());
+        return count;
+    }
+    const auto identity = cached_file_identity(path, *generation);
+    if (!identity)
+        return {};
+    // Only whole-file loader snapshots are published under the CPU layout tag.
+    const auto snapshot = find_immutable_snapshot(*generation, *identity, generation->file_size,
+        static_cast<std::uint64_t>(ArmArchitectureVersion::Armv7));
+    if (snapshot && snapshot->size() == generation->file_size) {
+        std::copy_n(snapshot->data() + offset, count, output.data());
+        return count;
+    }
+    const auto current = shared_state_->guest_file_generation_registry->current(path);
+    if (!current || current->generation != generation)
+        return {};
+    GuestFileBacking key { path, 0, generation->file_size };
+    key.cache_path = path.native();
+    key.generation = *generation;
+    key.generation_revision = current->revision;
+    key.content_identity = *identity;
+    const auto cache = memory_.file_page_cache();
+    for (std::size_t copied = 0; copied < count;) {
+        const auto position = offset + copied;
+        const auto within = position % guest_memory_page_size;
+        const auto start = position - within;
+        const auto size = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(guest_memory_page_size, generation->file_size - start));
+        const auto page = cache->try_resident_private_page(key, start, size);
+        if (!page || page->shared_write_tracking_enabled())
+            return {};
+        const auto length = std::min<std::size_t>(size - within, count - copied);
+        std::copy_n(page->bytes().data() + within, length, output.data() + copied);
+        copied += length;
+    }
+    return count;
+}
+
 bool CompatibilityKernel::try_lane_file_read(Cpu& cpu, std::uint32_t fd, bool positioned)
 {
     const auto& r = cpu.registers();
@@ -30,38 +120,61 @@ bool CompatibilityKernel::try_lane_file_read(Cpu& cpu, std::uint32_t fd, bool po
         bsd_success(cpu, 0);
         return true;
     }
-#if defined(SYS_preadv2) && defined(RWF_NOWAIT)
-    // FIFO start samples the cursor under file_io_mutex. Exclude admission
-    // until the inline transfer has committed, including across dup/fork.
+    static thread_local std::array<std::byte, 64U * 1024U> bytes;
+    if (r[2] > bytes.size())
+        return false;
+    // Task -> shared namespace -> try admission -> cursor. The owner drops
+    // admission before guest copyout. Queued reads sharing this cursor must
+    // commit first, even when they came through a different fd or process.
     const std::unique_lock admission { shared_state_->file_io_mutex, std::try_to_lock };
-    if (!admission || !shared_state_->file_io.empty())
+    if (!admission)
+        return false;
+    const auto& description = regular_file_open_descriptions_.at(fd);
+    const auto host = description->host_descriptor();
+    const auto& path = file_descriptors_.at(fd);
+    const bool busy = !shared_state_->file_io.empty() || shared_state_->shared_file_writer->pending();
+    const auto immutable = [&] {
+        return file_status_flags_.contains(fd) &&
+            (file_status_flags_.at(fd) & darwin::open_flag::access_mode) == darwin::open_flag::read_only &&
+            independent_firmware_read(*shared_state_, hfs_volumes_, rootfs_, path, host);
+    };
+    if (busy && (!immutable() || (!positioned &&
+            shared_state_->file_io.conflicts_with_read(host, description->identifier()))))
         return false;
     auto& cursor = file_offsets_.at(fd);
     const auto guard = positioned ? std::unique_lock<std::mutex> {} : cursor.lock();
     const std::uint64_t offset = positioned ? position : static_cast<std::uint64_t>(cursor);
-    // preadv2 treats -1 as an instruction to use the host descriptor cursor.
     if (offset > INT64_MAX)
         return false;
-    const auto host = regular_file_open_descriptions_.at(fd)->host_descriptor();
-    auto bytes = std::make_unique_for_overwrite<std::byte[]>(r[2]);
-    iovec buffer { bytes.get(), r[2] };
-    // Older Android libc lacks preadv2. A cold page or unsupported host
-    // filesystem leaves both guest memory and the shared cursor untouched.
+    std::optional<std::uint32_t> result;
+#if defined(SYS_preadv2) && defined(RWF_NOWAIT)
+    // EOPNOTSUPP is local to a filesystem. Never disable other mounts or
+    // the resident cache. A partial NOWAIT prefix is not a regular read.
+    iovec buffer { bytes.data(), r[2] };
     const auto count = ::syscall(SYS_preadv2, host, &buffer, 1,
         static_cast<unsigned long>(offset), static_cast<unsigned long>(offset >> 32U), RWF_NOWAIT);
-    if (count < 0)
+    if (count < 0 && errno != EAGAIN && errno != EOPNOTSUPP && errno != ENOSYS && errno != EINVAL)
+        return false; // Never hide an I/O or descriptor error with cached bytes.
+    if (count == r[2])
+        result = r[2];
+    else if (count >= 0) {
+        const auto generation = file_descriptor_generation(host);
+        if (generation && offset + static_cast<std::uint64_t>(count) >= generation->file_size)
+            result = static_cast<std::uint32_t>(count);
+    }
+#endif
+    if (!result && (busy || immutable()))
+        result = cached_firmware_read(host, path, offset, std::span { bytes }.first(r[2]));
+    if (!result)
         return false;
-    const auto transferred = static_cast<std::uint32_t>(count);
+    const auto transferred = *result;
     if (!positioned)
         cursor = offset + transferred;
-    if (!memory_.copy_to_user(r[1], { bytes.get(), transferred }))
+    if (!memory_.copy_to_user(r[1], { bytes.data(), transferred }))
         bsd_error(cpu, darwin::error::bad_address);
     else
         bsd_success(cpu, transferred);
     return true;
-#else
-    return false;
-#endif
 }
 
 std::shared_ptr<FileIoOperation> CompatibilityKernel::prepare_file_io(Cpu& cpu,
@@ -143,6 +256,17 @@ std::shared_ptr<FileIoOperation> CompatibilityKernel::prepare_file_io(Cpu& cpu,
         operation->mapping_identity =
             shared_state_->shared_mapping_page_cache->retain_file_object(
                 description->host_descriptor());
+    if (kind == FileIoOperation::Kind::Read && (position || (!asynchronous && vectors.empty() && size <= 65536U)) &&
+        access == darwin::open_flag::read_only && description->is_regular_file() &&
+        !description->posix_shared_memory && file_rename_effects_.empty()) {
+        const bool firmware = independent_firmware_read(*shared_state_,
+            hfs_volumes_, rootfs_, file->second, description->host_descriptor());
+        operation->independent_read = position && firmware;
+        if (firmware && !asynchronous && vectors.empty() && size && size <= 65536U) {
+            operation->firmware_epoch = shared_state_->guest_file_generation_registry->mutation_generation();
+            operation->firmware_generation = file_descriptor_generation(description->host_descriptor());
+        }
+    }
     operation->position = position;
     operation->append = kind == FileIoOperation::Kind::Write &&
                         (flags & darwin::open_flag::append) != 0 &&
@@ -154,7 +278,8 @@ std::shared_ptr<FileIoOperation> CompatibilityKernel::prepare_file_io(Cpu& cpu,
     operation->address = address;
     operation->vectors = std::move(vectors);
     operation->size = size;
-    const auto& mount = hfs_volumes_.for_host_path(file->second).mount_point;
+    const auto mount = kind == FileIoOperation::Kind::Write
+        ? hfs_volumes_.for_host_path(file->second).mount_point : std::string {};
     if (kind == FileIoOperation::Kind::Write && hfs_volumes_.quotas.active(mount)) {
         const auto metadata = query_hfs_metadata(file->second, true, false,
             description->host_descriptor());
@@ -256,10 +381,6 @@ void CompatibilityKernel::service_file_io()
 {
     auto& queue = shared_state_->file_io;
     if (queue.empty())
-        return;
-    // A shared snapshot can overwrite in-flight descriptor I/O. Keep commit
-    // behind persistence, then use the existing revision replay for writes.
-    if (shared_state_->shared_file_writer->pending())
         return;
     const bool indexed = poll_gate_.attached();
     const auto release_description = [&](FileIoOperation& operation, bool mutation) {
@@ -364,6 +485,14 @@ void CompatibilityKernel::service_file_io()
             }
             if (!operation->error)
                 operation->result = static_cast<std::int32_t>(bytes.size());
+            // Move the worker's completed buffer only after all guest copies.
+            if (operation->firmware_generation && !operation->error && !operation->abandoned && !bytes.empty() &&
+                operation->firmware_epoch == shared_state_->guest_file_generation_registry->mutation_generation() &&
+                file_descriptor_generation(operation->description->host_descriptor()) == operation->firmware_generation) {
+                auto& slot = firmware_reads_[next_firmware_read_++ % firmware_reads_.size()];
+                slot = { *operation->firmware_generation, operation->firmware_epoch,
+                    request->offset(), request->take_bytes() };
+            }
         }
         if (operation->finish_write && operation->request)
             operation->finish_write();
@@ -382,7 +511,7 @@ void CompatibilityKernel::service_file_io()
         operation->committed = true;
         // Commit finishes the ordered file effects. The parked continuation
         // retains its result without holding up the next host transfer.
-        queue.pop();
+        queue.pop(operation);
         publish(shared);
         if (!operation->abandoned && operation->notification_signal)
             static_cast<void>(deliver_signal(operation->notification_signal));
@@ -423,6 +552,7 @@ void CompatibilityKernel::abandon_file_io()
     // address space or recycled processor slot must never receive old copyout.
     shared_state_->file_io.abandon(process_.pid);
     pending_file_ios_.clear();
+    firmware_reads_ = {};
     pending_aio_suspends_.clear();
     aio_completions_.clear();
 }

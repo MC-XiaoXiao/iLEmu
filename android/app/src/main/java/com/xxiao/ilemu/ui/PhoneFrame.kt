@@ -34,7 +34,6 @@ internal class PhoneFrame(context: Context, private val surface: View, private v
     // Cap the physical slop on small renderings to avoid covering nearby controls.
     private val edgeWidth get() = min(18 * density, surface.width * .06f)
     private var pendingDown: MotionEvent? = null
-    private val deliverDown = Runnable { finishPendingDown(deliver = true) }
     private val home = HardwareButton(context, context.getString(R.string.hardware_key_home), "home", controls::command, KeyShape.Home)
     private val lock = HardwareButton(context, context.getString(R.string.hardware_key_power), "lock", controls::command, KeyShape.Top)
     private val up = HardwareButton(context, context.getString(R.string.hardware_key_volume_up), "volume-up", controls::command, chassis.volumeUp?.shape ?: KeyShape.Side,
@@ -153,7 +152,7 @@ internal class PhoneFrame(context: Context, private val surface: View, private v
     private fun insideScreen(x: Float, y: Float) =
         x >= surface.left && x < surface.right && y >= surface.top && y < surface.bottom
 
-    // Only defer touches straddling the left or bottom edge. Dispatch the original
+    // Only defer touches starting on the outer left or bottom bevel. Dispatch the original
     // Down through the view hierarchy so SDL keeps the pointer ID and sample time.
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (!edgeGestures) return super.dispatchTouchEvent(event)
@@ -162,17 +161,16 @@ internal class PhoneFrame(context: Context, private val surface: View, private v
             finishPendingDown(deliver = false)
             val x = event.x
             val y = event.y
-            val left = abs(x - surface.left) <= edgeWidth && y >= surface.top && y < surface.bottom
-            val bottom = abs(y - surface.bottom) <= edgeWidth && x >= surface.left && x < surface.right
+            val left = x < surface.left && x >= surface.left - edgeWidth &&
+                y >= surface.top && y < surface.bottom
+            val bottom = y >= surface.bottom && y <= surface.bottom + edgeWidth &&
+                x >= surface.left && x < surface.right
             if (event.source != InputDevice.SOURCE_TOUCHSCREEN || (!left && !bottom))
                 return super.dispatchTouchEvent(event)
-            val inside = insideScreen(x, y)
             // The chassis buttons have larger hit targets than their artwork.
-            if (!inside && super.dispatchTouchEvent(event)) return true
+            if (super.dispatchTouchEvent(event)) return true
             requestUnbufferedDispatch(event)
             pendingDown = MotionEvent.obtain(event)
-            // A stationary press inside the screen must still reach the guest.
-            if (inside) postDelayed(deliverDown, ViewConfiguration.getTapTimeout().toLong())
             return true
         }
 
@@ -182,8 +180,7 @@ internal class PhoneFrame(context: Context, private val surface: View, private v
             val dy = event.y - down.y
             val moved = maxOf(abs(dx), abs(dy)) >= touchSlop
             val inside = insideScreen(event.x, event.y)
-            if (action == MotionEvent.ACTION_MOVE && (!moved ||
-                    (!inside && !insideScreen(down.x, down.y)))) return true
+            if (action == MotionEvent.ACTION_MOVE && (!moved || !inside)) return true
             if (moved && inside) {
                 // Stay inside the SDL viewport even if rounding leaves a one-pixel bar.
                 if (dx > abs(dy) && abs(down.x - surface.left) <= edgeWidth)
@@ -200,7 +197,6 @@ internal class PhoneFrame(context: Context, private val surface: View, private v
     private fun finishPendingDown(deliver: Boolean) {
         val down = pendingDown ?: return
         pendingDown = null
-        removeCallbacks(deliverDown)
         if (deliver) super.dispatchTouchEvent(down)
         down.recycle()
     }
