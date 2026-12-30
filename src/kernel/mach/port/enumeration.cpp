@@ -16,7 +16,7 @@ bool CompatibilityKernel::dispatch_mach_port_query_message(
     std::lock_guard lock { shared_state_->mach_mutex };
     const auto status = port_mig::Queries::try_synchronous_locked(memory_,
         *shared_state_, process_, registers, request.bits, request.local_port,
-        request.identifier);
+        request.identifier, registers[0]);
     if (!status)
         return false;
     registers[0] = *status;

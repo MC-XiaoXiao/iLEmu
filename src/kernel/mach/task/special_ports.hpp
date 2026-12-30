@@ -15,50 +15,42 @@ public:
         AddressSpace& memory, KernelSharedState& state,
         const ProcessContext& process, std::span<const std::uint32_t> registers,
         std::uint32_t bits, std::uint32_t reply_name,
-        std::uint32_t receive_address)
+        std::uint32_t receive_address, std::span<const std::byte> captured = {})
     {
         // Faulting buffers retain ordinary IPC copyout and cleanup semantics.
         const auto capacity = mach_ipc::rpc_reply_size(state, registers, 40U);
         if (!memory.accessible(receive_address, capacity, MemoryPermission::Write))
             return std::nullopt;
-        std::optional<std::uint32_t> status;
-        mach_ipc::try_task_rpc_locked(memory, state, process, registers, bits,
-            reply_name, 36U, capacity,
-            [&](std::uint32_t object, KernelSharedState::MachMessage& request)
-                -> std::optional<std::uint32_t> {
-                const auto which =
-                    mach_support::read_little_word(request.bytes, 32U);
-                const auto result = query_locked(state, object, which);
-                const auto identifier =
-                    mach_support::read_little_word(request.bytes, 20U);
-                if (result.error != darwin::mach::success) {
-                    const std::array<std::uint32_t, 3> payload { 0U, 1U,
-                        result.error };
-                    status = mach_ipc::copyout_kernel_reply_locked(memory,
-                        state, receive_address, registers,
-                        *request.reply_object, identifier, payload);
-                } else {
-                    auto name = result.port;
-                    if (valid(name)) {
-                        const auto copied =
-                            state.mach_namespaces.copyout(process.pid, name,
-                                xnu::ipc::type_mask(xnu::ipc::Right::Send));
-                        if (!copied)
-                            return std::nullopt;
-                        name = *copied;
-                        if (which == 3U)
-                            static_cast<void>(state.mach_port_objects
-                                    .increment_make_send_count(result.port));
-                    }
-                    const std::array<std::uint32_t, 4> payload { 1U, name, 0U,
-                        17U << 16U };
-                    status = mach_ipc::copyout_kernel_reply_locked(memory,
-                        state, receive_address, registers,
-                        *request.reply_object, identifier, payload, true);
-                }
-                return status;
-            });
-        return status;
+        const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
+            process, registers, bits, reply_name, 36U, capacity, false, captured, !captured.empty());
+        if (!destination)
+            return std::nullopt;
+        std::array<std::byte, 36> storage;
+        const auto bytes = mach_ipc::task_rpc_bytes(memory, registers, storage, captured);
+        if (bytes.empty())
+            return std::nullopt;
+        const auto which = mach_support::read_little_word(bytes, 32U);
+        const auto result = query_locked(state, destination->task_object, which);
+        const auto identifier = mach_support::read_little_word(bytes, 20U);
+        auto name = result.port;
+        if (valid(name)) {
+            const auto copied = state.mach_namespaces.copyout(process.pid, name,
+                xnu::ipc::type_mask(xnu::ipc::Right::Send));
+            if (!copied)
+                return std::nullopt;
+            name = *copied;
+            if (which == 3U)
+                static_cast<void>(state.mach_port_objects.increment_make_send_count(result.port));
+        }
+        state.mach_port_objects.make_send_once(destination->reply_object);
+        if (result.error != darwin::mach::success) {
+            const std::array payload { 0U, 1U, result.error };
+            return mach_ipc::copyout_kernel_reply_locked(memory, state, receive_address,
+                registers, destination->reply_object, identifier, payload);
+        }
+        const std::array payload { 1U, name, 0U, 17U << 16U };
+        return mach_ipc::copyout_kernel_reply_locked(memory, state, receive_address,
+            registers, destination->reply_object, identifier, payload, true);
     }
 
     static bool handles(std::uint32_t identifier)

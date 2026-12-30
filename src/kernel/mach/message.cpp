@@ -1088,27 +1088,13 @@ void CompatibilityKernel::dispatch_mach_message(
                         else if (destination_move_disposition == 21U)
                             shared_state_->mach_port_objects.make_send_once(remote_object);
                     }
-                    const auto retain_inflight = [&](std::uint32_t object,
-                                                     xnu::ipc::Right right,
-                                                     std::uint32_t
-                                                         disposition) {
-                        if (right == xnu::ipc::Right::Send) {
-                            ++shared_state_->mach_inflight_send_rights[object];
-                        }
-                        if (disposition == 21U) // MAKE_SEND_ONCE
-                            shared_state_->mach_port_objects.make_send_once(object);
-                        if (disposition == 20U) { // MAKE_SEND
-                            static_cast<void>(shared_state_->mach_port_objects
-                                    .increment_make_send_count(object));
-                        }
-                    };
                     if (reply_object && reply_right) {
-                        retain_inflight(
+                        mach_transport::retain_inflight_locked(*shared_state_,
                             *reply_object, *reply_right, reply_disposition);
                     }
                     if (voucher_object && voucher_right) {
-                        retain_inflight(*voucher_object, *voucher_right,
-                            voucher_disposition);
+                        mach_transport::retain_inflight_locked(*shared_state_,
+                            *voucher_object, *voucher_right, voucher_disposition);
                     }
                     if (destination_send_object) {
                         ++shared_state_->mach_inflight_send_rights
@@ -1160,8 +1146,8 @@ void CompatibilityKernel::dispatch_mach_message(
                         }
                         if (!consume_transfer(name, transfer->disposition))
                             return false;
-                        retain_inflight(transfer->object, transfer->right,
-                            transfer->disposition);
+                        mach_transport::retain_inflight_locked(*shared_state_,
+                            transfer->object, transfer->right, transfer->disposition);
                         port_transfers.push_back(*transfer);
                         if (transfer->right == xnu::ipc::Right::Receive &&
                             shared_state_->mach_port_objects.check_circularity(

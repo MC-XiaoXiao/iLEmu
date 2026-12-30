@@ -26,6 +26,10 @@ inline constexpr auto rpc_options = darwin::mach_message::option_send |
     darwin::mach_message::option_send_override | darwin::mach_message::option_receive_voucher |
     0xff00'0000U;
 
+// Bound lane memory classification by the largest direct reply, including
+// the context trailer. Each server still checks its own exact capacity.
+inline constexpr std::uint32_t maximum_inline_reply_size = 1024U;
+
 // Direct MIG replies are word-aligned. Charge the requested trailer before
 // committing any rights, using the same ABI as a queued receive.
 inline std::uint32_t rpc_reply_size(const KernelSharedState& state,
@@ -158,6 +162,7 @@ inline std::uint32_t copyout_kernel_reply_locked(AddressSpace& memory,
     assert(payload.size() <= MaximumPayloadWords);
     state.mach_port_objects.release_send_once(receive_object);
     std::array<std::uint32_t, 6U + MaximumPayloadWords + 15U> words { };
+    static_assert(sizeof(words) <= maximum_inline_reply_size);
     const auto size = 24U + static_cast<std::uint32_t>(payload.size_bytes());
     words[0] =
         (18U << 8U) | (complex ? darwin::mig_wire::message_complex_bit : 0U);

@@ -36,15 +36,12 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
         if (!flags || (*flags & (kevent_flag_workqueue | 0x0cU)))
             return false;
     } else {
-        flags = number == 369U ? r[5] : 0U;
-        if (number == 369U && (*flags & ~3U))
-            return false;
+        flags = number == 369U ? r[5] & 3U : 0U;
     }
     const auto timeout = number == 374U ? 0U : r[number == 369U ? 6U : 5U];
     bool zero_timeout = false;
     if (timeout && !(*flags & 3U)) {
-        if (!memory_.private_anonymous_range(timeout, 8) ||
-            !memory_.accessible(timeout, 8, MemoryPermission::Read))
+        if (timeout > UINT32_MAX - 7U)
             return false;
         const auto seconds = memory_.read_resident_u32(timeout);
         const auto nanoseconds = memory_.read_resident_u32(timeout + 4U);
@@ -54,49 +51,63 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
             return false;
         zero_timeout = !*seconds && !*nanoseconds;
     }
-    if (r[4] && !(*flags & 3U) && !zero_timeout)
-        return false;
+    const bool may_wait = r[4] && !(*flags & 3U) && !zero_timeout;
     const auto format = number == 374U ? WireFormat::QualityOfService
         : number == 369U ? WireFormat::Extended64 : WireFormat::Legacy32;
     const KeventWireFormat wire { format };
-    // Serial receipt copyout may overwrite a later change before it is read.
-    if (r[2] && r[4] && r[1] < std::uint64_t { r[3] } + r[4] * wire.size() &&
-        r[3] < std::uint64_t { r[1] } + r[2] * wire.size())
+    const auto input_size = r[2] * wire.size();
+    if ((r[2] && (!r[1] || !memory_.private_anonymous_range(r[1], input_size) ||
+            !memory_.accessible(r[1], input_size, MemoryPermission::Read))) ||
+        (r[4] && (!r[3] || !memory_.writable_private_data_range(r[3], r[4] * wire.size()))))
         return false;
-    const auto valid = [&](auto address, auto count, MemoryPermission permission) {
-        const auto bytes = count * wire.size();
-        return !bytes || (address && memory_.private_anonymous_range(address, bytes) &&
-            memory_.accessible(address, bytes, permission) &&
-            (permission != MemoryPermission::Write || !memory_.has_executable_pages(address, bytes)));
-    };
-    if (!valid(r[1], r[2], MemoryPermission::Read) || !valid(r[3], r[4], MemoryPermission::Write))
-        return false;
+    boost::container::small_vector<KeventValue, 4> changes;
+    changes.reserve(r[2]);
+    bool receipt = false;
+    for (std::uint32_t i = 0; i < r[2]; ++i) {
+        const auto change = wire.read(memory_, r[1] + i * wire.size());
+        if (!change)
+            return false;
+        receipt |= (change->flags & event_receipt) != 0;
+        changes.push_back(*change);
+    }
+    // Receipts end the call before collection. In-place or earlier copyout
+    // cannot overwrite a change the serial loop has yet to read.
+    if (!r[4] || (*flags & 2U) || receipt) {
+        if (r[4] && r[3] > r[1] && r[3] < std::uint64_t { r[1] } + input_size)
+            return false;
+        dispatch_bsd_kqueue(cpu, number, *flags, { changes.data(), changes.size() });
+        return true;
+    }
     // Readiness can recursively poll a nested queue, call a device provider,
     // or perform a full Mach receive into a separate, unvalidated buffer.
-    const bool collecting = r[4] && !(*flags & 2U);
     const auto safe = [&](const auto& event) {
         switch (event.filter) {
         case filter_mach_port:
             // Legacy32 reports the ready name and never receives a message.
-            return !collecting || number == 363U ||
+            return number == 363U ||
                 !(event.filter_flags & darwin::mach_message::option_receive);
         case filter_read: case filter_write: {
             const auto fd = static_cast<std::uint32_t>(event.ident);
-            return !collecting || (event.ident <= UINT32_MAX && !kqueues_.contains(fd) &&
-                !host_sockets_.contains(fd) && (!virtual_descriptors_.contains(fd) ||
-                    socket_pair_endpoints_.contains(fd) || virtual_udp_sockets_.contains(fd)));
+            return event.ident <= UINT32_MAX && !duplicated_descriptors_.contains(fd) &&
+                !kqueues_.contains(fd) && !host_sockets_.contains(fd) &&
+                (!virtual_descriptors_.contains(fd) || socket_pair_endpoints_.contains(fd) ||
+                    virtual_udp_sockets_.contains(fd) || (event.filter == filter_read &&
+                        (fsevent_descriptors_.contains(fd) || network_policy_descriptors_.contains(fd))));
         }
         case filter_timer: case filter_user: case filter_process: case filter_vnode: case filter_signal:
+        case filter_filesystem: case filter_vm:
             return true;
         default:
             return false;
         }
     };
-    if (collecting && !std::ranges::all_of(queue->second, safe)) {
+    if (!std::ranges::all_of(queue->second, [&](const auto& event) {
+            return (!r[2] && (!event.enabled || event.deferred_delete)) || safe(event);
+        })) {
         // A zero-capacity probe cannot receive into a Mach knote's secondary
         // buffer. Only commit a miss. On fallback leave every EV_CLEAR edge
         // intact, and let the serial handler re-evaluate any ready sources.
-        if (r[2] || !std::ranges::all_of(queue->second, [&](const auto& event) {
+        if (may_wait || r[2] || !std::ranges::all_of(queue->second, [&](const auto& event) {
                 return !event.clear_delivered && (event.filter == filter_mach_port || safe(event));
             }))
             return false;
@@ -106,27 +117,50 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
         bsd_success(cpu, 0);
         return true;
     }
-    if (!r[2]) {
-        // No changes, receipts, workqueue redrive or blocking timeout.
-        const auto ready = collecting
-            ? collect_ready_kevents(cpu.processor_id(), queue, r[3], r[4], format)
-            : std::optional<std::uint32_t> { 0 };
-        if (ready)
-            bsd_success(cpu, *ready);
-        else
-            bsd_error(cpu, bsd_support::bad_address);
+    if (!std::ranges::all_of(changes, safe))
+        return false;
+    if (!changes.empty() && !may_wait) {
+        dispatch_bsd_kqueue(cpu, number, *flags, { changes.data(), changes.size() });
         return true;
     }
-    // Validate the entire disjoint changelist before committing any changes.
-    boost::container::small_vector<KeventValue, 4> changes;
-    changes.reserve(r[2]);
-    for (std::uint32_t i = 0; i < r[2]; ++i) {
-        const auto change = wire.read(memory_, r[1] + i * wire.size());
-        if (!change || !safe(*change))
+
+    // A wait-capable call can still complete immediately. Keep a bounded
+    // undo copy for mixed calls. A pure miss can only reset EV_CLEAR edges
+    // and populate negative readiness caches.
+    std::vector<KeventRegistration> saved;
+    boost::container::small_vector<std::size_t, 4> cleared;
+    if (!changes.empty()) {
+        if (queue->second.size() > 64U)
             return false;
-        changes.push_back(*change);
+        saved = queue->second;
+        for (const auto& change : changes) {
+            if (const auto error = apply_kevent_change(r[0], change)) {
+                note_local_io_event_transition_locked(true);
+                bsd_error(cpu, error);
+                return true;
+            }
+        }
+    } else if (may_wait) {
+        for (std::size_t i = 0; i < queue->second.size(); ++i)
+            if (queue->second[i].clear_delivered)
+                cleared.push_back(i);
     }
-    dispatch_bsd_kqueue(cpu, number, *flags, { changes.data(), changes.size() });
+    const auto ready = collect_ready_kevents(cpu.processor_id(), queue, r[3], r[4], format);
+    if (may_wait && ready && !*ready) {
+        if (!changes.empty()) {
+            queue->second = std::move(saved);
+            note_queue_deadline_transition(false);
+        }
+        for (const auto i : cleared)
+            queue->second[i].clear_delivered = true;
+        return false;
+    }
+    if (!changes.empty())
+        note_local_io_event_transition_locked(true);
+    if (ready)
+        bsd_success(cpu, *ready);
+    else
+        bsd_error(cpu, bsd_support::bad_address);
     return true;
 }
 

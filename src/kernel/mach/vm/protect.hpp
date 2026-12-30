@@ -23,7 +23,8 @@ public:
         Cpu& cpu, KernelSharedState& state, const ProcessContext& process,
         std::span<const std::uint32_t> registers, std::uint32_t bits,
         std::uint32_t reply_name, std::uint32_t receive_address,
-        std::uint32_t identifier, bool thread_only = false);
+        std::uint32_t identifier, bool thread_only = false,
+        std::span<const std::byte> captured = {});
 private:
     static std::uint32_t evaluate_locked(AddressSpace& memory, Cpu& cpu,
         const KernelSharedState& state, std::uint32_t caller,

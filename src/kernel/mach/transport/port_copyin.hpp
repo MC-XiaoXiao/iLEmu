@@ -4,8 +4,22 @@
 #pragma once
 
 #include "../support.hpp"
+#include "mach/mig_wire_abi.hpp"
 
 namespace ilemu::mach_transport {
+
+// Commit a validated header or descriptor token under mach_mutex. Moves
+// have already consumed their source uref. Only MAKE creates a new token.
+inline void retain_inflight_locked(KernelSharedState& state, std::uint32_t object,
+    xnu::ipc::Right right, std::uint32_t disposition)
+{
+    if (right == xnu::ipc::Right::Send)
+        ++state.mach_inflight_send_rights[object];
+    if (disposition == darwin::mig_wire::disposition_make_send_once)
+        state.mach_port_objects.make_send_once(object);
+    if (disposition == darwin::mig_wire::disposition_make_send)
+        static_cast<void>(state.mach_port_objects.increment_make_send_count(object));
+}
 
 // Resolve a message capability under mach_mutex without consuming its uref.
 // XNU ipc_right_copyin accepts dead names for COPY/MOVE_SEND and

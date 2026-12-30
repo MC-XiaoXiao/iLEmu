@@ -1199,7 +1199,7 @@ IlemuA32CanonicalPage RunnerClient::canonical_request(std::uint32_t base, int ba
         byte_offset > ILEMU_A32_CANONICAL_BYTES - size || byte_offset % ILEMU_A32_PAGE_SIZE)
         throw std::invalid_argument("invalid native-a32 canonical page mapping");
 
-    return { base, next_alias_token(), static_cast<std::uint32_t>(byte_offset), count > 1 ? count : 0 };
+    return { base, next_alias_token(), static_cast<std::uint32_t>(byte_offset), count };
 }
 
 void RunnerClient::map_canonical_page(std::uint32_t base, int backing_fd,
@@ -1207,6 +1207,8 @@ void RunnerClient::map_canonical_page(std::uint32_t base, int backing_fd,
 {
     std::lock_guard control_lock(control_mutex_);
     auto request = canonical_request(base, backing_fd, byte_offset, target, count);
+    if (count == 1)
+        request.page_count = 0; // Only legacy MAP_CANONICAL_PAGE encodes one as zero.
     try {
         send_alias_fd(request.token, backing_fd);
         if (target == CanonicalTarget::PrivateMirror) {
@@ -1792,7 +1794,7 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
             }
         } else if (canonical_repair) {
             export_run(&request, thread, timeout_ms, flags, thread_view_);
-            if (!supports_canonical_run() || repair->count < 2 || !repair->data.empty())
+            if (!supports_canonical_run() || !repair->data.empty())
                 throw std::invalid_argument("invalid native-a32 canonical RUN");
             const IlemuA32CanonicalRun range { opcode, canonical_request(repair->base,
                 repair->canonical_fd, repair->offset, CanonicalTarget::Empty, repair->count) };

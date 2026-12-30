@@ -955,6 +955,8 @@ private:
     void dispatch_bsd_lseek(Cpu& cpu);
     void dispatch_bsd_readlink(Cpu& cpu, const std::string& path);
     bool try_lane_filesystem(Cpu& cpu, std::uint32_t number);
+    bool try_lane_file_read(Cpu& cpu, std::uint32_t fd, bool positioned);
+    void dispatch_bsd_getdirentries(Cpu& cpu, bool extended_entries);
     bool try_lane_getattrlist(Cpu& cpu);
     void dispatch_bsd_statfs_locked(Cpu& cpu, std::uint32_t number,
         const std::string& path, bool virtual_path);
@@ -974,7 +976,7 @@ private:
     [[nodiscard]] bool dispatch_bsd_filesystem_locking(
         Cpu& cpu, std::uint32_t number);
     [[nodiscard]] bool dispatch_bsd_record_locking(
-        Cpu& cpu, std::uint32_t command);
+        Cpu& cpu, std::uint32_t command, bool thread_only = false);
     void release_record_locks_for_descriptor(std::uint32_t fd);
     [[nodiscard]] bool dispatch_bsd_filesystem_persistence(
         Cpu& cpu, std::uint32_t number);
@@ -1017,6 +1019,7 @@ private:
     bool reject_guarded_descriptor(Cpu& cpu, std::uint32_t fd, std::uint32_t flags);
     struct LaneSysctl {
         std::array<std::uint32_t, 4> mib { };
+        std::string_view oid_name;
         std::uint32_t mib_count { };
         std::uint32_t size { };
     };

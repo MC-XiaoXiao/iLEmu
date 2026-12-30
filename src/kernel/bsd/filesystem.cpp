@@ -506,6 +506,89 @@ void CompatibilityKernel::dispatch_bsd_statfs_locked(
         bsd_error(cpu, bsd_support::bad_address);
 }
 
+void CompatibilityKernel::dispatch_bsd_getdirentries(Cpu& cpu, bool extended_entries)
+{
+    const auto& registers = cpu.registers();
+    auto fd = registers[0];
+    if (const auto duplicate = duplicated_descriptors_.find(fd);
+        duplicate != duplicated_descriptors_.end()) {
+        fd = duplicate->second;
+    }
+    const auto descriptor = file_descriptors_.find(fd);
+    if (descriptor == file_descriptors_.end()) {
+        bsd_error(cpu, bsd_support::bad_file_descriptor);
+        return;
+    }
+    std::error_code directory_error;
+    if (!std::filesystem::is_directory(
+            descriptor->second, directory_error)) {
+        bsd_error(cpu, 20); // ENOTDIR
+        return;
+    }
+    std::uint32_t enumeration_error = 0;
+    const auto* cached = cached_directory_entries(descriptor->second, enumeration_error);
+    if (!cached) {
+        bsd_error(cpu, enumeration_error);
+        return;
+    }
+    const auto& entries = *cached;
+    auto& cursor = file_offsets_[fd];
+    const auto cursor_lock = cursor.lock();
+    auto entry_index = static_cast<std::size_t>(cursor);
+    if (entry_index > entries.size())
+        entry_index = entries.size();
+    const auto initial_index = entry_index;
+    std::vector<std::byte> bytes;
+    bytes.reserve(registers[2]);
+    const auto put16 = [&](std::size_t offset, std::uint16_t value) {
+        bytes[offset] = static_cast<std::byte>(value & 0xffU);
+        bytes[offset + 1] = static_cast<std::byte>(value >> 8U);
+    };
+    const auto put32 = [&](std::size_t offset, std::uint32_t value) {
+        for (std::size_t byte = 0; byte < 4; ++byte) {
+            bytes[offset + byte] =
+                static_cast<std::byte>(value >> (byte * 8U));
+        }
+    };
+    while (entry_index < entries.size()) {
+        const auto& entry = entries[entry_index];
+        if (extended_entries) {
+            if (!hfs::append_directory_entry64(bytes, registers[2],
+                    entry.name, entry.catalog_id, entry_index + 1U, entry.type))
+                break;
+            ++entry_index;
+            continue;
+        }
+        const auto record_size = static_cast<std::uint16_t>(
+            (8U + entry.name.size() + 1U + 3U) & ~3U);
+        if (record_size > registers[2] - bytes.size())
+            break;
+        const auto start = bytes.size();
+        bytes.resize(start + record_size);
+        put32(start, entry.catalog_id);
+        put16(start + 4, record_size);
+        bytes[start + 6] = static_cast<std::byte>(entry.type);
+        bytes[start + 7] = static_cast<std::byte>(entry.name.size());
+        for (std::size_t byte = 0; byte < entry.name.size(); ++byte) {
+            bytes[start + 8 + byte] =
+                static_cast<std::byte>(entry.name[byte]);
+        }
+        ++entry_index;
+    }
+    const auto position_written =
+        registers[3] == 0 ||
+        (extended_entries ? memory_.write64(registers[3],
+                                static_cast<std::uint64_t>(entry_index))
+                          : memory_.write32(registers[3],
+                                static_cast<std::uint32_t>(initial_index)));
+    if (!memory_.copy_to_user(registers[1], bytes) || !position_written) {
+        bsd_error(cpu, bsd_support::bad_address);
+        return;
+    }
+    cursor = entry_index;
+    bsd_success(cpu, static_cast<std::uint32_t>(bytes.size()));
+}
+
 bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
 {
     // Shared publication can finish before this task updates its descriptor paths.
@@ -552,47 +635,67 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
             return false;
         return open_vnode_locked(cpu, std::move(host), r[1], true);
     }
+    const std::shared_lock lock { shared_state_->filesystem_mutex, std::try_to_lock };
+    if (!lock || busy())
+        return false;
     if (number == 6U) {
-        const std::unique_lock lock { shared_state_->filesystem_mutex };
-        if (busy())
-            return false;
         const auto fd = r[0];
-        const auto file = regular_file_open_descriptions_.find(fd);
-        std::error_code directory_error;
-        const bool read_only_directory = file != regular_file_open_descriptions_.end() &&
-            !file->second->is_regular_file() && file_descriptors_.contains(fd) &&
-            std::filesystem::is_directory(file_descriptors_.at(fd), directory_error) &&
-            !directory_error && file_status_flags_.contains(fd) &&
-            (static_cast<std::uint32_t>(file_status_flags_.at(fd)) &
-                darwin::open_flag::access_mode) ==
-                darwin::open_flag::read_only;
-        if (file == regular_file_open_descriptions_.end() || !file_descriptors_.contains(fd) ||
-            file->second.use_count() != 1 ||
-            (!file->second->is_regular_file() && !read_only_directory) ||
-            file->second->written() ||
-            descriptor_guards_.contains(fd) || duplicated_descriptors_.contains(fd) ||
-            virtual_descriptors_.contains(fd) || virtual_block_descriptors_.contains(fd) ||
-            host_sockets_.contains(fd) || socket_pair_endpoints_.contains(fd) ||
-            unix_listener_states_.contains(fd) || virtual_udp_sockets_.contains(fd) ||
-            isolated_stream_sockets_.contains(fd) || kqueues_.contains(fd) || fsevent_descriptors_.contains(fd) ||
-            shared_state_->advisory_file_locks->has_locks_for_close(*file->second, process_.pid))
+        if (descriptor_guards_.contains(fd) || duplicated_descriptors_.contains(fd) ||
+            virtual_block_descriptors_.contains(fd) || fsevent_descriptors_.contains(fd) ||
+            socket_options_.contains(fd) || host_sockets_.contains(fd))
             return false;
-        for (const auto& [queue, registrations] : kqueues_) {
-            if (std::ranges::any_of(registrations, [fd](const auto& event) {
-                    return event.ident == fd && (event.filter == darwin::kqueue::filter_read ||
-                        event.filter == darwin::kqueue::filter_write || event.filter == darwin::kqueue::filter_vnode);
-                }))
+        if (const auto device = virtual_descriptors_.find(fd); device != virtual_descriptors_.end()) {
+            const auto& kind = device->second;
+            if (kind != bsd::null_device::descriptor_kind && kind != "console" &&
+                kind != "random" && kind != "resolver-config" && kind != "kqueue")
                 return false;
+        } else {
+            const auto file = regular_file_open_descriptions_.find(fd);
+            if (file == regular_file_open_descriptions_.end() || !file_descriptors_.contains(fd) ||
+                file->second->posix_shared_memory || file->second->posix_semaphore)
+                return false;
+            // Only task-local owners can update close_owner without racing
+            // a close in another process. A local dup pins the fileglob.
+            const auto owners = file->second.use_count();
+            if (owners != 1 && owners != std::ranges::count_if(regular_file_open_descriptions_,
+                    [&](const auto& slot) { return slot.second == file->second; }))
+                return false;
+            if ((owners == 1 && file->second->written()) ||
+                shared_state_->advisory_file_locks->has_locks_for_close(*file->second, process_.pid))
+                return false;
+            if (!file->second->is_regular_file()) {
+                std::error_code error;
+                if (!std::filesystem::is_directory(file_descriptors_.at(fd), error))
+                    return false;
+            }
         }
-        if (!release_file_descriptor(fd))
-            return false;
-        bsd_success(cpu, 0);
+        // The ordinary release detaches fd knotes and publishes poll generations.
+        if (release_file_descriptor(fd))
+            bsd_success(cpu, 0);
+        else
+            bsd_error(cpu, bsd_support::bad_file_descriptor);
         return true;
     }
-
-    const std::shared_lock lock { shared_state_->filesystem_mutex };
-    if (busy())
-        return false;
+    if (number == darwin::syscall::read || number == 153U || number == 344U) {
+        const auto duplicate = duplicated_descriptors_.find(r[0]);
+        const auto fd = duplicate == duplicated_descriptors_.end() ? r[0] : duplicate->second;
+        const auto file = regular_file_open_descriptions_.find(fd);
+        if (file == regular_file_open_descriptions_.end() || !file_descriptors_.contains(fd) ||
+            file->second->posix_shared_memory || descriptor_guards_.contains(r[0]) ||
+            descriptor_guards_.contains(fd) || virtual_block_descriptors_.contains(fd) ||
+            virtual_descriptors_.contains(fd) || fsevent_descriptors_.contains(fd) ||
+            socket_options_.contains(fd) || !file_offsets_.contains(fd) ||
+            r[2] > 65536U || (r[2] && !memory_.writable_private_data_range(r[1], r[2])))
+            return false;
+        if (number != 344U)
+            return file->second->is_regular_file() && try_lane_file_read(cpu, fd, number == 153U);
+        // /dev enumeration consults device providers.
+        if ((r[3] && !memory_.writable_private_data_range(r[3], 8U)) ||
+            file_descriptors_.at(fd) == rootfs_ / "dev")
+            return false;
+        dispatch_bsd_getdirentries(cpu, true);
+        return true;
+    }
     if (number == 220U)
         return try_lane_getattrlist(cpu);
     if (number == 157U || number == 345U) { // statfs / statfs64
@@ -644,9 +747,23 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
             dispatch_bsd_lseek(cpu);
             return true;
         }
+        if (r[1] != darwin::fcntl_command::get_path) {
+            // The record-lock handler must not lazily open a vnode under
+            // filesystem_mutex. A contended blocking request retries serially.
+            const auto file = regular_file_open_descriptions_.find(fd);
+            const bool query = r[1] == darwin::fcntl_command::get_record_lock ||
+                r[1] == darwin::fcntl_command::get_ofd_lock;
+            constexpr auto size = darwin::record_lock::size;
+            if (file == regular_file_open_descriptions_.end() || !file->second->is_regular_file() ||
+                file->second->posix_shared_memory || !memory_.private_anonymous_range(r[2], size) ||
+                !memory_.accessible(r[2], size, MemoryPermission::Read) ||
+                (query && !memory_.writable_private_data_range(r[2], size)))
+                return false;
+            return dispatch_bsd_record_locking(cpu, r[1], true);
+        }
         // F_GETPATH needs only the pinned lexical path, including directories.
         const auto length = path->second.native().size();
-        if (r[1] != darwin::fcntl_command::get_path || length > 4094U)
+        if (length > 4094U)
             return false;
         const auto capacity = static_cast<std::uint32_t>(length + 2U);
         if (!memory_.writable_private_data_range(r[2], capacity))
@@ -2066,86 +2183,9 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         return;
     }
     case 196: // getdirentries
-    case 344: { // getdirentries64
-        auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end()) {
-            fd = duplicate->second;
-        }
-        const auto descriptor = file_descriptors_.find(fd);
-        if (descriptor == file_descriptors_.end()) {
-            bsd_error(cpu, bsd_support::bad_file_descriptor);
-            return;
-        }
-        std::error_code directory_error;
-        if (!std::filesystem::is_directory(
-                descriptor->second, directory_error)) {
-            bsd_error(cpu, 20); // ENOTDIR
-            return;
-        }
-        std::uint32_t enumeration_error = 0;
-        const auto* cached = cached_directory_entries(descriptor->second, enumeration_error);
-        if (!cached) {
-            bsd_error(cpu, enumeration_error);
-            return;
-        }
-        const auto& entries = *cached;
-        auto entry_index = static_cast<std::size_t>(file_offsets_[fd]);
-        if (entry_index > entries.size())
-            entry_index = entries.size();
-        const auto initial_index = entry_index;
-        const auto extended_entries = number == 344;
-        std::vector<std::byte> bytes;
-        bytes.reserve(registers[2]);
-        const auto put16 = [&](std::size_t offset, std::uint16_t value) {
-            bytes[offset] = static_cast<std::byte>(value & 0xffU);
-            bytes[offset + 1] = static_cast<std::byte>(value >> 8U);
-        };
-        const auto put32 = [&](std::size_t offset, std::uint32_t value) {
-            for (std::size_t byte = 0; byte < 4; ++byte) {
-                bytes[offset + byte] =
-                    static_cast<std::byte>(value >> (byte * 8U));
-            }
-        };
-        while (entry_index < entries.size()) {
-            const auto& entry = entries[entry_index];
-            if (extended_entries) {
-                if (!hfs::append_directory_entry64(bytes, registers[2],
-                        entry.name, entry.catalog_id, entry_index + 1U, entry.type))
-                    break;
-                ++entry_index;
-                continue;
-            }
-            const auto record_size = static_cast<std::uint16_t>(
-                (8U + entry.name.size() + 1U + 3U) & ~3U);
-            if (record_size > registers[2] - bytes.size())
-                break;
-            const auto start = bytes.size();
-            bytes.resize(start + record_size);
-            put32(start, entry.catalog_id);
-            put16(start + 4, record_size);
-            bytes[start + 6] = static_cast<std::byte>(entry.type);
-            bytes[start + 7] = static_cast<std::byte>(entry.name.size());
-            for (std::size_t byte = 0; byte < entry.name.size(); ++byte) {
-                bytes[start + 8 + byte] =
-                    static_cast<std::byte>(entry.name[byte]);
-            }
-            ++entry_index;
-        }
-        const auto position_written =
-            registers[3] == 0 ||
-            (extended_entries ? memory_.write64(registers[3],
-                                    static_cast<std::uint64_t>(entry_index))
-                              : memory_.write32(registers[3],
-                                    static_cast<std::uint32_t>(initial_index)));
-        if (!memory_.copy_to_user(registers[1], bytes) || !position_written) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        file_offsets_[fd] = entry_index;
-        bsd_success(cpu, static_cast<std::uint32_t>(bytes.size()));
+    case 344: // getdirentries64
+        dispatch_bsd_getdirentries(cpu, number == 344);
         return;
-    }
     case 199:
         dispatch_bsd_lseek(cpu);
         return;

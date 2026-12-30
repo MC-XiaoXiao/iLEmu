@@ -450,7 +450,7 @@ std::optional<Rights::SynchronousReply> Rights::try_synchronous_locked(
     const auto size = inserting ? 52U : 40U;
     const auto capacity = mach_ipc::rpc_reply_size(state, registers, inserting ? 36U : 40U);
     const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
-        process, registers, bits, reply_name, size, capacity, inserting, bytes);
+        process, registers, bits, reply_name, size, capacity, inserting, bytes, !captured.empty());
     if (!destination)
         return std::nullopt;
     const auto task = state.task_port_pids.at(destination->task_object);
@@ -486,7 +486,7 @@ std::optional<Rights::SynchronousReply> Rights::try_synchronous_locked(
     if (resolve_name_with_right(state, process.pid, reply_name,
             xnu::ipc::Right::Receive) == reply_object &&
         state.mach_port_objects.contains(reply_object) &&
-        queue != state.mach_queues.end() && queue->second.empty() &&
+        (queue == state.mach_queues.end() || queue->second.empty()) &&
         memory.accessible(receive_address, capacity, MemoryPermission::Write)) {
         std::optional<std::uint32_t> result_name { 0U };
         if (complex) {

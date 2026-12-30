@@ -1430,18 +1430,18 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
                                    : darwin::error::no_entry);
                 return;
             }
-            const auto name_bytes =
-                memory_.read_bytes(registers[4], registers[5]);
-            if (!name_bytes) {
-                bsd_error(cpu, bsd_support::bad_address);
-                return;
-            }
-            std::string_view name { reinterpret_cast<const char*>(
-                                        name_bytes->data()),
-                name_bytes->size() };
-            if (const auto terminator = name.find('\0');
-                terminator != std::string_view::npos) {
-                name = name.substr(0, terminator);
+            std::optional<std::vector<std::byte>> name_bytes;
+            std::string_view name;
+            if (lane_sysctl) {
+                name = lane_sysctl->oid_name;
+            } else {
+                name_bytes = memory_.read_bytes(registers[4], registers[5]);
+                if (!name_bytes) {
+                    bsd_error(cpu, bsd_support::bad_address);
+                    return;
+                }
+                name = { reinterpret_cast<const char*>(name_bytes->data()), name_bytes->size() };
+                name = name.substr(0, name.find('\0'));
             }
             const auto identifier = darwin::sysctl::resolve_name(name);
             if (!identifier) {

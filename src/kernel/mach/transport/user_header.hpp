@@ -9,6 +9,8 @@
 
 namespace ilemu::mach_transport {
 
+inline constexpr std::uint32_t option_send_no_importance = 0x0004'0000U;
+
 // Only kernel copyin may supply CIRCULAR/RAISEIMP. Never edit user storage:
 // send failures before copyin leave it intact; timeout pseudo-copyout writes
 // back the normalized, ownership-adjusted kernel message separately.

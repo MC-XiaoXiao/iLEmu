@@ -984,19 +984,20 @@ private:
             detach_page_map_locked();
     }
     void ensure_jit_page_tables_locked();
-    enum class JitPageRefresh { All, Write };
+    enum class JitPageRefresh { All, Write, RevokeWrite };
     [[nodiscard]] bool allows_direct_write_locked(std::uint32_t base,
         const Page* page, std::uint8_t permissions, std::uint8_t translation,
         bool observes_native_mirror) const;
     void refresh_jit_page_locked(std::uint32_t address,
-        JitPageRefresh refresh = JitPageRefresh::All)
+        JitPageRefresh refresh = JitPageRefresh::All, const Page* page = nullptr)
     {
         if (!parallel_state_ && exclusive_write_tracked_pages_.empty() &&
             !jit_instruction_page_table_ && !jit_read_page_table_ && !jit_write_page_table_)
             return;
-        refresh_jit_page_tables_locked(address, refresh);
+        refresh_jit_page_tables_locked(address, refresh, page);
     }
-    void refresh_jit_page_tables_locked(std::uint32_t address, JitPageRefresh refresh);
+    void refresh_jit_page_tables_locked(std::uint32_t address, JitPageRefresh refresh,
+        const Page* page);
     void refresh_resident_jit_pages_locked(std::uint32_t first, std::uint64_t end);
     void refresh_jit_page_range_locked(
         std::uint32_t address, std::uint64_t end);

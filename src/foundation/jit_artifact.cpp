@@ -2641,26 +2641,34 @@ JitArtifactStore::~JitArtifactStore()
 #endif
 }
 
-void JitArtifactStore::note_artifact_pc_locked(std::uint32_t pc) const noexcept
+void JitArtifactStore::note_artifact_pc_locked(
+    std::uint32_t pc, const JitArtifactData* data) const noexcept
 {
-    const auto index = pc_index(pc);
-    auto& word = artifact_pcs_[index / 64U];
-    const auto bits = word.load(std::memory_order_relaxed);
-    const auto bit = std::uint64_t { 1 } << (index % 64U);
-    if (!(bits & bit))
-        word.store(bits | bit, std::memory_order_release);
+    // An immutable startup pack bypasses the filters for the store lifetime.
+    if (has_native_pack_records_)
+        return;
+    // All publishers hold mutex_, so setting a new bit needs no atomic RMW.
+    const auto mark = [](auto& words, std::uint32_t index) {
+        auto& word = words[index / 64U];
+        const auto bits = word.load(std::memory_order_relaxed);
+        const auto bit = std::uint64_t { 1 } << (index % 64U);
+        if (!(bits & bit))
+            word.store(bits | bit, std::memory_order_release);
+    };
+    mark(artifact_pcs_, pc_index(pc));
+    if (data && data->native_template)
+        mark(native_regions_, pc >> 20U);
+    if (!data || !data->native_only())
+        mark(portable_regions_, pc >> 20U);
 }
 
-bool JitArtifactStore::has_external_native_records() const noexcept
-{
-    // The pack's startup index is immutable. An open writer alone cannot
-    // supply a template, but a retained session can gain entries on eviction.
 #if defined(__ANDROID__)
-    if (native_session_pool_ && native_session_pool_->available())
-        return true;
-#endif
-    return has_native_pack_records_;
+bool JitArtifactStore::has_native_session_records() const noexcept
+{
+    // Session availability can change on eviction and reclamation.
+    return native_session_pool_ && native_session_pool_->available();
 }
+#endif
 
 JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
     JitArtifactRetention retention, bool allow_disk_payload) const
@@ -3587,7 +3595,7 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::insert_absent_locked(
     const bool retention_checked = retention == JitArtifactRetention::BootWorkingSet ||
         (native_only && (disk_artifacts_.empty() || !disk_artifacts_.contains(resident_key)) &&
             (pending_writebacks_.empty() || !pending_writebacks_.contains(resident_key)));
-    note_artifact_pc_locked(key.guest_pc);
+    note_artifact_pc_locked(key.guest_pc, &artifact->data);
     auto* iterator = artifacts_.insert_absent(resident_key,
         ArtifactRecord { std::move(artifact), loaded_from_disk, startup_prefetched, false,
             boot_working_set, retention_checked, false, false, resident_bytes, benefit_generation,
@@ -3628,7 +3636,7 @@ bool JitArtifactStore::enqueue_absent_writeback_locked(
         writeback_order_.erase(queue_position);
         throw;
     }
-    note_artifact_pc_locked(artifact->key.guest_pc);
+    note_artifact_pc_locked(artifact->key.guest_pc, &artifact->data);
     if (pending_writebacks_.size() == 1U)
         has_pending_writebacks_.store(true, std::memory_order_release);
     pending_writeback_bytes_ += serialized_bytes;
@@ -3694,18 +3702,6 @@ std::shared_ptr<const BlockArtifact> JitArtifactStore::publish(
         }
         auto artifact = std::make_shared<const BlockArtifact>(
             std::move(key), std::move(data));
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__ANDROID__)
-        // Publish before making a fallback template visible to shard readers.
-        // All publishers hold mutex_, so setting a new bit needs no atomic RMW.
-        if (artifact->data.native_template && !has_persistent_native_cache()) {
-            const auto region = artifact->key.guest_pc >> 20U;
-            auto& word = native_regions_[region / 64U];
-            const auto bits = word.load(std::memory_order_relaxed);
-            const auto bit = std::uint64_t { 1 } << (region % 64U);
-            if (!(bits & bit))
-                word.store(bits | bit, std::memory_order_release);
-        }
-#endif
         const ResidentKey published_key { &artifact->key, resident_key.hash() };
         const auto disk = disk_artifacts_.empty()
                               ? disk_artifacts_.end()

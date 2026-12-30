@@ -68,6 +68,9 @@ public:
 };
 
 class RunnerSession final : public NativeMemorySession {
+    static constexpr std::size_t canonical_cluster_pages = 8;
+    static_assert(canonical_cluster_pages <= native_max_canonical_range);
+
     struct Extent : NativeMemoryLease::ImmutableExtent {
         bool stale = false;
         std::uint64_t end() const { return std::uint64_t { base } + size; }
@@ -110,7 +113,7 @@ public:
         // local until RUN so cancellation cannot leave a phantom mapping.
         struct Range {
             NativeMemoryLease* memory;
-            std::array<NativeMemoryLease::CanonicalPage, ILEMU_A32_MAX_CANONICAL_RANGE> pages;
+            std::array<NativeMemoryLease::CanonicalPage, canonical_cluster_pages> pages;
         };
         std::optional<Range> range;
     };
@@ -273,11 +276,9 @@ public:
         released_since_trim_ = 0;
         canonical_observer_stamp_.reset();
         hot_page_count_ = 0;
-        recent_canonical_.fill(0);
         allocations_.fill({});
         last_private_store_ = 0;
         consecutive_private_stores_ = 0;
-        range_window_ = 4;
         has_mapped_data_alias_ = false;
         blocked_low_pages_mask_ = 0;
         exclusive_hints_.clear();
@@ -402,7 +403,8 @@ public:
             !shared_next_ && !discard_untracked_ && !untracked_shared_pages_ &&
             (shared_pages_.empty() ? !tracked_generation_ :
                 (stamps.tracked && stamps.tracked == tracked_generation_)) &&
-            !hot_page_count_ && released_since_trim_ < 32 && read_shadows_.empty() &&
+            (!hot_page_count_ || canonical_pages_.size() == canonical_page_limit) &&
+            released_since_trim_ < 32 && read_shadows_.empty() &&
             dirty_pages_.capacity() >= pages_.size() &&
             (!has_mapped_data_alias_ || alias_writers_.capacity() >= pages_.size()))
             return StopReason::None;
@@ -913,14 +915,15 @@ public:
         // otherwise request immediately after MAP. Journal it either way.
         const bool grant_write = access == NativeAccess::Write &&
             result.page->permissions == (ILEMU_A32_READ | ILEMU_A32_WRITE);
-        // Hints carry no backing or permissions. Take a fresh offer under
-        // this lease before mapping the page that actually faulted.
+        // A store miss proves demand. Reserve a quarter of the slots for
+        // written mirrors and exclusive retries. Only a fresh lease offer
+        // can authorize the mapping.
         if (grant_write && result.page->private_write_safe && !alias &&
             !result.page->shared_storage && base >= low_address_limit &&
-            runner.supports_canonical_pages() && canonical_pages_.size() < canonical_page_limit) {
-            const bool direct = prefer_direct_mapping(base);
+            runner.supports_canonical_pages() &&
+            canonical_pages_.size() + hot_page_count_ < direct_page_limit) {
             if (try_anonymous_range(memory, base, repair) ||
-                (direct && promote_canonical_page(memory, base, Promotion::Initial))) {
+                promote_canonical_page(memory, base, Promotion::Initial, repair)) {
                 // An immediately rejected offer rebuilds an armed mirror.
                 // It still needs the normal first-write / STREX handling.
                 return { {}, repair && repair->command.operation ? pages_.end() : pages_.find(base) };
@@ -933,7 +936,7 @@ public:
         const bool data = access == NativeAccess::Read &&
             ((permissions == ILEMU_A32_READ &&
                  (!result.page->shared_storage || result.page->external_write_token)) ||
-                permissions == (ILEMU_A32_READ | ILEMU_A32_TRACKED_WRITE_GUARD));
+                access_mode.guarded());
         if ((code || data) && base >= low_address_limit && !alias &&
             try_read_ahead(memory, base, *result.page, permissions, repair))
             return {};
@@ -1387,9 +1390,8 @@ public:
 private:
     static constexpr auto canonical_page_limit = native_canonical_arena_count * ILEMU_A32_CANONICAL_SLOTS;
     static constexpr auto direct_page_limit = (canonical_page_limit * 3) / 4;
-    // A second publication justifies retiring the duplicate mirror image.
-    // The bounded promotion queue still limits work per refresh.
-    static constexpr std::uint8_t required_writebacks = 2;
+    // Read-first mirrors become candidates on their first published store.
+    static constexpr std::uint8_t required_writebacks = 1;
 
     // Index file snapshots by their physical identity as well. Keep them
     // after writable aliases of the same backing, out of alias promotion.
@@ -1604,7 +1606,6 @@ private:
             for (; i < end; ++i) {
                 const auto base = revoked[i];
                 canonical_pages_.erase(base);
-                recent_canonical(base) = base;
                 if (rebuild)
                     rebuild_canonical_mirror(memory, base);
             }
@@ -1980,25 +1981,6 @@ private:
         acknowledge_page(base);
     }
 
-    std::uint32_t& recent_canonical(std::uint32_t base)
-    {
-        return recent_canonical_[(base / ILEMU_A32_PAGE_SIZE) % recent_canonical_.size()];
-    }
-
-    bool prefer_direct_mapping(std::uint32_t base)
-    {
-        // Keep a quarter of the slots for repeated writebacks and recycled mappings.
-        // Outside known allocation boundaries, admit only the faulting page.
-        consecutive_private_stores_ = last_private_store_ + native_page_size == base
-            ? consecutive_private_stores_ + 1 : 1;
-        if (consecutive_private_stores_ == 1)
-            range_window_ = 4;
-        last_private_store_ = base;
-        return recent_canonical(base) == base ||
-            ((active_carriers > 1 || consecutive_private_stores_ >= 8) &&
-                canonical_pages_.size() + hot_page_count_ < direct_page_limit);
-    }
-
     bool try_read_ahead(NativeMemoryLease& memory, std::uint32_t base,
         NativePage& demand, unsigned armed, FaultRepair* repair)
     {
@@ -2057,9 +2039,9 @@ private:
         unmap_preserved_for_probe(base, static_cast<std::uint32_t>(bytes.size()));
         // One outstanding fault per lease. No mirror is installed until the
         // retry checkpoint passes. Cancellation just discards the command.
-        if (repair && runner.supports_range_repair() && (code || armed == ILEMU_A32_READ ||
-                (armed == (ILEMU_A32_READ | ILEMU_A32_TRACKED_WRITE_GUARD) &&
-                    runner.supports_tracked_read_repair()))) {
+        if (repair && runner.supports_range_repair() &&
+            (armed != (ILEMU_A32_READ | ILEMU_A32_TRACKED_WRITE_GUARD) ||
+                runner.supports_tracked_read_repair())) {
             repair->mapping.emplace(std::move(demand));
             repair->command = { ILEMU_A32_REPAIR_MAP_RANGE, base, armed, bytes };
             repair->command.count = static_cast<std::uint32_t>(count);
@@ -2080,36 +2062,37 @@ private:
 
     bool try_anonymous_range(NativeMemoryLease& memory, std::uint32_t base, FaultRepair* repair)
     {
-        if (!runner.supports_canonical_ranges() ||
-            canonical_pages_.size() + hot_page_count_ >= direct_page_limit)
+        if (!runner.supports_canonical_ranges())
             return false;
+        consecutive_private_stores_ = last_private_store_ + native_page_size == base
+            ? consecutive_private_stores_ + 1 : 1;
+        last_private_store_ = base;
         const auto extent = std::ranges::find_if(allocations_, [base](const auto& allocation) {
             return allocation.base <= base && base < allocation.end;
         });
-        if (extent == allocations_.end())
-            return false;
-        constexpr auto max_pages = ILEMU_A32_MAX_CANONICAL_RANGE;
-        // Admit small allocations on the first store. For large sparse
-        // regions require three consecutive stores within this allocation.
-        const bool bounded = extent->end - extent->base <= max_pages * native_page_size;
-        if (!bounded && (consecutive_private_stores_ < 3 ||
-                         base - extent->base < 2 * native_page_size))
-            return false;
-        const auto window = consecutive_private_stores_ > 1 && base != extent->base
-            ? range_window_ : 4U;
-        const auto limit = std::min<std::uint64_t>(extent->end, extent_free_end(base));
+        // Without allocation history (e.g. the initial stack), migrate only
+        // resident neighbors. Require a stream before prefaulting sparse holes.
+        const bool known = extent != allocations_.end();
+        const bool prefault = known &&
+            (extent->end - extent->base <= native_max_canonical_range * native_page_size ||
+                (consecutive_private_stores_ >= 3 && base - extent->base >= 2 * native_page_size));
+        const auto window = consecutive_private_stores_ > 1 ? canonical_cluster_pages : 4U;
+        auto limit = extent_free_end(base);
+        if (known && extent->end < limit)
+            limit = static_cast<std::uint32_t>(extent->end);
         const auto count = std::min<std::size_t>({ window, (limit - base) / native_page_size,
             direct_page_limit - canonical_pages_.size() - hot_page_count_ });
         std::size_t available = 1;
         while (available < count) {
             const auto next = static_cast<std::uint32_t>(base + available * native_page_size);
-            if (pages_.contains(next) || has_canonical_page(next))
+            if (pages_.contains(next) || has_canonical_page(next) ||
+                (!prefault && !memory.refresh_page_state(next)))
                 break;
             ++available;
         }
         if (available < 2)
             return false;
-        std::array<NativeMemoryLease::CanonicalPage, ILEMU_A32_MAX_CANONICAL_RANGE> offer {};
+        std::array<NativeMemoryLease::CanonicalPage, canonical_cluster_pages> offer {};
         const auto length = memory.offer_anonymous_range(base, std::span(offer).first(available));
         if (!length)
             return false;
@@ -2124,14 +2107,8 @@ private:
                 throw std::logic_error("invalid native canonical range offer");
         }
         unmap_preserved_for_probe(base, static_cast<std::uint32_t>(length * native_page_size));
-        if (repair && runner.supports_canonical_run()) {
-            repair->command = { ILEMU_A32_RUN_AFTER_CANONICAL, base, 0, {}, false,
-                offer.front().descriptor, offer.front().offset, static_cast<std::uint32_t>(length) };
-            auto& pending = repair->range.emplace();
-            pending.memory = &memory;
-            std::ranges::move(std::span(offer).first(length), pending.pages.begin());
+        if (stage_canonical_run(memory, repair, std::span(offer).first(length)))
             return true;
-        }
         install_range(std::span(offer).first(length));
         const auto& first = canonical_pages_.at(base);
         try {
@@ -2142,6 +2119,20 @@ private:
             return true;
         }
         acknowledge_range(base, length);
+        return true;
+    }
+
+    bool stage_canonical_run(NativeMemoryLease& memory, FaultRepair* repair,
+        std::span<NativeMemoryLease::CanonicalPage> offer)
+    {
+        if (!repair || !runner.supports_canonical_run())
+            return false;
+        const auto& first = offer.front();
+        repair->command = { ILEMU_A32_RUN_AFTER_CANONICAL, first.base, 0, {}, false,
+            first.descriptor, first.offset, static_cast<std::uint32_t>(offer.size()) };
+        auto& pending = repair->range.emplace();
+        pending.memory = &memory;
+        std::ranges::move(offer, pending.pages.begin());
         return true;
     }
 
@@ -2160,7 +2151,6 @@ private:
 
     void acknowledge_range(std::uint32_t base, std::size_t length)
     {
-        range_window_ = std::min<std::size_t>(native_max_canonical_range, length * 2);
         // Stores within this writable run no longer fault. Continue at its end.
         last_private_store_ = static_cast<std::uint32_t>(base + (length - 1) * native_page_size);
         for (std::size_t i = 0; i < length; ++i)
@@ -2170,7 +2160,7 @@ private:
     enum class Promotion { Hot, Initial, Exclusive };
 
     bool promote_canonical_page(NativeMemoryLease& memory, std::uint32_t base,
-        Promotion cause = Promotion::Hot)
+        Promotion cause = Promotion::Hot, FaultRepair* repair = nullptr)
     {
         const bool initial = cause == Promotion::Initial;
         // Initial promotion follows a lookup that already proved a gap.
@@ -2184,6 +2174,8 @@ private:
         if (!mapping || !mapping->pin || !mapping->storage || mapping->base != base)
             return false;
         unmap_preserved_for_probe(base, native_page_size);
+        if (initial && mapping->permitted && stage_canonical_run(memory, repair, { &*mapping, 1 }))
+            return true;
         // Pin before sending. Ambiguous replies retire the runner before
         // session destruction releases any borrowed physical storage.
         auto& pending = canonical_pages_.insert(std::move(*mapping));
@@ -2726,15 +2718,11 @@ private:
     bool discard_untracked_ = false;
     std::size_t released_since_trim_ = 0;
     std::optional<NativeMemoryLease::CanonicalObserverStamp> canonical_observer_stamp_;
-    // Direct-mapped history. A collision only delays promotion until the
-    // normal writeback threshold. Zero cannot name an eligible page.
-    std::array<std::uint32_t, 128> recent_canonical_ {};
     struct Allocation { std::uint32_t base; std::uint64_t end; };
     std::array<Allocation, 64> allocations_ {};
     std::size_t next_allocation_ = 0;
     std::uint32_t last_private_store_ = 0;
     unsigned consecutive_private_stores_ = 0;
-    std::size_t range_window_ = 4;
     // Drain at most two candidates per turn. A full queue defers new candidates.
     std::array<std::uint32_t, 512> hot_pages_;
     std::size_t hot_page_count_ = 0;

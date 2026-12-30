@@ -756,7 +756,7 @@ void AddressSpace::release_exclusive_write_tracking_locked(
                 // This branch needs no successor iterator: finding it would
                 // walk unused buckets in a sparse table after the last marker.
                 exclusive_write_tracked_pages_.erase(first);
-                refresh_jit_page_locked(first, JitPageRefresh::Write);
+                refresh_jit_page_locked(first, JitPageRefresh::Write, written_page);
                 if (exclusive_write_tracked_pages_.empty()) {
                     clear_exclusive_write_backings_locked();
                     exclusive_write_tracking_active_.store(
@@ -791,7 +791,7 @@ void AddressSpace::release_exclusive_write_tracking_locked(
             continue;
         }
         marker = exclusive_write_tracked_pages_.erase(marker);
-        refresh_jit_page_locked(page_address, JitPageRefresh::Write);
+        refresh_jit_page_locked(page_address, JitPageRefresh::Write, marker_page);
     }
     if (exclusive_write_tracked_pages_.empty()) {
         clear_exclusive_write_backings_locked();
@@ -2838,8 +2838,8 @@ void AddressSpace::detach_page_map_locked()
 
 void AddressSpace::refresh_resident_jit_pages_locked(std::uint32_t first, std::uint64_t end)
 {
-    visit_pages_locked(first, end, [this](std::uint32_t base, const Page&) {
-        refresh_jit_page_locked(base);
+    visit_pages_locked(first, end, [this](std::uint32_t base, const Page& page) {
+        refresh_jit_page_locked(base, JitPageRefresh::All, &page);
     });
 }
 
@@ -2859,34 +2859,24 @@ void AddressSpace::ensure_jit_page_tables_locked()
 }
 
 void AddressSpace::refresh_jit_page_tables_locked(std::uint32_t address,
-    JitPageRefresh refresh)
+    JitPageRefresh refresh, const Page* page)
 {
     // Removing a reservation guard restores only write eligibility. Its old
     // native write views were revoked on entry, and existing read views still
     // name the same backing; keep them until a mapping/content change.
     if (refresh == JitPageRefresh::All && parallel_state_)
         invalidate_parallel_page_locked(address);
+    const auto base = page_base(address);
+    const auto index = base / page_size;
     // Mapping publication and COW may replace the backing of a guarded page.
     // Record the new identity before exposing any updated JIT pointers.
     if (refresh == JitPageRefresh::All && !exclusive_write_tracked_pages_.empty() &&
-        exclusive_write_tracked_pages_.contains(page_base(address))) {
-        const auto* page = find_page_locked(address);
+        exclusive_write_tracked_pages_.contains(base)) {
+        if (!page)
+            page = find_page_locked(base);
         if (page != nullptr && page->shared_writable && page->backing)
             track_exclusive_backing_locked(page->backing.get());
     }
-    const auto base = page_base(address);
-    const auto index = base / page_size;
-    const auto flags = page_permission_locked(index);
-    const auto installed = (task_vm_events_ || jit_instruction_page_table_)
-        ? vm_translation_locked(index) : std::uint8_t { 7 };
-    if (refresh == JitPageRefresh::All && jit_instruction_page_table_) {
-        static std::uint8_t present;
-        const auto rights = flags & installed;
-        jit_instruction_page_table_->set_entry(index,
-            (rights & permission_bits(MemoryPermission::Execute)) ? &present : nullptr);
-    }
-    if (!jit_read_page_table_ && !jit_write_page_table_)
-        return;
     // Exclusive guards revoke only writes. Restoring one must still apply
     // every write restriction, while preserving read/execute translations.
     auto* read_table = refresh == JitPageRefresh::All ? jit_read_page_table_.get() : nullptr;
@@ -2894,7 +2884,7 @@ void AddressSpace::refresh_jit_page_tables_locked(std::uint32_t address,
     if (write_entry && *write_entry) {
         // A fork revokes writes even in dormant worker views. Unlike a
         // backing change, it leaves the read pointer and touched set valid.
-        if (refresh == JitPageRefresh::Write && parallel_state_) {
+        if (refresh != JitPageRefresh::All && parallel_state_) {
             for (auto& [slot, view] : parallel_state_->views) {
                 static_cast<void>(slot);
                 view->writes.set_entry(index, nullptr);
@@ -2907,6 +2897,20 @@ void AddressSpace::refresh_jit_page_tables_locked(std::uint32_t address,
         if (!direct_shared_jit_write_pages_.empty())
             direct_shared_jit_write_pages_.erase(base);
     }
+    // A newly private COW page cannot regain write access during fork.
+    if (refresh == JitPageRefresh::RevokeWrite)
+        return;
+    const auto flags = page_permission_locked(index);
+    const auto installed = (task_vm_events_ || (refresh == JitPageRefresh::All && jit_instruction_page_table_))
+        ? vm_translation_locked(index) : std::uint8_t { 7 };
+    if (refresh == JitPageRefresh::All && jit_instruction_page_table_) {
+        static std::uint8_t present;
+        const auto rights = flags & installed;
+        jit_instruction_page_table_->set_entry(index,
+            (rights & permission_bits(MemoryPermission::Execute)) ? &present : nullptr);
+    }
+    if (!jit_read_page_table_ && !jit_write_page_table_)
+        return;
     if (!jit_page_table_enabled_) {
         if (read_table)
             read_table->set_entry(index, nullptr);
@@ -2915,7 +2919,8 @@ void AddressSpace::refresh_jit_page_tables_locked(std::uint32_t address,
 
     constexpr auto read_required = static_cast<std::uint8_t>(
         mapped_page_flag | permission_bits(MemoryPermission::Read));
-    const auto* page = find_page_locked(base);
+    if (!page)
+        page = find_page_locked(base);
     // The table is selected only while this address space is exclusively
     // owned. Shared mappings still require their backing's synchronization.
     const auto translation = task_vm_events_ ? installed : std::uint8_t { 7 };
@@ -3406,7 +3411,7 @@ bool AddressSpace::write_integer(std::uint32_t address, T value,
         auto instruction_write =
             backing.lock_instruction_write(page.shared_writable);
         if (jit_eligibility_changed)
-            refresh_jit_page_locked(address);
+            refresh_jit_page_locked(address, JitPageRefresh::All, &page);
         store_little(backing.writable_bytes().data() + offset, value);
         mark_shared_backing_written_locked(page, offset, sizeof(T));
         mark_scalar_written_locked(address, sizeof(T), page);
@@ -3429,7 +3434,7 @@ bool AddressSpace::write_integer(std::uint32_t address, T value,
         auto instruction_write =
             backing.lock_instruction_write(page.shared_writable);
         if (jit_eligibility_changed)
-            refresh_jit_page_locked(current);
+            refresh_jit_page_locked(current, JitPageRefresh::All, &page);
         backing.writable_bytes()[current & (page_size - 1U)] =
             static_cast<std::byte>((value >> (i * 8U)) & static_cast<T>(0xffU));
         mark_shared_backing_written_locked(
@@ -3504,7 +3509,7 @@ bool AddressSpace::compare_exchange_integer(
         auto& backing = writable_backing_locked(
             address, page, &jit_eligibility_changed, true, context, /*backing_locked=*/true);
         if (jit_eligibility_changed)
-            refresh_jit_page_locked(address);
+            refresh_jit_page_locked(address, JitPageRefresh::All, &page);
         store_little(backing.writable_bytes().data() + offset, value);
         mark_shared_backing_written_locked(page, offset, sizeof(T));
         mark_scalar_written_locked(address, sizeof(T), page);
@@ -3581,7 +3586,7 @@ std::optional<T> AddressSpace::exchange_integer(std::uint32_t address, T value,
         auto& backing = writable_backing_locked(
             address, page, &jit_eligibility_changed, true, context, /*backing_locked=*/true);
         if (jit_eligibility_changed)
-            refresh_jit_page_locked(address);
+            refresh_jit_page_locked(address, JitPageRefresh::All, &page);
         store_little(backing.writable_bytes().data() + offset, value);
         mark_shared_backing_written_locked(page, offset, sizeof(T));
         mark_scalar_written_locked(address, sizeof(T), page);
@@ -4289,11 +4294,11 @@ std::unique_ptr<AddressSpace> AddressSpace::clone() const
             if (!was_cow) {
                 page.copy_on_write_possible = true;
                 if (!native)
-                    source->refresh_jit_page_locked(address, JitPageRefresh::Write);
+                    source->refresh_jit_page_locked(address, JitPageRefresh::RevokeWrite);
             }
         }
         if (native)
-            source->refresh_jit_page_locked(address);
+            source->refresh_jit_page_locked(address, JitPageRefresh::All, &page);
     };
     visit_pages_locked(0, std::uint64_t { 1 } << 32U, inherit_page);
     pages_->shared.store(true, std::memory_order_release);
