@@ -85,19 +85,21 @@ bool CompatibilityKernel::try_lane_getattrlist(Cpu& cpu)
 {
     const auto& r = cpu.registers();
     std::array<std::uint32_t, 6> list;
-    if (!memory_.writable_private_data_range(r[2], r[3]) ||
-        !memory_.private_anonymous_range(r[1], sizeof(list)) ||
-        !memory_.accessible(r[1], sizeof(list), MemoryPermission::Read) ||
-        !memory_.copy_out(r[1], std::as_writable_bytes(std::span { list })))
-        return false;
-    const hfs::AttributeRequest request { list[1], list[2], list[3], list[4], list[5] };
-    // Counting a directory walks every child. Keep that work on the I/O queue.
-    if ((list[0] & 0xffffU) != 5U || !valid_attribute_request(request, r[4]) ||
-        (request.directory & hfs::attribute::directory_entry_count))
-        return false;
     const auto path = memory_.read_resident_c_string(r[0]);
-    if (!path || path->starts_with("/dev/"))
+    if (!path || r[1] > UINT32_MAX - (sizeof(list) - 1U))
         return false;
+    // Constant attrlists may live in a resident image, outside the heap.
+    for (std::uint32_t i = 0; i < list.size(); ++i) {
+        const auto word = memory_.read_resident_u32(r[1] + 4U * i);
+        if (!word)
+            return false;
+        list[i] = *word;
+    }
+    const hfs::AttributeRequest request { list[1], list[2], list[3], list[4], list[5] };
+    if ((list[0] & 0xffffU) != 5U || !valid_attribute_request(request, r[4])) {
+        bsd_error(cpu, bsd_support::invalid_argument);
+        return true;
+    }
     const bool follow = !(r[4] & 1U);
     auto metadata = hfs_metadata_.query(resolve_guest_path(cpu, *path, follow),
         follow, false, -1, hfs::MetadataQueryFields::All, &request);
@@ -105,8 +107,14 @@ bool CompatibilityKernel::try_lane_getattrlist(Cpu& cpu)
         bsd_error(cpu, darwin::error::no_entry);
         return true;
     }
+    // A combined file/directory bitmap only needs a child walk for directories.
+    if (metadata->directory && (request.directory & hfs::attribute::directory_entry_count))
+        return false;
     const auto bytes = pack_attributes_locked(*shared_state_, hfs_volumes_, rootfs_,
         *metadata, request, r[4], r[3]);
+    if (bytes && !bytes->empty() &&
+        !memory_.writable_private_data_range(r[2], static_cast<std::uint32_t>(bytes->size())))
+        return false;
     if (!bytes)
         bsd_error(cpu, bsd_support::invalid_argument);
     else if (!memory_.copy_to_user(r[2], *bytes))

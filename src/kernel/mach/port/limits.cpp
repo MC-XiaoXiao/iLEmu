@@ -131,19 +131,20 @@ std::optional<Attributes::SynchronousReply> Attributes::try_synchronous_locked(
         return std::nullopt;
     const auto identifier = read_little_word(bytes, 20U);
     const auto flavor = read_little_word(bytes, 36U);
-    const auto capacity = mach_ipc::rpc_reply_size(state, registers,
-        identifier == id(Routine::mach_port_get_attributes)
-            ? (flavor == 2U ? 80U
-                  : flavor == 3U
-                      ? 40U + 4U * std::min(read_little_word(bytes, 40U),
-                                       (state.darwin_version >=
-                                           DarwinGeneration::Ios7)
-                                           ? 17U
-                                           : 10U)
-                      : 44U)
-            : 36U);
+    auto reply_size = 36U;
+    if (identifier == id(Routine::mach_port_get_attributes)) {
+        const auto name = read_little_word(bytes, 32U);
+        reply_size = flavor == 2U ? 80U : 44U;
+        // DNREQUESTS preserves the clamped count only for NULL and DEAD.
+        // A live port always returns a single capacity word.
+        if (flavor == 3U && (name == xnu::ipc::null_name || name == xnu::ipc::dead_name)) {
+            const auto maximum = state.darwin_version >= DarwinGeneration::Ios7 ? 17U : 10U;
+            reply_size = 40U + 4U * std::min(read_little_word(bytes, 40U), maximum);
+        }
+    }
+    const auto capacity = mach_ipc::rpc_reply_size(state, registers, reply_size);
     const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
-        process, registers, bits, reply_name, size, capacity, false, bytes);
+        process, registers, bits, reply_name, size, capacity, false, bytes, !captured.empty());
     if (!destination)
         return std::nullopt;
     state.mach_port_objects.make_send_once(destination->reply_object);
@@ -153,7 +154,7 @@ std::optional<Attributes::SynchronousReply> Attributes::try_synchronous_locked(
     const auto queue = state.mach_queues.find(destination->reply_object);
     const auto output_size = mach_ipc::rpc_reply_size(state, registers,
         24U + static_cast<std::uint32_t>(result.payload().size_bytes()));
-    if (queue != state.mach_queues.end() && queue->second.empty() &&
+    if ((queue == state.mach_queues.end() || queue->second.empty()) &&
         memory.accessible(receive_address, output_size, MemoryPermission::Write)) {
         return SynchronousReply { mach_ipc::copyout_kernel_reply_locked<21>(
             memory, state, receive_address, registers, destination->reply_object,

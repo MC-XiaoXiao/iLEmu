@@ -43,7 +43,7 @@ public:
         AddressSpace& memory, KernelSharedState& state,
         const ProcessContext& process, std::span<const std::uint32_t> registers,
         std::uint32_t bits, std::uint32_t reply_name,
-        std::uint32_t receive_address)
+        std::uint32_t receive_address, std::span<const std::byte> captured = {})
     {
         using namespace mach_support;
         constexpr auto send_receive = darwin::mach_message::option_send |
@@ -62,11 +62,11 @@ public:
             state.mach_port_set_links_by_member.contains(*reply))
             return std::nullopt;
         const auto queue = state.mach_queues.find(*reply);
-        if (queue == state.mach_queues.end() || !queue->second.empty())
+        if (queue == state.mach_queues.end() ? captured.empty() : !queue->second.empty())
             return std::nullopt;
         std::array<std::byte, 36> request;
-        const auto bytes = std::span { request }.first(registers[2]);
-        if (!memory.copy_out(registers[0], bytes))
+        const auto bytes = mach_ipc::task_rpc_bytes(memory, registers, request, captured);
+        if (bytes.empty())
             return darwin::mach_message::send_invalid_data;
         // Faulting copyout needs generic IPC's header/body rights cleanup.
         if (!memory.accessible(receive_address, capacity, MemoryPermission::Write))

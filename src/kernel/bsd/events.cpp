@@ -114,6 +114,17 @@ namespace {
 
 namespace ilemu {
 
+void CompatibilityKernel::remember_blocking_poll_locked(
+    std::size_t processor, const DescriptorPollSample& before)
+{
+    // Installing the wait retires the slot's old cache. Seed its replacement
+    // from the syscall's negative scan, including the pre-scan watermarks.
+    remember_pending_io_not_ready_locked(processor,
+        before.io.scoped(EventPollGate::SharedIo) + before.io.objects, before.mach, before.io);
+    if (const auto* cached = pending_io_poll_cache_.find(processor); cached && cached->mach_untracked)
+        pending_io_poll_cache_.erase(processor);
+}
+
 bool CompatibilityKernel::dispatch_bsd_poll(Cpu& cpu, bool lane)
 {
     const auto& registers = cpu.registers();
@@ -145,6 +156,7 @@ bool CompatibilityKernel::dispatch_bsd_poll(Cpu& cpu, bool lane)
     revents.clear();
     std::uint32_t ready_count = 0;
     revents.reserve(descriptor_count);
+    const auto before = timeout ? sample_blocking_poll_locked() : std::nullopt;
     for (std::uint32_t index = 0; index < descriptor_count; ++index) {
         const auto address =
             registers[0] + index * darwin::poll::pollfd_size;
@@ -203,6 +215,8 @@ bool CompatibilityKernel::dispatch_bsd_poll(Cpu& cpu, bool lane)
     process_.waiting_for_events = true;
     pending_polls_[cpu.processor_id()] = PendingPoll { registers[0],
         std::move(entries), cpu.processor_id(), timeout_deadline };
+    if (before)
+        remember_blocking_poll_locked(cpu.processor_id(), *before);
     if (output_.enabled("[network]"))
         output_.write(
             "[network] poll wait pid=" + std::to_string(process_.pid) +
@@ -1430,18 +1444,18 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number,
                                    : darwin::error::no_entry);
                 return;
             }
-            const auto name_bytes =
-                memory_.read_bytes(registers[4], registers[5]);
-            if (!name_bytes) {
-                bsd_error(cpu, bsd_support::bad_address);
-                return;
-            }
-            std::string_view name { reinterpret_cast<const char*>(
-                                        name_bytes->data()),
-                name_bytes->size() };
-            if (const auto terminator = name.find('\0');
-                terminator != std::string_view::npos) {
-                name = name.substr(0, terminator);
+            std::optional<std::vector<std::byte>> name_bytes;
+            std::string_view name;
+            if (lane_sysctl) {
+                name = lane_sysctl->oid_name;
+            } else {
+                name_bytes = memory_.read_bytes(registers[4], registers[5]);
+                if (!name_bytes) {
+                    bsd_error(cpu, bsd_support::bad_address);
+                    return;
+                }
+                name = { reinterpret_cast<const char*>(name_bytes->data()), name_bytes->size() };
+                name = name.substr(0, name.find('\0'));
             }
             const auto identifier = darwin::sysctl::resolve_name(name);
             if (!identifier) {

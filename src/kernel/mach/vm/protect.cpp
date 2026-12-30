@@ -85,7 +85,8 @@ std::optional<std::uint32_t> Protection::try_synchronous_locked(AddressSpace& me
     Cpu& cpu, KernelSharedState& state, const ProcessContext& process,
     std::span<const std::uint32_t> registers, std::uint32_t bits,
     std::uint32_t reply_name, std::uint32_t receive_address,
-    std::uint32_t identifier, bool thread_only)
+    std::uint32_t identifier, bool thread_only,
+    std::span<const std::byte> captured)
 {
     const auto width = mach_vm_support::MachVmWireFormat::for_interface(
         identifier == 4802U, state.darwin_version)
@@ -93,13 +94,14 @@ std::optional<std::uint32_t> Protection::try_synchronous_locked(AddressSpace& me
     const auto request_size = 40U + 2U * width;
     const auto reply_with_trailer = mach_ipc::rpc_reply_size(state, registers, 36U);
     const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
-        process, registers, bits, reply_name, request_size, reply_with_trailer);
+        process, registers, bits, reply_name, request_size, reply_with_trailer,
+        false, captured, !captured.empty());
     if (!destination || !memory.accessible(
             receive_address, reply_with_trailer, MemoryPermission::Write))
         return std::nullopt;
     std::array<std::byte, 56> storage;
-    const auto bytes = std::span { storage }.first(request_size);
-    if (!memory.copy_out(registers[0], bytes))
+    const auto bytes = mach_ipc::task_rpc_bytes(memory, registers, storage, captured);
+    if (bytes.empty())
         return darwin::mach_message::send_invalid_data;
     if (read_little_word(bytes, 16U) != 0U)
         return std::nullopt;

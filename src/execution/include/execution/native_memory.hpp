@@ -7,9 +7,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 
 namespace ilemu::execution {
 
@@ -20,6 +22,52 @@ constexpr std::size_t native_canonical_arena_count = 64;
 constexpr std::size_t native_max_canonical_range = 32;
 enum class NativeAccess { Read = 1, Write = 2, Execute = 4 };
 using NativePageBytes = std::array<std::byte, native_page_size>;
+
+struct NativeFastTrapSite {
+    std::uint32_t address;
+    std::uint8_t kind, svc_offset, tail_offset, reserved;
+
+    bool operator==(const NativeFastTrapSite&) const = default;
+};
+
+// Discovery and mirror installation must agree on the entire stub, including
+// the instructions reached after a fallback. Zero skips the cerror sequence.
+struct NativeFastTrapSignature {
+    std::string_view symbol;
+    std::uint8_t svc_offset, tail_offset;
+    std::array<std::uint32_t, 12> words;
+
+    bool matches(std::span<const std::byte> bytes) const
+    {
+        for (std::size_t i = 0; i < words.size(); ++i) {
+            if (!words[i])
+                continue;
+            if (bytes.size() < (i + 1) * sizeof(std::uint32_t) ||
+                std::memcmp(bytes.data() + i * sizeof(std::uint32_t), &words[i], sizeof(std::uint32_t)))
+                return false;
+        }
+        return true;
+    }
+};
+
+// Indexed by IlemuA32TrampKind.
+inline constexpr NativeFastTrapSignature native_fast_trap_signatures[] {
+    { "_mach_absolute_time", 4, 0, { 0xe3e0c002, 0xef000080, 0xe12fff1e } },
+    { "___gettimeofday", 8, 0x24, { 0xe1a03000, 0xe3a0c074, 0xef000080, 0x3a000004,
+        0, 0, 0, 0, 0, 0xe8830003, 0xe3a00000, 0xe12fff1e } },
+    { "___kdebug_trace", 0x10, 0x1c, { 0xe1a0c00d, 0xe92d0030, 0xe89c0030,
+        0xe3a0c0b4, 0xef000080, 0xe8bd0030, 0x3a000004 } },
+    { "___kdebug_trace", 0x10, 0x1c, { 0xe1a0c00d, 0xe92d0030, 0xe59c4000,
+        0xe3a0c0b4, 0xef000080, 0xe8bd0030, 0x3a000004 } },
+    { "___gettid", 8, 0x10, { 0xe3a0cc01, 0xe38cc01e, 0xef000080, 0x3a000004 } },
+    { "_getuid", 4, 0, { 0xe3a0c018, 0xef000080, 0x3a000004, 0, 0, 0, 0, 0, 0xe12fff1e } },
+    { "_geteuid", 4, 0, { 0xe3a0c019, 0xef000080, 0x3a000004, 0, 0, 0, 0, 0, 0xe12fff1e } },
+    { "_getgid", 4, 0, { 0xe3a0c02f, 0xef000080, 0x3a000004, 0, 0, 0, 0, 0, 0xe12fff1e } },
+    { "_getegid", 4, 0, { 0xe3a0c02b, 0xef000080, 0x3a000004, 0, 0, 0, 0, 0, 0xe12fff1e } },
+    { "_issetugid", 8, 0, { 0xe3a0cc01, 0xe38cc047, 0xef000080, 0x3a000004,
+        0, 0, 0, 0, 0, 0xe12fff1e } },
+    { "_mach_absolute_time", 4, 0, { 0xe3e0c002, 0xef000080, 0xe12fff1e } },
+};
 
 struct NativePageState {
     unsigned permissions = 0;
@@ -168,6 +216,7 @@ public:
     };
 
     virtual ~NativeMemoryLease() = default;
+    virtual std::span<const NativeFastTrapSite> fast_trap_sites() const noexcept { return {}; }
     // Release only metadata ownership. The native admission and VM pins
     // survive until the reply journal has been consumed under metadata.
     virtual void begin_carrier(void (*)(void*) noexcept, void*) {}

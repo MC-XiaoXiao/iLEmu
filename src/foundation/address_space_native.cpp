@@ -232,6 +232,11 @@ public:
         return result;
     }
 
+    std::span<const execution::NativeFastTrapSite> fast_trap_sites() const noexcept override
+    {
+        return memory_.native_fast_traps_;
+    }
+
     bool match_preserved_immutable(std::uint32_t base, std::uint32_t size,
         std::uint8_t permissions, const std::byte* bytes) override
     {
@@ -259,11 +264,17 @@ public:
             if (release >= base && release < end)
                 return false;
         }
+        for (const auto& site : fast_trap_sites())
+            if (site.address >= base && site.address < end)
+                return false;
         const auto atlas = memory_.atlas_pages_.lower_bound(base);
         if (atlas != memory_.atlas_pages_.end() && atlas->first < end)
             return false;
-        for (auto va = base; va < end; va += page_size)
-            if ((memory_.page_permission_locked(va / page_size) & 7U) != permissions)
+        const auto guest = memory_.page_permission_locked(base / page_size) & 7U;
+        if (guest != permissions && !(guest == 3U && permissions == 1U))
+            return false;
+        for (auto va = base + page_size; va < end; va += page_size)
+            if ((memory_.page_permission_locked(va / page_size) & 7U) != guest)
                 return false;
         if (!memory_.all_resident_pages_locked(base, end, [&](std::uint32_t va, const Page& page) {
                 return page.file_cached && page.backing && !page.instructions &&
@@ -296,23 +307,30 @@ public:
             std::min<std::uint64_t>(std::uint64_t { window } + limit, UINT32_MAX)));
         if (base >= max_va)
             return {};
-        if (memory_.native_release_store_) {
-            const auto release = native_page_base(memory_.native_release_store_->entry);
-            if (release == base)
-                return {};
-            if (release < base)
-                min_va = std::max(min_va, release + page_size);
+        const auto exclude = [&](std::uint32_t address) {
+            const auto page = native_page_base(address);
+            if (page < base)
+                min_va = std::max(min_va, page + page_size);
             else
-                max_va = std::min(max_va, release);
-        }
+                max_va = std::min(max_va, page);
+        };
+        if (memory_.native_release_store_)
+            exclude(memory_.native_release_store_->entry);
+        for (const auto& site : fast_trap_sites())
+            exclude(site.address);
+        if (base >= max_va)
+            return {};
 
         auto first = base;
         auto end = base + page_size;
         const auto flags = memory_.page_permission_locked(base / page_size);
-        unsigned permissions = flags & 7U;
-        if (!(permissions & unsigned(access)) ||
-            (permissions != 1U && permissions != 3U && permissions != 5U))
+        const auto guest = flags & 7U;
+        if (!(guest & unsigned(access)) ||
+            (guest != 1U && guest != 3U && guest != 5U))
             return {};
+        // Both raw and transformed COW data must fault on the first store.
+        // Keep the original flags for clipping the run at guest protection changes.
+        const auto permissions = guest & ~unsigned(MemoryPermission::Write);
         const auto& overrides = memory_.atlas_pages_;
         const bool has_atlas = !overrides.empty() && overrides.begin()->first < max_va &&
             overrides.rbegin()->first >= min_va;
@@ -391,10 +409,7 @@ public:
         min_va = std::max(min_va, start);
         FilePageTransform::Window transformed;
         if (file.transform) {
-            // A COW data interval can advertise guest RW, but the runner
-            // must fault back to the normal write lease on its first store.
-            if (access != execution::NativeAccess::Read ||
-                (permissions != 1U && permissions != 3U))
+            if (permissions != unsigned(MemoryPermission::Read))
                 return {};
             transformed = file.transform->read_window(*view, base_offset);
             if (!transformed.bytes || transformed.descriptor < 0 ||
@@ -406,10 +421,7 @@ public:
                 min_va = std::max(min_va, base - native_page_base(preceding));
             }
             offset_end = std::min(offset_end, transformed.offset + transformed.size);
-            permissions = 1U;
         }
-        if (permissions != 1U && permissions != 5U)
-            return {};
         max_va = native_page_base(static_cast<std::uint32_t>(std::min<std::uint64_t>(
             { max_va, file.end, start + (offset_end - file.file_offset) })));
         if (base >= max_va)
@@ -493,6 +505,11 @@ public:
             result.shared_storage = backing.storage_identity();
             result.external_write_token = backing.pin_shared_write_generation();
             result.external_write_generation = result.external_write_token->load(std::memory_order_acquire);
+        } else if (!result.permissions) {
+            // A loader can populate private storage before its first guest
+            // translation. Report residency without certifying any access.
+            result.storage = backing.storage_identity();
+            return result;
         } else if (!private_write_safe(*page, result.permissions)) {
             return {};
         }
@@ -663,9 +680,29 @@ public:
                 true, nullptr);
             return mirror_page(base, page, true);
         }
+        if (!demand->file_cached) {
+            // A detached COW page can still sit in a file interval. Only
+            // follow resident private bytes, never the underlying pager.
+            if (permissions != unsigned(MemoryPermission::Read) && permissions != unsigned(rw))
+                return {};
+            const auto* page = memory_.find_page_locked(base);
+            if (!page || page->file_cached || page->file_writeback_capable ||
+                demand->file_writeback_capable || translated_permissions(first, demand) != permissions ||
+                !private_read_safe(*demand, first, permissions) ||
+                !private_read_safe(*page, base, permissions))
+                return {};
+            const auto region = memory_.vm_map_.region_summary_at(first);
+            if (!region || unsigned(region->permissions) != permissions ||
+                std::uint64_t { base } + page_size > region->end)
+                return {};
+            memory_.account_vm_access_locked(base, page_size, MemoryPermission::Read, true, nullptr);
+            if (translated_permissions(base, page) != permissions)
+                return {};
+            return mirror_page(base, page, true);
+        }
         constexpr auto rx = MemoryPermission::Read | MemoryPermission::Execute;
         const bool executable = permissions == unsigned(rx);
-        if ((!executable && permissions != unsigned(MemoryPermission::Read)) || !demand->file_cached)
+        if (!executable && permissions != unsigned(MemoryPermission::Read))
             return {};
         const auto it = memory_.file_mapping_at_or_after_locked(first);
         if (it == memory_.file_mappings_.end() || it->first > first)
@@ -821,13 +858,21 @@ public:
             if (address + page_size > region->end || address + page_size > UINT32_MAX)
                 break;
             const auto next = static_cast<std::uint32_t>(address);
-            // Only virgin private anonymous holes. Never pre-detach COW,
-            // populate a file or grant an observed/exclusive write.
-            if (memory_.find_page_locked(next) || memory_.find_file_mapping_locked(next) ||
-                memory_.vm_translation_locked(next / page_size) ||
-                memory_.write_tracked_pages_.contains(next) ||
-                memory_.exclusive_write_tracked_pages_.contains(next))
+            if (memory_.find_file_mapping_locked(next))
                 break;
+            // Certify resident bytes before replacing their physical identity.
+            // A hole must still be virgin, with no write or exclusive observer.
+            if (const auto* page = memory_.find_page_locked(next)) {
+                if (!memory_.vm_translation_locked(next / page_size) &&
+                    private_write_safe(*page, unsigned(rw)))
+                    memory_.account_vm_access_locked(next, page_size, MemoryPermission::Read, true, nullptr);
+                if (!canonical_eligible_page(next, page) || page->backing->native_slot())
+                    break;
+            } else if (memory_.vm_translation_locked(next / page_size) ||
+                       memory_.write_tracked_pages_.contains(next) ||
+                       memory_.exclusive_write_tracked_pages_.contains(next)) {
+                break;
+            }
             ++count;
         }
         if (count < 2)
@@ -835,10 +880,6 @@ public:
         count = allocate_slots(std::span(slots).first(count), 2);
         if (count < 2)
             return 0;
-        std::ranges::copy(first->backing->bytes(), slots[0]->bytes().begin());
-        first->backing = std::make_shared<GuestPageBacking>(slots[0]);
-        memory_.note_native_page_change_locked(base);
-        memory_.refresh_jit_page_locked(base);
         // Charge translations and residency now, even if the guest never
         // touches the end of this cluster. No guest runs until every pin is
         // certified under the same memory gate as the faulting store.
@@ -847,14 +888,17 @@ public:
             MemoryPermission::Write, true);
         for (std::size_t i = 0; i < count; ++i) {
             const auto address = static_cast<std::uint32_t>(base + i * page_size);
-            if (i) {
-                auto* page = memory_.insert_page_locked(address);
-                page->backing = std::make_shared<GuestPageBacking>(slots[i]);
+            auto* page = i ? memory_.find_page_locked(address) : first;
+            if (page) {
+                std::ranges::copy(page->backing->bytes(), slots[i]->bytes().begin());
+            } else {
+                page = memory_.insert_page_locked(address);
                 memory_.record_resident_page_locked();
-                memory_.native_write_tracked_pages_.insert(address);
-                memory_.note_native_page_change_locked(address);
-                memory_.refresh_jit_page_locked(address);
             }
+            page->backing = std::make_shared<GuestPageBacking>(std::move(slots[i]));
+            memory_.native_write_tracked_pages_.insert(address);
+            memory_.note_native_page_change_locked(address);
+            memory_.refresh_jit_page_locked(address);
             result[i] = offer_unobserved_canonical_page(address).value();
         }
         return count;
@@ -1124,7 +1168,7 @@ private:
             return false;
         const auto translation = static_cast<std::uint8_t>(flags & memory_.vm_translation_locked(base / page_size));
         if (!memory_.allows_direct_write_locked(base, page, flags, translation, false) ||
-            !private_write_safe(*page, translation) ||
+            !private_write_safe(*page, translation) || page->file_writeback_capable ||
             page->backing.use_count() != 1 || page->backing->has_immutable_bytes() ||
             page->backing->shared_identity_published_.load(std::memory_order_relaxed))
             return false;
@@ -1201,6 +1245,31 @@ void AddressSpace::set_native_image_probe_address(std::uint32_t address)
     auto lock = write_lock();
     native_image_probe_address_ = address;
     native_layout_staging_exec_ = false;
+}
+
+void AddressSpace::set_native_fast_traps(std::vector<execution::NativeFastTrapSite> sites)
+{
+    auto lock = write_lock();
+    const auto invalidate = [&](std::uint32_t base) {
+        note_native_page_change_locked(base);
+        native_write_tracked_pages_.erase_range(base, std::uint64_t { base } + page_size);
+    };
+    for (const auto& site : sites) {
+        const auto old = std::ranges::find(native_fast_traps_, site.kind,
+            &execution::NativeFastTrapSite::kind);
+        const auto base = native_page_base(site.address);
+        if (old == native_fast_traps_.end()) {
+            native_fast_traps_.push_back(site);
+        } else {
+            if (*old == site)
+                continue;
+            const auto previous = native_page_base(old->address);
+            if (previous != base)
+                invalidate(previous);
+            *old = site;
+        }
+        invalidate(base);
+    }
 }
 
 void AddressSpace::set_native_release_store(std::uint32_t entry,

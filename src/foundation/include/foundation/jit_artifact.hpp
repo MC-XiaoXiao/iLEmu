@@ -867,37 +867,60 @@ private:
     };
 
     friend class JitCallbacks;
-    // One bit per folded PC, including portable and queued records. Even a
-    // native-only probe can promote a portable boot entry. Writers under
-    // mutex_ only set bits, so collisions and eviction cost an extra probe.
-    static constexpr unsigned pc_bits = 19;
-    mutable std::array<std::atomic<std::uint64_t>, (1U << pc_bits) / 64U> artifact_pcs_ {};
+    // Keep the lookup hints off the lines written by per-translation counters.
+    bool has_native_pack_records_ {};
+#if defined(__ANDROID__)
+    std::shared_ptr<JitNativeSessionPool> native_session_pool_;
+#endif
+    // A negative hint lets a shard miss skip the catalog entirely. Writers
+    // publish presence before releasing mutex_ or evicting a queued key.
+    mutable std::atomic<bool> has_pending_writebacks_ {};
+    mutable std::atomic<bool> has_disk_records_ {};
+
+    // Monotonic filters. Eviction and collisions can only cost an extra probe.
+    // Keep successive translations in a 1 KiB code range on one cache line.
+    // Mix the range into both the line and the halfword offset so unrelated
+    // images with identical alignment don't all set the same bits.
+    alignas(64) mutable std::array<std::atomic<std::uint64_t>, 8192> artifact_pcs_ {};
     static constexpr std::uint32_t pc_index(std::uint32_t pc) noexcept
     {
-        return (pc * 0x9e3779b9U) >> (32U - pc_bits);
+        return (((pc >> 10U) * 0x9e3779b9U) >> 13U) ^ ((pc >> 1U) & 511U);
     }
-    void note_artifact_pc_locked(std::uint32_t pc) const noexcept;
-    [[nodiscard]] bool has_external_native_records() const noexcept;
-    [[nodiscard]] bool reject_absent_pc(std::uint32_t pc) const noexcept
+    // One bit per MiB. Boot probes also promote portable RAM, queued and
+    // disk records, even though they never request a disk payload.
+    using Regions = std::array<std::atomic<std::uint64_t>, 64>;
+    mutable Regions native_regions_ {};
+    mutable Regions portable_regions_ {};
+    void note_artifact_pc_locked(std::uint32_t pc,
+        const JitArtifactData* data = nullptr) const noexcept;
+#if defined(__ANDROID__)
+    [[nodiscard]] bool has_native_session_records() const noexcept;
+#endif
+    [[nodiscard]] bool has_external_native_records() const noexcept
     {
-        const auto index = pc_index(pc);
-        if ((artifact_pcs_[index / 64U].load(std::memory_order_acquire) &
-                (std::uint64_t { 1 } << (index % 64U))) || has_external_native_records())
+#if defined(__ANDROID__)
+        return has_native_pack_records_ || has_native_session_records();
+#else
+        return has_native_pack_records_;
+#endif
+    }
+    [[nodiscard]] bool reject_absent_pc(std::uint32_t pc,
+        bool include_portable = true) const noexcept
+    {
+        if (has_external_native_records())
             return false;
+        const auto region = pc >> 20U;
+        const auto bit = std::uint64_t { 1 } << (region % 64U);
+        if ((native_regions_[region / 64U].load(std::memory_order_acquire) & bit) ||
+            (include_portable && (portable_regions_[region / 64U].load(std::memory_order_acquire) & bit))) {
+            const auto index = pc_index(pc);
+            if (artifact_pcs_[index / 64U].load(std::memory_order_acquire) &
+                (std::uint64_t { 1 } << (index % 64U)))
+                return false;
+        }
         artifacts_.local_counters().misses.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__ANDROID__)
-    // One bit per MiB of guest code. A clear bit rules out a RAM template
-    // before constructing the key. Evictions can only cause extra probes.
-    std::array<std::atomic<std::uint64_t>, 64> native_regions_ {};
-    [[nodiscard]] bool may_have_native_template(std::uint32_t pc) const noexcept
-    {
-        const auto region = pc >> 20U;
-        return (native_regions_[region / 64U].load(std::memory_order_acquire) &
-            (std::uint64_t { 1 } << (region % 64U))) != 0;
-    }
-#endif
     [[nodiscard]] JitArtifactLookup lookup_hashed(const JitArtifactKey& key,
         std::size_t hash, JitArtifactRetention retention, bool allow_disk_payload,
         const std::shared_ptr<JitArtifactLookupToken>& receipt, bool admit_native_pack) const;
@@ -972,9 +995,6 @@ private:
     // Pointer-keyed resident and pending metadata is anchored by the immutable
     // artifact shared_ptr in each value.
     mutable ArtifactMap artifacts_;
-#if defined(__ANDROID__)
-    std::shared_ptr<JitNativeSessionPool> native_session_pool_;
-#endif
     mutable PendingWritebackMap pending_writebacks_;
     mutable std::list<const JitArtifactKey*> writeback_order_;
     mutable DiskReadFlightMap disk_read_flights_;
@@ -1018,10 +1038,6 @@ private:
     mutable std::atomic<std::uint64_t> transient_retries_ { };
     std::thread writeback_thread_;
     mutable JitArtifactStoreStats stats_;
-    // A negative hint lets a shard miss skip the catalog entirely. Writers
-    // publish presence before releasing mutex_ or evicting a queued key.
-    mutable std::atomic<bool> has_pending_writebacks_ {};
-    mutable std::atomic<bool> has_disk_records_ {};
     mutable std::atomic<std::uint64_t> other_lookups_ { };
     mutable std::atomic<std::uint64_t> other_memory_hits_ { };
     mutable std::atomic<std::uint64_t> misses_ { };
@@ -1033,7 +1049,6 @@ private:
     mutable std::atomic<std::uint64_t> demand_emit_failed_ { };
     mutable std::atomic<bool> portable_artifacts_available_ { };
     std::shared_ptr<JitNativeCache> native_persistent_cache_;
-    bool has_native_pack_records_ {};
     std::filesystem::path native_cache_namespace_;
     mutable std::optional<std::shared_ptr<void>> native_portable_reservation_;
 };

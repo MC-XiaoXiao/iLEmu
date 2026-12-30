@@ -1117,26 +1117,21 @@ public:
         const auto diagnostics = performance_counters().cpu_source_diagnostics_enabled();
         PerformanceLatencyScope latency {
             PerfLatencyKind::JitNativeTemplateLookup, diagnostics };
-        native_template_import_started_ = {};
-        native_template_lookup_ = {};
+        if (native_template_lookup_) {
+            native_template_import_started_ = {};
+            native_template_lookup_ = {};
+        }
         if (!artifact_store_ || !jit_artifact_producer_fingerprint_available)
+            return miss();
+        if (artifact_store_->reject_absent_pc(static_cast<std::uint32_t>(location_descriptor),
+                artifact_retention_ == JitArtifactRetention::BootWorkingSet))
             return miss();
         bool admit_native_pack = true;
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
         if (bound_immutable_cache && !bound_immutable_cache->slab->immutable_sealed() &&
-            DescriptorEligible(location_descriptor)) {
+            DescriptorEligible(location_descriptor))
             admit_native_pack = false;
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__ANDROID__)
-            // x64 can emit directly into the immutable slab. A prior fallback
-            // translation may still have published a reusable RAM template.
-            if (!artifact_store_->has_persistent_native_cache() &&
-                !artifact_store_->may_have_native_template(static_cast<std::uint32_t>(location_descriptor)))
-                return miss();
 #endif
-        }
-#endif
-        if (artifact_store_->reject_absent_pc(static_cast<std::uint32_t>(location_descriptor)))
-            return miss();
         try {
             const auto* key = native_artifact_key(location_descriptor);
             if (!key)
@@ -1729,9 +1724,10 @@ private:
             const auto page = artifact.key.guest_pc & ~(AddressSpace::page_size - 1U);
             // Revalidate the entire live page; a key lookup is not proof of
             // current residency, permissions, COW state or mapping identity.
-            if (immutable_code_page_ && immutable_code_page_->identity &&
-                immutable_code_page_->covers_identity(memory_, page, AddressSpace::page_size)) {
-                const auto& current = *immutable_code_page_->identity;
+            const auto& pin = code_page_slot(page);
+            if (pin && pin->identity &&
+                pin->covers_identity(memory_, page, AddressSpace::page_size)) {
+                const auto& current = *pin->identity;
                 if (current.content != artifact.key.content_identity ||
                     current.layout != artifact.key.layout_identity)
                     return false;
@@ -1847,16 +1843,17 @@ public:
 
     std::optional<std::uint32_t> MemoryReadCode(std::uint32_t address) override
     {
-        if (immutable_code_page_) {
-            if (const auto value = immutable_code_page_->read32(memory_, address))
+        auto& pin = code_page_slot(address);
+        if (pin) {
+            if (const auto value = pin->read32(memory_, address))
                 return value;
             native_page_key_valid_ = false;
         }
         // A successful pin already proves residency. Only the checked
         // fallback needs the pager's page walk and VM observation scope.
-        immutable_code_page_ = memory_.pin_immutable_executable_page(address, false, memory_context_);
-        if (immutable_code_page_) {
-            if (const auto value = immutable_code_page_->read32(memory_, address))
+        pin = memory_.pin_immutable_executable_page(address, false, memory_context_);
+        if (pin) {
+            if (const auto value = pin->read32(memory_, address))
                 return value;
         }
         const TaskVmEvents::Scope observation { nullptr };
@@ -2512,9 +2509,9 @@ private:
         ExecutableBackingResidency residency = ExecutableBackingResidency::Mapped,
         bool pin_on_lookup = false) const
     {
-        if (immutable_code_page_) {
-            if (const auto identity =
-                    immutable_code_page_->backing_identity(memory_, address, size))
+        auto& pin = code_page_slot(address);
+        if (pin) {
+            if (const auto identity = pin->backing_identity(memory_, address, size))
                 return identity;
         }
         // Demand imports validate resident dependencies before installing code.
@@ -2526,8 +2523,8 @@ private:
             auto page = memory_.pin_immutable_executable_page(address, true, memory_context_);
             if (page && page->identity && page->covers_identity(memory_, address, size)) {
                 native_page_key_valid_ = false;
-                immutable_code_page_ = std::move(page);
-                return immutable_code_page_->identity;
+                pin = std::move(page);
+                return pin->identity;
             }
         }
         return memory_.executable_backing_identity(address, size, residency);
@@ -2535,14 +2532,16 @@ private:
 
     enum class ArtifactKeyUse { Lookup, NativeLookup, Capture };
 
-    // This key belongs to the current immutable_code_page_ pin. Replacing
-    // the pin or changing codegen options discards the cached prefix. A cold
-    // mapped-only identity, overlay or mutable CPU model is never reused.
+    // The prefix belongs to one pinned page. Replacing a pin or changing
+    // codegen options discards it. Never reuse a mapped-only identity,
+    // an overlay or a mutable CPU model.
     [[nodiscard]] const JitArtifactKey* native_artifact_key(std::uint64_t descriptor) noexcept
     {
         const auto pc = static_cast<std::uint32_t>(descriptor);
-        if (native_page_key_valid_ && immutable_code_page_ &&
-            immutable_code_page_->covers_identity(memory_, pc, sizeof(std::uint32_t))) {
+        const auto& pin = code_page_slot(pc);
+        if (native_page_key_valid_ && pin &&
+            pin->base == (native_page_key_.guest_pc & ~(AddressSpace::page_size - 1U)) &&
+            pin->covers_identity(memory_, pc, sizeof(std::uint32_t))) {
             native_page_key_.location_descriptor = descriptor;
             native_page_key_.guest_pc = pc;
             native_page_key_.thumb = ((descriptor >> 32U) & 1U) != 0;
@@ -2552,9 +2551,8 @@ private:
                 return nullptr;
             native_page_key_ = *key;
             native_page_prefix_ = JitArtifactKeyHash::prefix(*key);
-            native_page_key_valid_ = fixed_artifact_model_ && immutable_code_page_ &&
-                immutable_code_page_->identity &&
-                immutable_code_page_->covers_identity(memory_, pc, sizeof(std::uint32_t));
+            native_page_key_valid_ = fixed_artifact_model_ && pin && pin->identity &&
+                pin->covers_identity(memory_, pc, sizeof(std::uint32_t));
         }
         return &native_page_key_;
     }
@@ -2798,7 +2796,14 @@ private:
     AddressSpace& memory_;
     ExecutionContext* const execution_context_;
     const AddressSpace::ExecutionMemoryContext* memory_context_ { };
-    mutable std::optional<AddressSpace::ImmutableExecutablePage> immutable_code_page_;
+    // Retain a few immutable snapshots across calls between code pages.
+    // read32 and covers_identity revalidate generation and write tracking.
+    mutable std::array<std::optional<AddressSpace::ImmutableExecutablePage>, 4> code_pages_;
+    std::optional<AddressSpace::ImmutableExecutablePage>& code_page_slot(
+        std::uint32_t address) const noexcept
+    {
+        return code_pages_[(address / AddressSpace::page_size) % code_pages_.size()];
+    }
     const ArmCpuModel& cpu_model_;
     Cpu* owner_ { };
     std::uint32_t process_id_ { };

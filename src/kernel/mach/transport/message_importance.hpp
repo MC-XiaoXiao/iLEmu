@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../support.hpp"
+#include "user_header.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "mach/mig_wire_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
@@ -14,8 +15,7 @@ inline void copyin_message_importance(KernelSharedState& state,
     const ProcessContext& sender, KernelSharedState::MachMessage& message,
     std::uint32_t options, const xnu::ipc::PortObject* port)
 {
-    constexpr std::uint32_t no_importance = 0x00040000U;
-    if ((options & no_importance) != 0U)
+    if ((options & option_send_no_importance) != 0U)
         return;
     const auto& task = sender.execution_policy->importance();
     if (!port || !port->importance_receiver || task->never_donor())

@@ -444,7 +444,7 @@ void CompatibilityKernel::release_record_locks_for_descriptor(std::uint32_t fd)
 }
 
 bool CompatibilityKernel::dispatch_bsd_record_locking(
-    Cpu& cpu, std::uint32_t command)
+    Cpu& cpu, std::uint32_t command, bool thread_only)
 {
     // F_SETLKWTIMEOUT uses the same flocktimeout as the later OFD command,
     // but its locks are owned by the process and released on close.
@@ -663,6 +663,8 @@ bool CompatibilityKernel::dispatch_bsd_record_locking(
         return true;
     }
 
+    if (thread_only)
+        return false;
     record_bsd_sleep();
     pending_record_locks_[cpu.processor_id()] =
         PendingRecordLock { fd, permanent_file_id, range, cpu.processor_id(),

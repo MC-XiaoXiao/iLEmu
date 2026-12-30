@@ -1606,6 +1606,9 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
     // generation, including split members. Ordinary mmap still revalidates.
     const auto* cache = shared_cache_mapping ? dyld_shared_cache_.get()
                                              : dyld_shared_cache_for(image_path, descriptor);
+    const auto& signatures = execution::native_fast_trap_signatures;
+    // The last slot belongs to dyld's private copy of _mach_absolute_time.
+    constexpr std::uint8_t dyld_kind = std::size(signatures) - 1;
     if (cache != nullptr) {
         if (mapping_size == 0U ||
             file_offset >
@@ -1625,6 +1628,80 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
                 image_path, mapping_address, mapping_size, file_offset));
         const auto images = cache->installation_images(
             source_file_index, file_offset, mapping_size);
+        if (!images->empty()) {
+            using Sites = std::vector<execution::NativeFastTrapSite>;
+            using SiteKey = std::tuple<ContentIdentity, std::uint32_t, std::uint64_t,
+                std::uint32_t, std::uint32_t>;
+            const SiteKey key { cache->generation_identity(), mapping_address,
+                file_offset, source_file_index, mapping_size };
+            static std::mutex sites_mutex;
+            static std::map<SiteKey, Sites> discovered;
+            auto sites = [&]() -> Sites {
+                std::lock_guard lock { sites_mutex };
+                if (const auto found = discovered.find(key); found != discovered.end())
+                    return found->second;
+
+                Sites result;
+                const auto view = cache->immutable_file_view_at(source_file_index);
+                if (!view)
+                    return result;
+                std::array<bool, dyld_kind> found {};
+                for (const auto& image : *images) {
+                    if (image.path != "/usr/lib/system/libsystem_c.dylib" &&
+                        image.path != "/usr/lib/system/libsystem_kernel.dylib" &&
+                        image.path != legacy_system_image)
+                        continue;
+                    const auto parsed = cache->parse_image(image.index, architecture);
+                    if (!parsed)
+                        continue;
+                    const auto ranges = cache->images()[image.index].executable_ranges;
+                    for (std::uint8_t kind = 0; kind < dyld_kind; ++kind) {
+                        if (found[kind])
+                            continue;
+                        const auto& signature = signatures[kind];
+                        const auto* symbol = parsed->find_symbol(signature.symbol);
+                        if (!symbol && signature.symbol == "___gettid")
+                            symbol = parsed->find_symbol("_pthread_getugid_np");
+                        if (!symbol || (symbol->value & 3U))
+                            continue;
+                        // Newer libsystem has a counter fast path before the SVC.
+                        const auto last = signature.symbol == "_mach_absolute_time" ? 0x80U : 0U;
+                        for (const auto& range : ranges) {
+                            if (range.file_index != source_file_index ||
+                                symbol->value < range.address ||
+                                symbol->value - range.address >= range.size)
+                                continue;
+                            const auto start = range.file_offset + (symbol->value - range.address);
+                            for (unsigned delta = 0; delta <= last; delta += 4) {
+                                const auto offset = start + delta;
+                                if (offset >= range.file_offset + range.size)
+                                    break;
+                                if (offset < file_offset || offset >= file_offset + mapping_size)
+                                    continue;
+                                const auto address = mapping_address +
+                                    static_cast<std::uint32_t>(offset - file_offset);
+                                const auto room = execution::native_page_size -
+                                    address % execution::native_page_size;
+                                const auto size = std::min<std::uint64_t>({ room,
+                                    file_offset + mapping_size - offset,
+                                    range.file_offset + range.size - offset });
+                                if (room < 8 || !signature.matches(view->range(offset, size)))
+                                    continue;
+                                result.push_back({ address, kind, signature.svc_offset,
+                                    signature.tail_offset, 0 });
+                                found[kind] = true;
+                                break;
+                            }
+                            break;
+                        }
+                    }
+                }
+                discovered.emplace(key, result);
+                return result;
+            }();
+            if (!sites.empty())
+                memory_.set_native_fast_traps(std::move(sites));
+        }
         const auto source = *source_file;
         const auto installation = userland_hle_.prepare_installation(*cache,
             source_file_index, mapping_address, mapping_size, file_offset, architecture);
@@ -1648,6 +1725,39 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
                 source.content_identity, std::move(parsed_image));
         }
     } else if (!shared_cache_mapping) {
+        if (prepared_image && image_path.filename() == "dyld" &&
+            file_offset <= prepared_image->file_size() &&
+            mapping_size <= prepared_image->file_size() - file_offset &&
+            std::ranges::any_of(prepared_image->segments(), [&](const auto& segment) {
+                return segment.vm_address == mapping_address &&
+                    (segment.initial_protection & 4) != 0;
+            })) {
+            using SiteKey = std::tuple<ContentIdentity, std::uint32_t, std::uint64_t, std::uint32_t>;
+            static std::mutex sites_mutex;
+            static std::map<SiteKey, std::optional<std::uint32_t>> discovered;
+            const auto& signature = signatures[dyld_kind];
+            const auto address = [&] {
+                std::lock_guard lock { sites_mutex };
+                auto [it, inserted] = discovered.try_emplace(SiteKey {
+                    prepared_image->content_identity(), mapping_address, file_offset, mapping_size });
+                if (inserted) {
+                    const auto bytes = prepared_image->byte_span().subspan(file_offset, mapping_size);
+                    for (std::size_t offset = 0; offset + 12 <= bytes.size(); offset += 4) {
+                        const auto pc = mapping_address + static_cast<std::uint32_t>(offset);
+                        // The mirror rechecks all three words on the patch page.
+                        if (pc % execution::native_page_size <= execution::native_page_size - 12 &&
+                            signature.matches(bytes.subspan(offset))) {
+                            it->second = pc;
+                            break;
+                        }
+                    }
+                }
+                return it->second;
+            }();
+            if (address)
+                memory_.set_native_fast_traps({ { *address, dyld_kind,
+                    signature.svc_offset, signature.tail_offset, 0 } });
+        }
         installed =
             userland_hle_.install_mapped_image(cpu, process_.pid, image_path,
                 mapping_address, mapping_size, file_offset, architecture,
@@ -5995,58 +6105,63 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                     return false;
                 }
                 const auto member = selected->first;
-                // The preferred receiver check includes direct and linked
-                // set waiters. Dequeue can only grant a sender on this port.
+                // Re-selection must see this same member, including when
+                // another processor already owns a port-set FIFO position.
                 if (state.preferred_mach_receive_waiter_locked(member) ||
                     (is_set && state.preferred_mach_receive_waiter_locked(*object)) ||
-                    state.mach_send_waiters.contains(member) ||
-                    state.mach_send_possible_armed_destinations.contains(member))
+                    preferred_pending_mach_receiver_locked(member, false))
                     return false;
                 const auto& message = selected->second.front();
                 if (message.bytes.size() < darwin::mig_wire::message_header_size ||
-                    message.bytes.size() > AddressSpace::page_size ||
-                    (mach_support::read_little_word(message.bytes, 0) & darwin::mig_wire::message_complex_bit) ||
-                    (mach_support::read_little_word(message.bytes, 12) &&
-                        !message.reply_object) ||
-                    (message.reply_object &&
-                        (message.reply_right != xnu::ipc::Right::SendOnce ||
-                            !state.mach_port_objects.contains(*message.reply_object) ||
-                            state.task_resume_port_pids.contains(*message.reply_object) ||
-                            !mach_support::read_little_word(message.bytes, 12))) ||
-                    (!message.reply_object && message.reply_right) ||
-                    message.voucher_object ||
-                    message.voucher_right || message.importance ||
-                    (message.destination_send_object &&
-                        (*message.destination_send_object != member ||
-                            state.mach_notifications.contains({ member, mach_support::mach_notify_no_senders }) ||
-                            state.task_resume_port_pids.contains(member) ||
-                            state.mach_fileports.contains(member) || state.mach_vouchers.contains(member) ||
-                            state.mach_memory_entries.contains(member))) ||
-                    (message.destination_send_once_object &&
-                        (*message.destination_send_once_object != member ||
-                            state.task_resume_port_pids.contains(member) ||
-                            state.mach_fileports.contains(member) ||
-                            state.mach_vouchers.contains(member) ||
-                            state.mach_memory_entries.contains(member))) ||
-                    !message.port_transfers.empty() ||
-                    !message.ool_payloads.empty() || !message.ool_port_arrays.empty() ||
-                    !message.receive_pointer_fixups.empty() ||
-                    // A simple launchd send-once reply has no service right
-                    // to publish. Normal receive still retires its lookup.
-                    (message.sender_pid == 1 && (!message.destination_send_once_object ||
-                        message.reply_object)) ||
-                    message.graphics_input_sequence || message.display_vsync_connection_object ||
-                    graphics_services_input::event_type(message.bytes))
+                    message.bytes.size() > 16384U)
                     return false;
                 const auto address = trap == 32 && r[8] ? r[8] : r[0];
                 const auto size = mach_ipc::receive_buffer_size(message.bytes.size(), r[1], state.darwin_version);
                 if (size > r[3]) {
-                    // LARGE reports only msgh_size and retains the message.
+                    // LARGE returns before dequeue, right translation or sender
+                    // wakeup, even when the retained message is complex.
                     constexpr auto header = darwin::mig_wire::header_remote_port_offset;
                     if (!(r[1] & option_receive_large) || (r[3] >= header && !data_output(address, header)))
                         return false;
-                } else if (!data_output(address, static_cast<std::uint32_t>(size))) {
-                    return false;
+                } else {
+                    // Without transferred ports a launchd reply can only
+                    // retire a lookup or record a retry under mach_mutex.
+                    const auto reply_name = mach_support::read_little_word(message.bytes, 12);
+                    if (state.mach_send_waiters.contains(member) ||
+                        state.mach_send_possible_armed_destinations.contains(member) ||
+                        (mach_support::read_little_word(message.bytes, 0) & darwin::mig_wire::message_complex_bit) ||
+                        (reply_name && reply_name != xnu::ipc::dead_name && !message.reply_object) ||
+                        (message.reply_object &&
+                            (message.reply_right != xnu::ipc::Right::SendOnce ||
+                                !state.mach_port_objects.contains(*message.reply_object) ||
+                                state.task_resume_port_pids.contains(*message.reply_object) ||
+                                !reply_name || reply_name == xnu::ipc::dead_name)) ||
+                        (!message.reply_object && message.reply_right) ||
+                        message.voucher_object ||
+                        message.voucher_right ||
+                        // Legacy importance is transferred under mach_mutex. A
+                        // voucher receive may instead intern a new voucher right.
+                        (message.importance && (r[1] & option_receive_voucher)) ||
+                        (message.destination_send_object &&
+                            (*message.destination_send_object != member ||
+                                state.mach_notifications.contains({ member, mach_support::mach_notify_no_senders }) ||
+                                state.task_resume_port_pids.contains(member) ||
+                                state.mach_fileports.contains(member) || state.mach_vouchers.contains(member) ||
+                                state.mach_memory_entries.contains(member))) ||
+                        (message.destination_send_once_object &&
+                            (*message.destination_send_once_object != member ||
+                                state.task_resume_port_pids.contains(member) ||
+                                state.mach_fileports.contains(member) ||
+                                state.mach_vouchers.contains(member) ||
+                                state.mach_memory_entries.contains(member))) ||
+                        !message.port_transfers.empty() ||
+                        !message.ool_payloads.empty() || !message.ool_port_arrays.empty() ||
+                        !message.receive_pointer_fixups.empty() ||
+                        message.graphics_input_sequence || message.display_vsync_connection_object ||
+                        graphics_services_input::event_type(message.bytes))
+                        return false;
+                    if (!data_output(address, static_cast<std::uint32_t>(size)))
+                        return false;
                 }
                 // An immediate receive never joins the FIFO or owns a ticket.
                 PendingMachReceive receive { address, r[3], r[4], r[1], cpu.processor_id(),
@@ -6101,7 +6216,7 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
         case 41: case darwin::syscall::duplicate_to:
         case 58: case 470:
         case 6: case 399: case 33: case 338: case 340: case 199: case 336: case 381:
-        case 157: case 158: case 220: case 345: case 346:
+        case 157: case 158: case 220: case 344: case 345: case 346:
         case 188: case 189: case 190: case 339: case 341: case 342: case 343:
         case darwin::syscall::poll: case 417:
         case darwin::syscall::posix_semaphore_wait: case 420:
@@ -6152,16 +6267,18 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                 break;
             }
             case darwin::syscall::read: case 396: case 153: case 414: {
-                // Only memory-backed streams. Real files require FIFO
-                // admission, and sockets or device callbacks can sleep.
+                if (file_descriptors_.contains(r[0]) || duplicated_descriptors_.contains(r[0])) {
+                    if (!try_lane_filesystem(cpu, canonical))
+                        return false;
+                    break;
+                }
                 const auto fd = r[0];
                 const auto device = virtual_descriptors_.find(fd);
                 if (device == virtual_descriptors_.end() ||
                     (device->second != "random" && (canonical == 153U ||
                         (device->second != "resolver-config" && device->second != "console" &&
                             device->second != bsd::null_device::descriptor_kind))) ||
-                    duplicated_descriptors_.contains(fd) || descriptor_guards_.contains(fd) ||
-                    fsevent_descriptors_.contains(fd) || socket_options_.contains(fd) ||
+                    descriptor_guards_.contains(fd) || fsevent_descriptors_.contains(fd) || socket_options_.contains(fd) ||
                     socket_pair_endpoints_.contains(fd) || host_sockets_.contains(fd) ||
                     virtual_udp_sockets_.contains(fd) || bpf_descriptors_.contains(fd) ||
                     kernel_control_endpoints_.contains(fd) ||
@@ -6175,7 +6292,7 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
             }
             case darwin::syscall::open: case 398:
             case 58: case 470:
-            case 157: case 158: case 220: case 345: case 346: case 188: case 190: case 341: case 342:
+            case 157: case 158: case 220: case 344: case 345: case 346: case 188: case 190: case 341: case 342:
             case 6: case 399: case 33: case 338: case 340: case 199:
                 if (!try_lane_filesystem(cpu, canonical))
                     return false;
@@ -6256,51 +6373,67 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                         r[4] || r[5] || !r[1] || r[1] > maximum_lane_name)
                           : (r[1] < 2U || r[1] > 4U))
                     return false;
-                const auto input_size = named ? r[1] : r[1] * 4U;
-                if (!memory_.private_anonymous_range(r[0], input_size) ||
-                    !memory_.accessible(r[0], input_size, MemoryPermission::Read) ||
-                    !data_output(r[3], 4))
+                if (r[3] && !data_output(r[3], 4U))
                     return false;
+                // libc often passes constants from a mapped image. Only use
+                // resident bytes there. Stack names need not be terminated.
+                const auto read_name = [&](std::uint32_t address, std::uint32_t length)
+                    -> std::optional<std::string> {
+                    if (!memory_.accessible(address, length, MemoryPermission::Read))
+                        return std::nullopt;
+                    if (!memory_.private_anonymous_range(address, length))
+                        return memory_.read_resident_c_string(address, length + 1U);
+                    std::string name(length, '\0');
+                    if (!memory_.copy_out(address, std::as_writable_bytes(std::span { name })))
+                        return std::nullopt;
+                    if (const auto end = name.find('\0'); end != std::string::npos)
+                        name.resize(end);
+                    return name;
+                };
                 LaneSysctl snapshot;
                 auto& mib = snapshot.mib;
                 if (named) {
-                    std::array<char, maximum_lane_name> buffer;
-                    if (!memory_.copy_out(r[0], std::as_writable_bytes(std::span { buffer }.first(r[1]))))
+                    const auto name = read_name(r[0], r[1]);
+                    if (!name)
                         return false;
-                    const std::string_view name { buffer.data(), r[1] };
-                    const auto oid = resolve_name(name.substr(0, name.find('\0')));
+                    const auto oid = resolve_name(*name);
                     if (!oid || oid->size != 2U)
                         return false;
                     snapshot.mib_count = 2U;
                     std::copy_n(oid->components.begin(), 2U, mib.begin());
                 } else {
                     snapshot.mib_count = r[1];
-                    auto words = std::span { mib }.first(snapshot.mib_count);
-                    if (!memory_.copy_out(r[0], std::as_writable_bytes(words)))
+                    if (r[0] > UINT32_MAX - (4U * r[1] - 1U))
                         return false;
-                    if constexpr (std::endian::native != std::endian::little) {
-                        const auto bytes = std::as_bytes(words);
-                        for (std::size_t i = 0; i < words.size(); ++i)
-                            mib[i] = mach_support::read_little_word(bytes, i * sizeof(std::uint32_t));
+                    for (std::uint32_t i = 0; i < r[1]; ++i) {
+                        const auto word = memory_.read_resident_u32(r[0] + i * 4U);
+                        if (!word)
+                            return false;
+                        mib[i] = *word;
                     }
                 }
                 const auto node = mib[0];
                 const auto leaf = mib[1];
-                const auto size = memory_.read32(r[3]);
-                if (!size || *size > 65536U || (r[2] && *size && !data_output(r[2], *size)))
+                const auto size = r[3] ? memory_.read32(r[3]) : std::optional { 0U };
+                if (!size || (r[2] && *size && (*size > 65536U || !data_output(r[2], *size))))
                     return false;
                 snapshot.size = *size;
                 const bool name_to_oid = node == control_unspecified &&
                     leaf == operation_name_to_oid && snapshot.mib_count == 2U &&
-                    r[4] && r[5] && r[5] < 1024U &&
-                    memory_.private_anonymous_range(r[4], r[5]) &&
-                    memory_.accessible(r[4], r[5], MemoryPermission::Read);
+                    r[4] && r[5] && r[5] < 1024U;
+                std::optional<std::string> oid_name;
+                if (name_to_oid) {
+                    oid_name = read_name(r[4], r[5]);
+                    if (!oid_name)
+                        return false;
+                    snapshot.oid_name = *oid_name;
+                }
                 const bool oid_metadata = node == control_unspecified &&
                     (leaf == operation_oid_to_name || leaf == operation_oid_format) &&
                     snapshot.mib_count == 4U && !r[4] && !r[5];
                 const bool vfs = node == control_vfs && leaf == vfs_generic &&
-                    snapshot.mib_count == 3U && !r[4] && !r[5] &&
-                    mib[2] == vfs_max_type_number;
+                    ((snapshot.mib_count == 3U && mib[2] == vfs_max_type_number) ||
+                        (snapshot.mib_count == 4U && mib[2] == vfs_conf));
                 if ((r[4] || r[5]) && !name_to_oid)
                     return false;
                 const bool hardware = node == control_hardware &&
@@ -6316,11 +6449,14 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                         leaf == kernel_build_version || leaf == kernel_maximum_files_per_process ||
                         leaf == kernel_boot_arguments || leaf == kernel_boot_session_uuid ||
                         leaf == kernel_monotonic_clock_usecs || leaf == kernel_boot_time ||
-                        leaf == kernel_netboot || leaf == kernel_safeboot);
+                        leaf == kernel_netboot || leaf == kernel_safeboot ||
+                        leaf == kernel_security_level || leaf == 54U);
                 // KERN_PROC snapshots records under mach_mutex and bounds
                 // copyout by the validated capacity, including filtered queries.
-                const bool processes = node == control_kernel && leaf == kernel_process &&
-                    snapshot.mib_count == 4U;
+                const bool processes = node == control_kernel &&
+                    ((leaf == kernel_process && snapshot.mib_count >= 3U) ||
+                        (snapshot.mib_count == 3U && (leaf == kernel_process_arguments ||
+                            leaf == kernel_process_arguments2)));
                 if (!hardware && !kernel && !processes && !name_to_oid && !oid_metadata && !vfs)
                     return false;
                 dispatch_bsd_events(cpu, number, snapshot);
@@ -6393,7 +6529,10 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                 break;
             case 41: case darwin::syscall::duplicate_to:
             case darwin::syscall::fcntl: case 406:
-                if (descriptor_guards_.contains(r[0]))
+                if (descriptor_guards_.contains(r[0]) &&
+                    (canonical != darwin::syscall::fcntl ||
+                        (r[1] != darwin::fcntl_command::get_descriptor_flags &&
+                            r[1] != darwin::fcntl_command::get_status_flags)))
                     return false;
                 if (canonical != darwin::syscall::fcntl ||
                     r[1] == darwin::fcntl_command::duplicate_descriptor ||
@@ -6413,21 +6552,37 @@ bool CompatibilityKernel::try_thread_dispatch(Cpu& cpu, std::uint32_t immediate,
                     dispatch_bsd_descriptor_memory(cpu, canonical, true);
                     break;
                 }
-                if (r[1] == darwin::fcntl_command::get_path) {
+                switch (r[1]) {
+                case darwin::fcntl_command::get_path:
+                case darwin::fcntl_command::get_record_lock:
+                case darwin::fcntl_command::get_ofd_lock:
+                case darwin::fcntl_command::set_record_lock:
+                case darwin::fcntl_command::set_record_lock_wait:
+                case darwin::fcntl_command::set_ofd_lock:
+                case darwin::fcntl_command::set_ofd_lock_wait:
                     if (!try_lane_filesystem(cpu, canonical))
                         return false;
                     break;
-                }
-                switch (r[1]) {
+                case darwin::fcntl_command::get_protection_class:
+                    // Command 63 is a setter on early iOS 4. The metadata
+                    // handler takes its own shared filesystem lock.
+                    if (shared_state_->darwin_version < DarwinGeneration::Ios5 ||
+                        !regular_file_open_descriptions_.contains(r[0]) ||
+                        !file_rename_effects_.empty() || shared_state_->shared_file_writer->pending())
+                        return false;
+                    [[fallthrough]];
                 case darwin::fcntl_command::set_status_flags:
-                case darwin::fcntl_command::set_no_cache:
-                case darwin::fcntl_command::set_read_ahead:
                 case darwin::fcntl_command::set_no_sigpipe:
-                case darwin::fcntl_command::get_no_sigpipe:
                     if (!shared_state_->file_io.empty() ||
                         shared_state_->filesystem_renames_pending.load(std::memory_order_acquire))
                         return false;
                     [[fallthrough]];
+                case darwin::fcntl_command::set_no_cache:
+                case darwin::fcntl_command::set_read_ahead:
+                case darwin::fcntl_command::get_no_sigpipe:
+                case darwin::fcntl_command::add_detached_signatures:
+                case darwin::fcntl_command::add_file_signatures:
+                case darwin::fcntl_command::preallocate: // Unsupported on ARM32, returns EINVAL.
                 case darwin::fcntl_command::get_descriptor_flags:
                 case darwin::fcntl_command::set_descriptor_flags:
                 case darwin::fcntl_command::get_status_flags:

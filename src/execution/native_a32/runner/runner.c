@@ -254,6 +254,7 @@ static _Noreturn void finish(int status)
 
 static void write_stream(struct iovec *parts, size_t count);
 #include "run_exchange_io.h"
+#include "trampoline.h"
 
 static uint8_t *take_request_bytes(size_t size)
 {
@@ -643,18 +644,19 @@ static void stop_guest(struct Carrier *carrier, int signal_number, const siginfo
         __builtin_memcpy_inline(&carrier->stop_context, &context->uc_mcontext,
                                 sizeof(carrier->stop_context));
         result->signal_number = (uint16_t)signal_number;
-    } else if (!carrier->async && register_calls_enabled && register_count == ILEMU_A32_MAX_REGISTER_CALLS &&
-               (run_request.inline_data.entries[0] & ILEMU_A32_STOP_WHEN_FULL)) {
+    }
+    if (!parallel_run && !carrier->async && register_calls_enabled &&
+        register_count == ILEMU_A32_MAX_REGISTER_CALLS &&
+        (run_request.inline_data.entries[0] & ILEMU_A32_STOP_WHEN_FULL)) {
         result->reason = ILEMU_A32_JOURNAL_FULL;
         result->exception_pc = result->state.regs[15];
     } else if (verified_darwin_svc) {
-        // The exact RX instruction was already decoded for local service.
-        // Preserve the deferred group and full-journal boundaries above.
+        // The mirror literal may cover the original SVC, even at group stop.
         result->reason = ILEMU_A32_SVC;
         result->signal_number = SIGSYS;
         result->exception_pc = result->state.regs[15] - ((result->state.cpsr & THUMB) ? 2U : 4U);
         result->svc_immediate = 0x80U;
-    } else {
+    } else if (!parallel_run) {
         classify_stop(result, signal_number, info, &context->uc_mcontext);
     }
     carrier->phase = IDLE;
@@ -727,6 +729,8 @@ static void begin_run(uint32_t opcode)
     if (opcode == ILEMU_A32_RUN_REGISTER_CALLS)
         record_words = 0;
     register_calls_enabled = opcode == ILEMU_A32_RUN_REGISTER_CALLS;
+    if (trampoline_rw)
+        trampoline_rw->allow_copyout_tod = !register_calls_enabled;
 }
 
 static void reset_run_result(IlemuA32RunResult *result)
@@ -1183,7 +1187,7 @@ static bool sample_svc(mcontext_t *context)
 static bool read_monotonic(struct Carrier *carrier, uint64_t *now)
 {
     const struct ClockParts previous = carrier->monotonic_stamp;
-    const uint64_t ticks = runner_frequency ? runner_cntvct() : 0;
+    uint64_t ticks = runner_frequency ? runner_cntvct() : 0;
     const uint64_t delta = ticks - carrier->anchor_ticks;
     struct ClockParts stamp;
     if (carrier->anchor_ticks && ticks >= carrier->anchor_ticks && delta < runner_frequency) {
@@ -1194,19 +1198,27 @@ static bool read_monotonic(struct Carrier *carrier, uint64_t *now)
             ++stamp.seconds;
         }
     } else {
-        const long status = CALL(__NR_clock_gettime, CLOCK_MONOTONIC, &carrier->monotonic_stamp, 0);
-        const uint64_t end = runner_frequency ? runner_cntvct() : 0;
-        stamp = carrier->monotonic_stamp;
-        if (status || stamp.seconds > INT32_MAX || stamp.nanoseconds >= 1000000000U) {
-            carrier->monotonic_stamp = previous;
-            carrier->anchor_ticks = 0;
-            return false;
+        const uint32_t limit = runner_frequency >> 15;
+        uint64_t span;
+        for (unsigned attempt = 0; ; ++attempt) {
+            const long status = CALL(__NR_clock_gettime, CLOCK_MONOTONIC, &carrier->monotonic_stamp, 0);
+            span = (runner_frequency ? runner_cntvct() : 0) - ticks;
+            stamp = carrier->monotonic_stamp;
+            if (status || stamp.seconds > INT32_MAX || stamp.nanoseconds >= 1000000000U) {
+                carrier->monotonic_stamp = previous;
+                carrier->anchor_ticks = 0;
+                return false;
+            }
+            // Retry a cold sample once before leaving the guest clock unanchored.
+            if (span <= limit || !trampoline_rw || attempt)
+                break;
+            ticks = runner_cntvct();
         }
-        // Pair the kernel sample with the midpoint of the call. A preempted
-        // sample (> ~8 us) is useful now but too imprecise to extrapolate.
-        const uint64_t span = end - ticks;
-        carrier->anchor_ticks = span <= (runner_frequency >> 17) ? ticks + (span >> 1) : 0;
+        carrier->anchor_ticks = span <= limit ? ticks + (span >> 1) : 0;
         carrier->clock_anchor = stamp;
+        if (trampoline_rw && carrier->anchor_ticks)
+            publish_trampoline_clock(carrier->anchor_ticks,
+                (uint64_t)stamp.seconds * 1000000000U + stamp.nanoseconds);
     }
     // CLOCK_MONOTONIC can slew behind the counter. Keep the raw anchor
     // so a correction never accumulates across successive seconds.
@@ -1220,6 +1232,12 @@ static bool read_monotonic(struct Carrier *carrier, uint64_t *now)
 
 static bool read_guest_monotonic(struct Carrier *carrier, uint64_t *now)
 {
+    if (trampoline_rw) {
+        if (trampoline_clock(now, false))
+            return true;
+        carrier->anchor_ticks = 0;
+        return read_monotonic(carrier, now) && trampoline_clock(now, true);
+    }
     uint64_t value;
     if (!read_monotonic(carrier, &value))
         return false;
@@ -1414,6 +1432,10 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
     if (alternate->slot >= carrier_count)
         finish(1);
     struct Carrier *carrier = &carriers[alternate->slot];
+    bool verified_darwin_svc = false;
+    if (carrier->phase == GUEST && signal_number != ENTER_SIGNAL)
+        verified_darwin_svc = translate_trampoline(&context->uc_mcontext,
+            signal_number == SIGSYS && info->si_errno == SECCOMP_GUEST_SVC);
     if (signal_number == TIMEOUT_SIGNAL) {
         // Even a stale notification retires the cache. A pending timer
         // and a parent cancellation can coalesce into the same SIGUSR2.
@@ -1449,7 +1471,6 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
     if (carrier->phase != GUEST)
         finish(1);
 
-    bool verified_darwin_svc = false;
     if (signal_number == SIGSEGV) {
         if (carrier->async) {
             vm_op_lock();
@@ -1481,7 +1502,8 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
         // instruction. Decode once, keeping kernel dispatch priority.
         const bool kernel = carrier->request->reserved & ILEMU_A32_KERNEL_ENTRY;
         const bool batch = !carrier->async && svc_batch_opcode;
-        verified_darwin_svc = (kernel || batch) && darwin_svc(&context->uc_mcontext);
+        if (!verified_darwin_svc && (kernel || batch))
+            verified_darwin_svc = darwin_svc(&context->uc_mcontext);
         if (verified_darwin_svc &&
             ((kernel && enter_thread_kernel(carrier, &context->uc_mcontext)) ||
              (batch && serve_svc_batch(carrier, &context->uc_mcontext))))
@@ -2668,8 +2690,9 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
         invalidate_watchdog(carrier);
         if (!results[i].signal_number)
             finish(1);
-        classify_stop(&results[i], (int)results[i].signal_number,
-                      &carrier->stop_info, &carrier->stop_context);
+        if (results[i].reason != ILEMU_A32_SVC)
+            classify_stop(&results[i], (int)results[i].signal_number,
+                          &carrier->stop_info, &carrier->stop_context);
         carrier->request = NULL;
         carrier->result = NULL;
     }
@@ -2973,6 +2996,8 @@ static void resume_run(struct Carrier *carrier)
         error = carrier->run_error;
     svc_batch_opcode = 0;
     register_calls_enabled = false;
+    if (trampoline_rw)
+        trampoline_rw->allow_copyout_tod = 1;
     if (carrier->phase == REPLIED) {
         carrier->phase = IDLE;
         return;
@@ -3113,6 +3138,8 @@ static void restore_immutable(uint32_t count)
 
 static int reset_image(bool keep_immutable)
 {
+    if (trampoline_rw)
+        set_fast_traps(NULL, 0);
     if (read_shadow_ready) {
         const int error = syscall_error(CALL(__NR_mprotect,
             read_shadows, sizeof(read_shadows), PROT_NONE));
@@ -3238,31 +3265,25 @@ static bool capture_host_load_layout(void)
             first, after, head->p_flags & (PF_R | PF_W | PF_X),
         };
     }
-    // Report the extra dispatcher-only VMA to the same admission check
-    // as the private ELF segments. It has no Darwin mapping.
-    if (exchange) {
+    // Keep private VMAs in address order for the host admission check.
+    const struct { uintptr_t base; uint32_t pages, flags; } extra[] = {
+        { (uintptr_t)exchange, exchange_size / ILEMU_A32_PAGE_SIZE, PF_R | PF_W },
+        { staging_base, ILEMU_A32_MAX_READ_AHEAD, PF_R },
+        { (uintptr_t)trampoline_ro, 1, PF_R },
+        { (uintptr_t)trampoline_rw, 1, PF_R | PF_W },
+    };
+    for (unsigned n = 0; n < sizeof(extra) / sizeof(extra[0]); ++n) {
+        if (!extra[n].base)
+            continue;
         if (layout.count == ILEMU_A32_MAX_HOST_LOADS)
             return false;
-        const uint32_t first = (uintptr_t)exchange / ILEMU_A32_PAGE_SIZE;
-        unsigned index = layout.count++;
-        while (index && first < layout.loads[index - 1].first_page) {
-            layout.loads[index] = layout.loads[index - 1];
-            --index;
-        }
-        layout.loads[index] = (IlemuA32HostLoad) {
-            first, first + exchange_size / ILEMU_A32_PAGE_SIZE, PF_R | PF_W,
-        };
-    }
-    if (staging_base) {
-        if (layout.count == ILEMU_A32_MAX_HOST_LOADS)
-            return false;
-        const uint32_t first = staging_base / ILEMU_A32_PAGE_SIZE;
+        const uint32_t first = extra[n].base / ILEMU_A32_PAGE_SIZE;
         unsigned i = layout.count++;
         while (i && first < layout.loads[i - 1].first_page) {
             layout.loads[i] = layout.loads[i - 1];
             --i;
         }
-        layout.loads[i] = (IlemuA32HostLoad){ first, first + ILEMU_A32_MAX_READ_AHEAD, PF_R };
+        layout.loads[i] = (IlemuA32HostLoad){ first, first + extra[n].pages, extra[n].flags };
     }
     host_load_layout = layout;
     return layout.count != 0;
@@ -3327,6 +3348,8 @@ int main(void)
         if (staging != MAP_FAILED)
             staging_base = (uintptr_t)staging;
     }
+    if (!error && extended_hello && runner_frequency)
+        prepare_trampolines();
     have_host_load_layout = !error && capture_host_load_layout();
     if (!error) {
         read_shadow_available =
@@ -3358,6 +3381,8 @@ int main(void)
     };
     const IlemuA32HelloV2 greeting = { hello,
         ILEMU_A32_EXT_TRACKED_READ_REPAIR |
+        (trampoline_ro && threads_available && runner_frequency && have_host_load_layout ?
+            ILEMU_A32_EXT_FAST_TRAMPOLINES : 0) |
         (threads_available && staging_base && have_host_load_layout ? ILEMU_A32_EXT_ASYNC_CHANNELS : 0) |
         ILEMU_A32_EXT_KEEP_IMMUTABLE | ILEMU_A32_EXT_REPLY_FUTEX | ILEMU_A32_EXT_COMPACT_CALLS | ILEMU_A32_EXT_IMMUTABLE | ILEMU_A32_EXT_MAP_DATA | ILEMU_A32_EXT_PRIVATE_WRITE_REPAIR | ILEMU_A32_EXT_CALL_INLINE |
             (threads_available ? ILEMU_A32_EXT_KERNEL_ENTRY | ILEMU_A32_EXT_THREAD_VIEW | ILEMU_A32_EXT_TIMEOFDAY_COPYOUT : 0) };
@@ -3385,6 +3410,7 @@ static _Noreturn void command_loop(struct Carrier *owner)
         const bool locked = async_open && !run;
         const bool destructive = locked && (header.status || header.opcode == ILEMU_A32_UNMAP ||
             header.opcode == ILEMU_A32_PUSH || header.opcode == ILEMU_A32_PULL ||
+            header.opcode == ILEMU_A32_SET_FAST_TRAPS ||
             header.opcode == ILEMU_A32_RESET_IMAGE || header.opcode == ILEMU_A32_RESET_KEEP_IMMUTABLE ||
             header.opcode == ILEMU_A32_READ_SHADOW_REVOKE || header.opcode == ILEMU_A32_QUIESCE ||
             (header.opcode == ILEMU_A32_MAP_DATA &&
@@ -3462,12 +3488,26 @@ static _Noreturn void command_loop(struct Carrier *owner)
         case ILEMU_A32_RUN_INLINE_BATCH_V2:
             handle_run(owner, &header, NULL, NULL, 0);
             break;
+        case ILEMU_A32_SET_FAST_TRAPS: {
+            IlemuA32FastTrapSpec sites[ILEMU_A32_TRAMP_COUNT];
+            if (!trampoline_rw || !threads_available || !have_host_load_layout ||
+                header.payload_size > sizeof(sites) || header.payload_size % sizeof(*sites) ||
+                !read_all(sites, header.payload_size))
+                finish(1);
+            set_fast_traps(sites, header.payload_size / sizeof(*sites));
+            reply(header.opcode, 0, &trampoline_table, sizeof(trampoline_table));
+            break;
+        }
         case ILEMU_A32_SET_KERNEL_VIEW: {
             IlemuKernelView kernel_view = {0};
             if ((header.payload_size != sizeof(kernel_view) &&
                  header.payload_size != offsetof(IlemuKernelView, thread_self_id)) ||
                 !read_all(&kernel_view, header.payload_size))
                 finish(1);
+            if (trampoline_rw && trampoline_view(&kernel_view)) {
+                uint64_t now;
+                read_monotonic(owner, &now);
+            }
             const uint32_t next = kernel_view_idx ^ 1;
             kernel_views[next] = kernel_view;
             __atomic_store_n(&kernel_view_idx, next, __ATOMIC_RELEASE);

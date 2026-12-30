@@ -218,7 +218,7 @@ std::optional<Lifecycle::SynchronousReply> Lifecycle::try_synchronous_locked(
         identifier == id(Routine::mach_port_allocate) ? 40U : 36U);
     const auto size = request_size(identifier);
     const auto destination = mach_ipc::validate_task_rpc_locked(
-        memory, state, process, registers, bits, reply_name, size, capacity, false, bytes);
+        memory, state, process, registers, bits, reply_name, size, capacity, false, bytes, !captured.empty());
     if (!destination)
         return std::nullopt;
     state.mach_port_objects.make_send_once(destination->reply_object);
@@ -230,7 +230,7 @@ std::optional<Lifecycle::SynchronousReply> Lifecycle::try_synchronous_locked(
     if (resolve_name_with_right(state, process.pid, reply_name,
             xnu::ipc::Right::Receive) == reply_object &&
         state.mach_port_objects.contains(reply_object) &&
-        queue != state.mach_queues.end() && queue->second.empty() &&
+        (queue == state.mach_queues.end() || queue->second.empty()) &&
         memory.accessible(receive_address, capacity, MemoryPermission::Write)) {
         const std::array<std::uint32_t, 4> payload { 0U, 1U, result.error,
             result.name };

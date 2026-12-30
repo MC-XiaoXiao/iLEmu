@@ -246,6 +246,7 @@ public:
     {
         return content_identity_;
     }
+    [[nodiscard]] std::span<const std::byte> byte_span() const noexcept;
     [[nodiscard]] std::uint64_t file_size() const noexcept
     {
         return bytes_                 ? bytes_->size()
@@ -349,7 +350,6 @@ private:
         std::string_view class_name, std::string_view selector,
         bool class_method, const VmStringResolver& external_string,
         const VmWordResolver& external_word) const;
-    [[nodiscard]] std::span<const std::byte> byte_span() const noexcept;
 
     std::filesystem::path path_;
     // Parsing owns one immutable byte snapshot. File-backed read-only pages

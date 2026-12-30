@@ -68,14 +68,16 @@ std::optional<DarwinWorkqueueItem> DarwinPthreadRuntime::take_workitem(
 {
     if (!workqueue_open_)
         return std::nullopt;
+    // Admission probes must not publish limit changes on serial fallback.
+    auto limits = workqueue_limit_flags_;
     const auto constrained_allowed =
         can_schedule_workitem(false, returning_processor);
     if (constrained_allowed)
-        workqueue_limit_flags_ &= static_cast<std::uint8_t>(~workqueue_constrained_limit);
+        limits &= static_cast<std::uint8_t>(~workqueue_constrained_limit);
     const bool total_limited = requires_new_worker &&
         workers_.size() >= maximum_workqueue_workers;
     if (!total_limited)
-        workqueue_limit_flags_ &= static_cast<std::uint8_t>(~workqueue_total_limit);
+        limits &= static_cast<std::uint8_t>(~workqueue_total_limit);
     // libpthread schedules overcommit requests independently of constrained
     // capacity. Leave blocked requests queued while selecting the first
     // eligible request in priority/FIFO order, including within one bucket.
@@ -94,12 +96,12 @@ std::optional<DarwinWorkqueueItem> DarwinPthreadRuntime::take_workitem(
             if (!unconstrained && active_count >= target_concurrency_[item.priority])
                 continue;
             if (total_limited) {
-                workqueue_limit_flags_ |= workqueue_total_limit;
+                limits |= workqueue_total_limit;
                 continue;
             }
             if (!unconstrained && !constrained_allowed) {
                 if (requires_new_worker)
-                    workqueue_limit_flags_ |= workqueue_constrained_limit;
+                    limits |= workqueue_constrained_limit;
                 continue;
             }
             if (requires_new_worker && !should_create_worker(
@@ -111,10 +113,14 @@ std::optional<DarwinWorkqueueItem> DarwinPthreadRuntime::take_workitem(
         if (ready == queue.end())
             continue;
         const auto item = *ready;
-        if (!peek)
+        if (!peek) {
+            workqueue_limit_flags_ = limits;
             queue.erase(ready);
+        }
         return item;
     }
+    if (!peek)
+        workqueue_limit_flags_ = limits;
     return std::nullopt;
 }
 

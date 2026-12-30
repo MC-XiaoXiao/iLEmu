@@ -5,8 +5,65 @@
 #include "kernel/kernel.hpp"
 #include <system_error>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <linux/fs.h>
+#endif
 
 namespace ilemu {
+bool CompatibilityKernel::try_lane_file_read(Cpu& cpu, std::uint32_t fd, bool positioned)
+{
+    const auto& r = cpu.registers();
+    const auto position = std::uint64_t { r[3] } | (std::uint64_t { r[4] } << 32U);
+    if (positioned && position > INT64_MAX) {
+        bsd_error(cpu, darwin::error::invalid_argument);
+        return true;
+    }
+    if (const auto flags = file_status_flags_.find(fd); flags != file_status_flags_.end() &&
+        (flags->second & darwin::open_flag::access_mode) == darwin::open_flag::write_only) {
+        bsd_error(cpu, darwin::error::bad_file_descriptor);
+        return true;
+    }
+    if (!r[2]) {
+        bsd_success(cpu, 0);
+        return true;
+    }
+#if defined(SYS_preadv2) && defined(RWF_NOWAIT)
+    // FIFO start samples the cursor under file_io_mutex. Exclude admission
+    // until the inline transfer has committed, including across dup/fork.
+    const std::unique_lock admission { shared_state_->file_io_mutex, std::try_to_lock };
+    if (!admission || !shared_state_->file_io.empty())
+        return false;
+    auto& cursor = file_offsets_.at(fd);
+    const auto guard = positioned ? std::unique_lock<std::mutex> {} : cursor.lock();
+    const std::uint64_t offset = positioned ? position : static_cast<std::uint64_t>(cursor);
+    // preadv2 treats -1 as an instruction to use the host descriptor cursor.
+    if (offset > INT64_MAX)
+        return false;
+    const auto host = regular_file_open_descriptions_.at(fd)->host_descriptor();
+    auto bytes = std::make_unique_for_overwrite<std::byte[]>(r[2]);
+    iovec buffer { bytes.get(), r[2] };
+    // Older Android libc lacks preadv2. A cold page or unsupported host
+    // filesystem leaves both guest memory and the shared cursor untouched.
+    const auto count = ::syscall(SYS_preadv2, host, &buffer, 1,
+        static_cast<unsigned long>(offset), static_cast<unsigned long>(offset >> 32U), RWF_NOWAIT);
+    if (count < 0)
+        return false;
+    const auto transferred = static_cast<std::uint32_t>(count);
+    if (!positioned)
+        cursor = offset + transferred;
+    if (!memory_.copy_to_user(r[1], { bytes.get(), transferred }))
+        bsd_error(cpu, darwin::error::bad_address);
+    else
+        bsd_success(cpu, transferred);
+    return true;
+#else
+    return false;
+#endif
+}
+
 std::shared_ptr<FileIoOperation> CompatibilityKernel::prepare_file_io(Cpu& cpu,
     std::uint32_t fd, FileIoOperation::Kind kind, std::uint32_t address,
     std::size_t size, std::optional<std::uint64_t> position,

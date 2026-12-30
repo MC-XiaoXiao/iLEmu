@@ -13,14 +13,15 @@
 #include "mach/mig_wire_abi.hpp"
 #include "mach/vm_map_mig_ids.hpp"
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
-#include <vector>
 
 #include "../support.hpp"
+#include "region.hpp"
 #include "wire_format.hpp"
 #include "wire_reply.hpp"
 
@@ -34,8 +35,6 @@ namespace {
     constexpr std::uint32_t basic_info_flavor = 10U;
     constexpr std::uint32_t basic_info_64_word_count = 9U;
     constexpr std::uint32_t basic_info_word_count = 8U;
-    constexpr std::uint32_t vm_region_identifier = 3800U;
-    constexpr std::uint32_t mach_vm_region_identifier = 4816U;
     constexpr std::uint32_t kern_invalid_argument = 4U;
 
     [[nodiscard]] std::uint32_t darwin_permissions(MemoryPermission permissions)
@@ -50,27 +49,81 @@ namespace {
         return result;
     }
 
+    constexpr std::uint32_t region_word_count(std::uint32_t flavor)
+    {
+        return flavor == basic_info_64_flavor ? basic_info_64_word_count
+            : flavor == basic_info_flavor ? basic_info_word_count : 0U;
+    }
+
+    constexpr std::uint32_t region_reply_size(std::uint32_t width, std::uint32_t count)
+    {
+        return darwin::mig_wire::complex_reply_word(1, 0) + 2U * width + 4U + count * 4U;
+    }
+
+    // The legacy provider writes an in-place complex reply with one null
+    // object descriptor, followed by NDR and outputs without a RetCode.
+    bool write_region_reply(AddressSpace& memory, std::uint32_t buffer,
+        std::uint32_t port, std::uint32_t identifier, std::uint32_t width,
+        std::uint32_t count, const AddressSpace::MappingRegion& region)
+    {
+        using namespace darwin::mig_wire;
+        constexpr auto maximum_words = region_reply_size(8U, basic_info_64_word_count) / 4U;
+        const auto size = region_reply_size(width, count);
+        std::array<std::uint32_t, maximum_words> words {
+            message_bits(disposition_move_send_once, 0, true), size, port, 0U, 0U,
+            identifier + 100U, 1U, 0U, 0U, port_descriptor_metadata(disposition_move_send),
+            0U, 1U
+        };
+        auto index = complex_reply_word(1, 0) / 4U;
+        // Both the base and span fit in 32 bits. Wide fields have zero high words.
+        words[index] = region.address;
+        index += width / 4U;
+        words[index] = static_cast<std::uint32_t>(region.end - region.address);
+        index += width / 4U;
+        words[index++] = count;
+        words[index++] = darwin_permissions(region.permissions);
+        words[index++] = darwin_permissions(region.maximum_permissions);
+        words[index] = static_cast<std::uint32_t>(region.inheritance);
+        return write_words(memory, buffer, std::span { words }.first(size / 4U));
+    }
+
 } // namespace
+
+std::optional<std::uint32_t> vm_mig::Region::try_synchronous_locked(AddressSpace& memory,
+    DarwinVersion version, std::span<const std::uint32_t> registers,
+    std::span<const std::byte> request)
+{
+    const auto identifier = read_little_word(request, 20U);
+    const auto width = MachVmWireFormat::for_interface(
+        identifier == mach_vm_region_identifier, version).address_size();
+    constexpr auto payload = darwin::mig_wire::simple_request_payload_base;
+    if (request.size() != payload + width + 8U ||
+        (width == 8U && read_little_word(request, payload + 4U)))
+        return std::nullopt;
+    const auto count = region_word_count(read_little_word(request, payload + width));
+    if (!count || read_little_word(request, payload + width + 4U) < count ||
+        registers[3] < region_reply_size(width, count) + darwin::mig_wire::trailer_minimum_size)
+        return std::nullopt;
+    const auto region = memory.mapping_region_at_or_after(read_little_word(request, payload));
+    if (!region || region->end - region->address > UINT32_MAX)
+        return std::nullopt;
+    return write_region_reply(memory, registers[0], registers[4], identifier, width, count, *region)
+        ? kern_success : mach_receive_invalid_data;
+}
 
 bool CompatibilityKernel::dispatch_mach_vm_region_message(
     Cpu& cpu, const MachMessageRequest& request)
 {
-    using xnu::mig::vm_map::Routine;
-    const auto is_vm_region = request.identifier == vm_region_identifier;
-    const auto is_mach_vm = request.identifier == mach_vm_region_identifier;
-    if (request.identifier != mig_message_id(Routine::vm_region_64) &&
-        !is_vm_region && !is_mach_vm) {
+    if (!vm_mig::Region::handles(request.identifier))
         return false;
-    }
-
+    const auto is_vm_region = request.identifier == mig_message_id(xnu::mig::vm_map::Routine::vm_region);
+    const auto is_mach_vm = request.identifier == vm_mig::Region::mach_vm_region_identifier;
     auto& registers = cpu.registers();
     const auto profile = MachVmWireFormat::for_interface(
         is_mach_vm, shared_state_->darwin_version);
     const auto width = profile.address_size();
     constexpr auto payload = darwin::mig_wire::simple_request_payload_base;
     const auto region_request_size = payload + width + 8U;
-    const auto region_reply_prefix_size =
-        darwin::mig_wire::complex_request_word(1, 0) + 2U * width + 4U;
     if (registers[2] < region_request_size) {
         registers[0] = mach_receive_invalid_data;
         return true;
@@ -85,10 +138,7 @@ bool CompatibilityKernel::dispatch_mach_vm_region_message(
         return true;
     }
 
-    const auto requested_count =
-        *flavor == basic_info_64_flavor
-            ? basic_info_64_word_count
-            : (*flavor == basic_info_flavor ? basic_info_word_count : 0U);
+    const auto requested_count = region_word_count(*flavor);
     std::optional<std::uint32_t> target_pid;
     {
         std::lock_guard lock { shared_state_->mach_mutex };
@@ -133,51 +183,9 @@ bool CompatibilityKernel::dispatch_mach_vm_region_message(
         return fail_kernel(kern_invalid_address);
     }
 
-    const auto reply_size =
-        region_reply_prefix_size +
-        requested_count * static_cast<std::uint32_t>(sizeof(std::uint32_t));
-    if (registers[3] < reply_size) {
-        registers[0] = mach_receive_invalid_data;
-        return true;
-    }
-
-    const auto protection = darwin_permissions(region->permissions);
-    std::vector<std::uint32_t> info {
-        protection,
-        darwin_permissions(region->maximum_permissions),
-        static_cast<std::uint32_t>(region->inheritance),
-        0U,
-        0U,
-        0U,
-    };
-    if (*flavor == basic_info_64_flavor)
-        info.push_back(0U);
-    info.push_back(0U);
-    info.push_back(0U);
-
-    std::vector<std::uint32_t> reply {
-        darwin::mig_wire::message_bits(
-            darwin::mig_wire::disposition_move_send_once, 0, true),
-        reply_size,
-        request.local_port,
-        0U,
-        0U,
-        request.identifier + 100U,
-        1U,
-        0U,
-        0U,
-        darwin::mig_wire::port_descriptor_metadata(
-            darwin::mig_wire::disposition_move_send),
-        0U,
-        1U,
-    };
-    // A complex MIG success reply has no RetCode between NDR and outputs.
-    // Error replies use the ordinary simple NDR/RetCode form instead.
-    profile.append_address(reply, region->address);
-    profile.append_address(reply, region->end - region->address);
-    reply.push_back(requested_count);
-    reply.insert(reply.end(), info.begin(), info.end());
-    if (!write_words(memory_, request.address, reply)) {
+    if (registers[3] < region_reply_size(width, requested_count) ||
+        !write_region_reply(memory_, request.address, request.local_port, request.identifier,
+            width, requested_count, *region)) {
         registers[0] = mach_receive_invalid_data;
         return true;
     }
@@ -191,7 +199,7 @@ bool CompatibilityKernel::dispatch_mach_vm_region_message(
                       " requested=" + std::to_string(*address) +
                       " address=" + std::to_string(region->address) +
                       " size=" + std::to_string(region->end - region->address) +
-                      " protection=" + std::to_string(protection) +
+                      " protection=" + std::to_string(darwin_permissions(region->permissions)) +
                       " flavor=" + std::to_string(*flavor) + " result=0\n");
     }
     registers[0] = kern_success;

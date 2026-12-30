@@ -3796,6 +3796,7 @@ void EmulatorSession::run()
     bool retry_async_shared = false;
     unsigned consecutive_poll_epoch_retries { };
     std::uint64_t previous_mach_poll { };
+    PollDirtySet::Mask mach_subscribers {};
     std::uint64_t polled_page_completions { };
     std::uint64_t last_input_observed { };
     const auto& hid_queue = initial_runtime->kernel->hid_event_queue();
@@ -5225,6 +5226,11 @@ void EmulatorSession::run()
                 const auto outcome = pending_event_candidates.empty()
                     ? scan : kernel.finish_event_poll_delivery();
                 poll_index.record(runtime_slot, kernel.event_poll_gate(), outcome);
+                if (runtime_slot < PollDirtySet::capacity) {
+                    auto& word = mach_subscribers[runtime_slot / 64];
+                    const auto bit = std::uint64_t { 1 } << (runtime_slot % 64);
+                    word = kernel.has_mach_poll_subscriptions() ? word | bit : word & ~bit;
+                }
             }
         };
         const bool host_io_changed =
@@ -5264,22 +5270,24 @@ void EmulatorSession::run()
             if (fast_refill) {
                 // Only advance the two interests serviced here. A deferred
                 // VM republishes its dirty bit when its last worker returns.
-                const bool probe_due = EventPollGate::host_ns(loop_host_now) >= poll_index.next_host_deadline() ||
+                const auto host_ns = EventPollGate::host_ns(loop_host_now);
+                const bool probe_due = host_ns >= poll_index.next_host_deadline() ||
                     loop_guest_now_est >= poll_index.next_guest_deadline();
                 service_async_shared = host_io_changed || retry_async_shared ||
-                    poll_kernel.poll_epoch().io != previous_poll_epoch->io;
+                    poll_kernel.indexed_io_generation() != previous_poll_epoch->io;
                 bool io_changed = false;
                 if (service_async_shared) {
                     poll_kernel.service_shared_events();
-                    const auto epoch = poll_kernel.poll_epoch();
-                    io_changed = std::exchange(previous_poll_epoch->io, epoch.io) != epoch.io;
-                    file_changed = std::exchange(previous_poll_epoch->file, epoch.file) != epoch.file;
+                    const auto io = poll_kernel.indexed_io_generation();
+                    const auto file = poll_kernel.indexed_file_generation();
+                    io_changed = std::exchange(previous_poll_epoch->io, io) != io;
+                    file_changed = std::exchange(previous_poll_epoch->file, file) != file;
                 }
                 if (io_changed || file_changed || probe_due) {
                     poll_index.begin(*poll_dirty, false, io_changed, false, file_changed,
                         false, false, false, false, false, polled_runtime_count);
                     if (probe_due)
-                        poll_index.include_deadlines(loop_guest_now_est, EventPollGate::host_ns(loop_host_now));
+                        poll_index.include_deadlines(loop_guest_now_est, host_ns);
                 } else if (!poll_index.begin_dirty(*poll_dirty, polled_runtime_count) && !service_async_shared) {
                     serial_phase.checkpoint(PerfLatencyKind::RuntimePacing);
                     poll_complete = true;
@@ -5287,7 +5295,7 @@ void EmulatorSession::run()
                 }
             } else if (indexed_polling) {
                 // Sample before service so changes during the traversal remain pending.
-                full_poll = full_poll || poll_kernel.mach_topology_changed_since(previous_mach_poll);
+                const bool mach_topology = poll_kernel.mach_topology_changed_since(previous_mach_poll);
                 polled_hid_delivery = hid_delivery;
                 const auto poll_epoch = poll_kernel.poll_epoch();
                 const bool io_changed = !previous_poll_epoch || previous_poll_epoch->io != poll_epoch.io;
@@ -5302,6 +5310,15 @@ void EmulatorSession::run()
                 previous_poll_epoch = poll_epoch;
                 retry_async_shared = false;
                 poll_kernel.service_shared_events();
+                // An unresolved topology change affects every subscribed object.
+                // Untracked waits use the index's broad Mach interest instead.
+                if (poll_reindex)
+                    mach_subscribers.fill(0);
+                if (mach_topology && !full_poll) {
+                    for (std::size_t w = 0; w < mach_subscribers.size(); ++w)
+                        if (mach_subscribers[w])
+                            poll_dirty->words[w].fetch_or(mach_subscribers[w], std::memory_order_relaxed);
+                }
                 if (poll_reindex || indexed_runtime_count != polled_runtime_count) {
                     // reindex acquires any notification sent before the slot
                     // existed. Force its first visit even without a producer.
@@ -5317,7 +5334,7 @@ void EmulatorSession::run()
                 }
                 poll_index.begin(*poll_dirty, full_poll, io_changed, hid_changed, file_changed,
                     vnode_changed, process_changed, fsevents_changed, graphics_changed,
-                    mach_since != polled_mach_generation, polled_runtime_count);
+                    mach_topology || mach_since != polled_mach_generation, polled_runtime_count);
             }
             if (full_poll)
                 poll_index.selections.full += polled_runtime_count;
@@ -5355,8 +5372,8 @@ void EmulatorSession::run()
                 // can wake peers without a host completion. Indexed pipe and
                 // socket-pair notifications use dirty bits, outside epoch.io.
                 if (service_async_shared || first_slot < polled_runtime_count) {
-                    const auto after = poll_kernel.poll_epoch();
-                    retry_async_shared = after.file != previous_poll_epoch->file || after.io != previous_poll_epoch->io;
+                    retry_async_shared = poll_kernel.indexed_io_generation() != previous_poll_epoch->io ||
+                        poll_kernel.indexed_file_generation() != previous_poll_epoch->file;
                 }
                 poll_complete = true;
                 break;

@@ -140,7 +140,32 @@ enum {
     ILEMU_A32_OPEN_ASYNC_CHANNEL = 39,
     ILEMU_A32_QUIESCE = 40,
     ILEMU_A32_INTERRUPT_CHANNEL = 41,
+    ILEMU_A32_SET_FAST_TRAPS = 42,
 };
+
+enum IlemuA32TrampKind {
+    ILEMU_A32_TRAMP_MACH_ABSOLUTE_TIME,
+    ILEMU_A32_TRAMP_GETTIMEOFDAY_REG,
+    ILEMU_A32_TRAMP_KDEBUG_TRACE,
+    ILEMU_A32_TRAMP_KDEBUG_TRACE_10,
+    ILEMU_A32_TRAMP_GETTID,
+    ILEMU_A32_TRAMP_GETUID,
+    ILEMU_A32_TRAMP_GETEUID,
+    ILEMU_A32_TRAMP_GETGID,
+    ILEMU_A32_TRAMP_GETEGID,
+    ILEMU_A32_TRAMP_ISSETUGID,
+    ILEMU_A32_TRAMP_MACH_ABSOLUTE_TIME_ALT,
+    ILEMU_A32_TRAMP_COUNT,
+};
+
+typedef struct {
+    uint32_t stub_pc;
+    uint8_t kind, svc_offset, tail_offset, reserved;
+} IlemuA32FastTrapSpec;
+
+typedef struct {
+    uint32_t entry_pc[ILEMU_A32_TRAMP_COUNT];
+} IlemuA32TrampolineTable;
 
 enum {
     ILEMU_A32_READ = 1,
@@ -265,6 +290,7 @@ enum {
     ILEMU_A32_EXT_ASYNC_CHANNELS = 8192U,
     /* MAP_ZERO/DATA/RANGE repairs may install a tracked, read-only guard. */
     ILEMU_A32_EXT_TRACKED_READ_REPAIR = 16384U,
+    ILEMU_A32_EXT_FAST_TRAMPOLINES = 32768U,
 };
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.
