@@ -228,6 +228,8 @@ public:
     void protect(std::uint32_t base, unsigned permissions);
     void unmap(std::uint32_t base, std::uint32_t size = ILEMU_A32_PAGE_SIZE);
     bool reset_image();
+    bool supports_fast_trampolines() const noexcept { return fast_trampolines_; }
+    std::optional<IlemuA32TrampolineTable> set_fast_traps(std::span<const IlemuA32FastTrapSpec> sites);
     bool keeps_immutable() const noexcept { return keep_immutable_; }
     void restore_immutable(IlemuA32Range range)
     {
@@ -349,6 +351,7 @@ private:
     bool thread_view_supported_ = false;
     IlemuA32ThreadView thread_view_ {};
     bool kernel_entry_supported_ = false;
+    bool fast_trampolines_ = false;
     bool timeofday_copyout_supported_ = false;
     std::optional<IlemuKernelView> kernel_view_;
     bool call_inline_supported_ = false;

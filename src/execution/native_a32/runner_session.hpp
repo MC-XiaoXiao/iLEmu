@@ -269,6 +269,8 @@ public:
         alias_writers_.clear();
         scratch().neighbors.clear();
         pages_.clear();
+        trampoline_table_.reset();
+        fast_traps_.clear();
         reset_extent_cache();
         extents_.clear();
         stale_count_ = 0;
@@ -396,7 +398,11 @@ public:
         // The caller holds both the VM lease (no running peer) and the
         // session mutex. A clean turn never issues a runner VM operation.
         const auto stamps = memory.refresh_stamps();
-        if (!trim_error_ && !stale_count_ && changed_pages().empty() && !needs_full_refresh() &&
+        const auto sites = memory.fast_trap_sites();
+        const bool sync_traps = runner.supports_fast_trampolines() &&
+            (sites.size() != fast_traps_.size() || (!sites.empty() &&
+                std::memcmp(sites.data(), fast_traps_.data(), sites.size_bytes()) != 0));
+        if (!sync_traps && !trim_error_ && !stale_count_ && changed_pages().empty() && !needs_full_refresh() &&
             !full_next_ && !range_next_ && stamps.descriptor && stamps.descriptor == descriptor_generation_ &&
             !canonical_scan_ && (canonical_pages_.empty() ||
                 (stamps.canonical && stamps.canonical == canonical_observer_stamp_)) &&
@@ -412,6 +418,17 @@ public:
         if (const auto reason = before_pending(); reason != StopReason::None)
             return reason;
         std::unique_lock stopped(vm_quiesce_mutex_);
+        if (sync_traps) {
+            static_assert(sizeof(NativeFastTrapSite) == sizeof(IlemuA32FastTrapSpec));
+            static_assert(std::size(native_fast_trap_signatures) == ILEMU_A32_TRAMP_COUNT);
+            std::array<IlemuA32FastTrapSpec, ILEMU_A32_TRAMP_COUNT> specs;
+            for (std::size_t i = 0; i < sites.size(); ++i) {
+                const auto& site = sites[i];
+                specs[i] = { site.address, site.kind, site.svc_offset, site.tail_offset, 0 };
+            }
+            trampoline_table_ = runner.set_fast_traps(std::span(specs).first(sites.size()));
+            fast_traps_.assign(sites.begin(), sites.end());
+        }
         const auto reason = refresh_pending(memory, checkpoint, stamps);
         if (reason == StopReason::None)
             refresh_read_shadows(memory);
@@ -419,6 +436,26 @@ public:
     }
 
 private:
+    void patch_fast_traps(std::uint32_t base, NativePage& page) const
+    {
+        if (!trampoline_table_ || page.permissions != (ILEMU_A32_READ | ILEMU_A32_EXEC) ||
+            page.shared_storage)
+            return;
+        for (const auto& site : fast_traps_) {
+            if (page_base(site.address) != base)
+                continue;
+            auto stub = std::span(page.bytes).subspan(site.address - base);
+            const auto& signature = native_fast_trap_signatures[site.kind];
+            if (signature.svc_offset != site.svc_offset || signature.tail_offset != site.tail_offset ||
+                !signature.matches(stub))
+                continue;
+            // Only this session's copy contains the runner's relocated entry.
+            const std::uint32_t patch[] { 0xe51ff004U, trampoline_table_->entry_pc[site.kind] };
+            std::memcpy(stub.data(), patch, sizeof(patch));
+            page.immutable_image.reset();
+        }
+    }
+
     StopReason refresh_pending(NativeMemoryLease& memory, const auto& checkpoint,
         const NativeMemoryLease::RefreshStamps& stamps)
     {
@@ -903,6 +940,7 @@ public:
             acknowledge_page(base);
             return { {}, existing };
         }
+        patch_fast_traps(base, *result.page);
         auto alias = result.page->shared_storage ? ensure_data_alias(memory, base, *result.page) : nullptr;
         // Acknowledging a hardware write must not have to allocate. Reserve
         // enough journal slots before presenting another page to the helper.
@@ -2027,6 +2065,7 @@ private:
                 bytes.reserve(max_pages * native_page_size);
                 bytes.insert(bytes.end(), demand.bytes.begin(), demand.bytes.end());
             }
+            patch_fast_traps(next, *page);
             // Pack each page once and retain only its final mirror or pin.
             bytes.insert(bytes.end(), page->bytes.begin(), page->bytes.end());
             neighbors.emplace_back(std::move(*page));
@@ -2386,6 +2425,7 @@ private:
     {
         const auto base = page->first;
         auto& old = page->second;
+        patch_fast_traps(base, updated);
         // Borrow the existing pin for an unchanged mapping. Only an actual
         // alias transition needs to acquire and transfer another reference.
         const bool reconsider = old.shared_storage != updated.shared_storage ||
@@ -2469,6 +2509,8 @@ private:
     bool read_shadow_enabled_ = runner.supports_read_shadow();
     std::map<std::uint32_t, NativePage> read_shadows_;
     MirrorPageMap pages_;
+    std::vector<NativeFastTrapSite> fast_traps_;
+    std::optional<IlemuA32TrampolineTable> trampoline_table_;
     std::exception_ptr trim_error_;
     std::vector<SharedPage> shared_pages_;
     std::size_t untracked_shared_pages_ = 0;

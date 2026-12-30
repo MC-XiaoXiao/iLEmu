@@ -108,6 +108,7 @@ public:
 
     // The native runner checks this fixed image address on session startup.
     void set_native_image_probe_address(std::uint32_t address);
+    void set_native_fast_traps(std::vector<execution::NativeFastTrapSite> sites);
     // Strengthen the verified ARMv6 unlock store in the runner's RX copy.
     // The firmware, checked reads and the software CPU keep the original STR.
     void set_native_release_store(std::uint32_t entry,
@@ -1209,6 +1210,7 @@ private:
         FirmwareRoutine routine;
     };
     std::optional<NativeReleaseStore> native_release_store_;
+    std::vector<execution::NativeFastTrapSite> native_fast_traps_;
     bool native_exec_after_worker_ = false;
     bool native_layout_staging_exec_ = false;
     bool writable_page_locked(std::uint32_t address) const;

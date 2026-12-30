@@ -232,6 +232,11 @@ public:
         return result;
     }
 
+    std::span<const execution::NativeFastTrapSite> fast_trap_sites() const noexcept override
+    {
+        return memory_.native_fast_traps_;
+    }
+
     bool match_preserved_immutable(std::uint32_t base, std::uint32_t size,
         std::uint8_t permissions, const std::byte* bytes) override
     {
@@ -259,6 +264,9 @@ public:
             if (release >= base && release < end)
                 return false;
         }
+        for (const auto& site : fast_trap_sites())
+            if (site.address >= base && site.address < end)
+                return false;
         const auto atlas = memory_.atlas_pages_.lower_bound(base);
         if (atlas != memory_.atlas_pages_.end() && atlas->first < end)
             return false;
@@ -299,15 +307,19 @@ public:
             std::min<std::uint64_t>(std::uint64_t { window } + limit, UINT32_MAX)));
         if (base >= max_va)
             return {};
-        if (memory_.native_release_store_) {
-            const auto release = native_page_base(memory_.native_release_store_->entry);
-            if (release == base)
-                return {};
-            if (release < base)
-                min_va = std::max(min_va, release + page_size);
+        const auto exclude = [&](std::uint32_t address) {
+            const auto page = native_page_base(address);
+            if (page < base)
+                min_va = std::max(min_va, page + page_size);
             else
-                max_va = std::min(max_va, release);
-        }
+                max_va = std::min(max_va, page);
+        };
+        if (memory_.native_release_store_)
+            exclude(memory_.native_release_store_->entry);
+        for (const auto& site : fast_trap_sites())
+            exclude(site.address);
+        if (base >= max_va)
+            return {};
 
         auto first = base;
         auto end = base + page_size;
@@ -1233,6 +1245,31 @@ void AddressSpace::set_native_image_probe_address(std::uint32_t address)
     auto lock = write_lock();
     native_image_probe_address_ = address;
     native_layout_staging_exec_ = false;
+}
+
+void AddressSpace::set_native_fast_traps(std::vector<execution::NativeFastTrapSite> sites)
+{
+    auto lock = write_lock();
+    const auto invalidate = [&](std::uint32_t base) {
+        note_native_page_change_locked(base);
+        native_write_tracked_pages_.erase_range(base, std::uint64_t { base } + page_size);
+    };
+    for (const auto& site : sites) {
+        const auto old = std::ranges::find(native_fast_traps_, site.kind,
+            &execution::NativeFastTrapSite::kind);
+        const auto base = native_page_base(site.address);
+        if (old == native_fast_traps_.end()) {
+            native_fast_traps_.push_back(site);
+        } else {
+            if (*old == site)
+                continue;
+            const auto previous = native_page_base(old->address);
+            if (previous != base)
+                invalidate(previous);
+            *old = site;
+        }
+        invalidate(base);
+    }
 }
 
 void AddressSpace::set_native_release_store(std::uint32_t entry,

@@ -1606,6 +1606,9 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
     // generation, including split members. Ordinary mmap still revalidates.
     const auto* cache = shared_cache_mapping ? dyld_shared_cache_.get()
                                              : dyld_shared_cache_for(image_path, descriptor);
+    const auto& signatures = execution::native_fast_trap_signatures;
+    // The last slot belongs to dyld's private copy of _mach_absolute_time.
+    constexpr std::uint8_t dyld_kind = std::size(signatures) - 1;
     if (cache != nullptr) {
         if (mapping_size == 0U ||
             file_offset >
@@ -1625,6 +1628,80 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
                 image_path, mapping_address, mapping_size, file_offset));
         const auto images = cache->installation_images(
             source_file_index, file_offset, mapping_size);
+        if (!images->empty()) {
+            using Sites = std::vector<execution::NativeFastTrapSite>;
+            using SiteKey = std::tuple<ContentIdentity, std::uint32_t, std::uint64_t,
+                std::uint32_t, std::uint32_t>;
+            const SiteKey key { cache->generation_identity(), mapping_address,
+                file_offset, source_file_index, mapping_size };
+            static std::mutex sites_mutex;
+            static std::map<SiteKey, Sites> discovered;
+            auto sites = [&]() -> Sites {
+                std::lock_guard lock { sites_mutex };
+                if (const auto found = discovered.find(key); found != discovered.end())
+                    return found->second;
+
+                Sites result;
+                const auto view = cache->immutable_file_view_at(source_file_index);
+                if (!view)
+                    return result;
+                std::array<bool, dyld_kind> found {};
+                for (const auto& image : *images) {
+                    if (image.path != "/usr/lib/system/libsystem_c.dylib" &&
+                        image.path != "/usr/lib/system/libsystem_kernel.dylib" &&
+                        image.path != legacy_system_image)
+                        continue;
+                    const auto parsed = cache->parse_image(image.index, architecture);
+                    if (!parsed)
+                        continue;
+                    const auto ranges = cache->images()[image.index].executable_ranges;
+                    for (std::uint8_t kind = 0; kind < dyld_kind; ++kind) {
+                        if (found[kind])
+                            continue;
+                        const auto& signature = signatures[kind];
+                        const auto* symbol = parsed->find_symbol(signature.symbol);
+                        if (!symbol && signature.symbol == "___gettid")
+                            symbol = parsed->find_symbol("_pthread_getugid_np");
+                        if (!symbol || (symbol->value & 3U))
+                            continue;
+                        // Newer libsystem has a counter fast path before the SVC.
+                        const auto last = signature.symbol == "_mach_absolute_time" ? 0x80U : 0U;
+                        for (const auto& range : ranges) {
+                            if (range.file_index != source_file_index ||
+                                symbol->value < range.address ||
+                                symbol->value - range.address >= range.size)
+                                continue;
+                            const auto start = range.file_offset + (symbol->value - range.address);
+                            for (unsigned delta = 0; delta <= last; delta += 4) {
+                                const auto offset = start + delta;
+                                if (offset >= range.file_offset + range.size)
+                                    break;
+                                if (offset < file_offset || offset >= file_offset + mapping_size)
+                                    continue;
+                                const auto address = mapping_address +
+                                    static_cast<std::uint32_t>(offset - file_offset);
+                                const auto room = execution::native_page_size -
+                                    address % execution::native_page_size;
+                                const auto size = std::min<std::uint64_t>({ room,
+                                    file_offset + mapping_size - offset,
+                                    range.file_offset + range.size - offset });
+                                if (room < 8 || !signature.matches(view->range(offset, size)))
+                                    continue;
+                                result.push_back({ address, kind, signature.svc_offset,
+                                    signature.tail_offset, 0 });
+                                found[kind] = true;
+                                break;
+                            }
+                            break;
+                        }
+                    }
+                }
+                discovered.emplace(key, result);
+                return result;
+            }();
+            if (!sites.empty())
+                memory_.set_native_fast_traps(std::move(sites));
+        }
         const auto source = *source_file;
         const auto installation = userland_hle_.prepare_installation(*cache,
             source_file_index, mapping_address, mapping_size, file_offset, architecture);
@@ -1648,6 +1725,39 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
                 source.content_identity, std::move(parsed_image));
         }
     } else if (!shared_cache_mapping) {
+        if (prepared_image && image_path.filename() == "dyld" &&
+            file_offset <= prepared_image->file_size() &&
+            mapping_size <= prepared_image->file_size() - file_offset &&
+            std::ranges::any_of(prepared_image->segments(), [&](const auto& segment) {
+                return segment.vm_address == mapping_address &&
+                    (segment.initial_protection & 4) != 0;
+            })) {
+            using SiteKey = std::tuple<ContentIdentity, std::uint32_t, std::uint64_t, std::uint32_t>;
+            static std::mutex sites_mutex;
+            static std::map<SiteKey, std::optional<std::uint32_t>> discovered;
+            const auto& signature = signatures[dyld_kind];
+            const auto address = [&] {
+                std::lock_guard lock { sites_mutex };
+                auto [it, inserted] = discovered.try_emplace(SiteKey {
+                    prepared_image->content_identity(), mapping_address, file_offset, mapping_size });
+                if (inserted) {
+                    const auto bytes = prepared_image->byte_span().subspan(file_offset, mapping_size);
+                    for (std::size_t offset = 0; offset + 12 <= bytes.size(); offset += 4) {
+                        const auto pc = mapping_address + static_cast<std::uint32_t>(offset);
+                        // The mirror rechecks all three words on the patch page.
+                        if (pc % execution::native_page_size <= execution::native_page_size - 12 &&
+                            signature.matches(bytes.subspan(offset))) {
+                            it->second = pc;
+                            break;
+                        }
+                    }
+                }
+                return it->second;
+            }();
+            if (address)
+                memory_.set_native_fast_traps({ { *address, dyld_kind,
+                    signature.svc_offset, signature.tail_offset, 0 } });
+        }
         installed =
             userland_hle_.install_mapped_image(cpu, process_.pid, image_path,
                 mapping_address, mapping_size, file_offset, architecture,

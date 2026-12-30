@@ -17,6 +17,15 @@ namespace {
     constexpr std::uint32_t kevent_flag_workqueue = 0x20U;
 }
 
+void CompatibilityKernel::note_kevent_changes_locked() noexcept
+{
+    // apply_kevent_change advances the descriptor and deadline generations.
+    // Only a workqueue watching descriptors can depend on another kqueue.
+    note_local_io_event_transition_locked();
+    if (!workqueue_mach_poll_cache_ || !workqueue_mach_poll_cache_->mach_only)
+        ++workqueue_observation_generation_;
+}
+
 bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
 {
     using namespace darwin::kqueue;
@@ -135,7 +144,7 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
         saved = queue->second;
         for (const auto& change : changes) {
             if (const auto error = apply_kevent_change(r[0], change)) {
-                note_local_io_event_transition_locked(true);
+                note_kevent_changes_locked();
                 bsd_error(cpu, error);
                 return true;
             }
@@ -156,7 +165,7 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
         return false;
     }
     if (!changes.empty())
-        note_local_io_event_transition_locked(true);
+        note_kevent_changes_locked();
     if (ready)
         bsd_success(cpu, *ready);
     else
@@ -248,7 +257,7 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
             return;
         }
         if (registers[2] != 0U)
-            note_local_io_event_transition_locked(true);
+            note_kevent_changes_locked();
         std::uint32_t receipts_written = 0;
         const auto write_receipt = [&](KeventValue value,
                                        std::uint32_t error) {
@@ -328,29 +337,26 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
                         : now + duration;
             }
         }
-        if (registers[4] != 0) {
-            const auto ready = collect_ready_kevents(
-                cpu.processor_id(), queue, registers[3], registers[4], format);
-            if (!ready) {
-                bsd_error(cpu, bsd_support::bad_address);
-                return;
-            }
-            if (*ready != 0) {
-                bsd_success(cpu, *ready);
-                return;
-            }
-        }
         if (registers[4] == 0) {
             bsd_success(cpu, 0);
             return;
         }
-        if (poll_only) {
-            bsd_success(cpu, 0);
+        const auto before = poll_only ? std::nullopt : sample_blocking_poll_locked();
+        const auto ready = collect_ready_kevents(
+            cpu.processor_id(), queue, registers[3], registers[4], format);
+        if (!ready) {
+            bsd_error(cpu, bsd_support::bad_address);
+            return;
+        }
+        if (*ready || poll_only) {
+            bsd_success(cpu, *ready);
             return;
         }
         process_.waiting_for_events = true;
         pending_kevents_[cpu.processor_id()] = PendingKevent { fd, registers[3],
             registers[4], cpu.processor_id(), timeout_deadline, format };
+        if (before)
+            remember_blocking_poll_locked(cpu.processor_id(), *before);
         if (output_.enabled("[network]")) {
             output_.write(
                 "[network] kevent wait pid=" + std::to_string(process_.pid) +

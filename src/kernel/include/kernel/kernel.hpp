@@ -676,6 +676,20 @@ public:
     // while delivering candidates changes the pending wait topology.
     using PollEpoch = EventPollGate::Epoch;
     [[nodiscard]] PollEpoch poll_epoch() const;
+    [[nodiscard]] std::uint64_t indexed_io_generation() const
+    {
+        return shared_state_->descriptor_generation();
+    }
+    [[nodiscard]] std::uint64_t indexed_file_generation() const
+    {
+        return shared_state_->io_generations->file.load(std::memory_order_acquire) +
+            poll_gate_.signal()->dirty->page_completions.load(std::memory_order_acquire);
+    }
+    // The serial poll owner samples reverse links before releasing the VM.
+    [[nodiscard]] bool has_mach_poll_subscriptions() const noexcept
+    {
+        return !pending_mach_subscription_.mask.none() || !workqueue_mach_subscription_.mask.none();
+    }
     void service_shared_events();
     // Attach once during runtime configuration, before any guest dispatch.
     void attach_event_poll_signal(const std::shared_ptr<EventPollGate::DirtySet>& dirty);
@@ -1281,6 +1295,7 @@ private:
         std::size_t processor, std::uint64_t io_generation, const PendingIoPollCache* cached);
     [[nodiscard]] std::uint64_t io_event_generation_snapshot_locked() const;
     void note_local_io_event_transition_locked(bool descriptors_changed = false) noexcept;
+    void note_kevent_changes_locked() noexcept;
     [[nodiscard]] std::uint32_t socket_io_object_locked(std::uint32_t fd) const;
     [[nodiscard]] std::uint8_t descriptor_interest_locked(std::uint32_t fd,
         IoObjectGeneration::Mask& objects) const;
@@ -1291,6 +1306,18 @@ private:
         [[nodiscard]] std::uint64_t scoped(std::uint8_t interest) const;
     };
     [[nodiscard]] IoSample sample_io_locked(bool sample_objects = true) const;
+    struct DescriptorPollSample {
+        IoSample io;
+        std::uint64_t mach;
+    };
+    [[nodiscard]] std::optional<DescriptorPollSample> sample_blocking_poll_locked() const
+    {
+        // Host snapshot redispatch already has a delivery-side observation.
+        if (!poll_gate_.attached() || jit_delivery_)
+            return std::nullopt;
+        return DescriptorPollSample { sample_io_locked(), mach_message_generation() };
+    }
+    void remember_blocking_poll_locked(std::size_t processor, const DescriptorPollSample& before);
     [[nodiscard]] bool published_io_current_locked() const;
     [[nodiscard]] bool snapshot_io_current_locked() const;
     [[nodiscard]] std::uint64_t scoped_io_generation_locked(std::uint8_t interest) const;

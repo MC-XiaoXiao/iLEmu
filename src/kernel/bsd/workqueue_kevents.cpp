@@ -345,12 +345,13 @@ bool CompatibilityKernel::probe_workqueue_kevents_locked(
         const bool subscribe = mask_changed && !queues.subscribed(links, dependencies);
         if (subscribe && !mach_lock.owns_lock())
             mach_lock.lock();
-        // Even an unchanged subscription must cover the entire QoS pass.
-        // A writer can publish an object stamp before the global generation.
-        const auto latest = mach_start || (subscribe && indexed) ? queues.latest(dependencies) : 0U;
-        if (subscribe)
-            queues.update_subscription(links, dependencies, indexed ? latest : queues.snapshot());
-        if (mach_start && latest > *mach_start)
+        // New links need the bucket history. Existing links already carry
+        // the maximum dirty stamp, published before the global generation.
+        if (subscribe) {
+            const auto latest = indexed ? queues.latest(dependencies) : queues.snapshot();
+            queues.update_subscription(links, dependencies, latest);
+        }
+        if (mach_start && queues.dirty_since(links, *mach_start))
             return true;
         observation.generation = mach_start.value_or(generation);
         observation.object_generation = object_generation;
@@ -434,8 +435,13 @@ bool CompatibilityKernel::probe_workqueue_kevents_locked(
             ? mach_kevent_observation_current_with_topology(registration, snapshot.topology)
             : mach_kevent_observation_current(registration);
     };
+    // With no assigned buckets, the preceding zero-capacity collection
+    // checked every enabled knote. Retain its original producer samples.
+    const bool scanned_all = mach_start && workqueue_kevent_processors_.empty();
     bool busy_mach = false;
     const auto mach_quiet = [&](const KeventRegistration& registration) {
+        if (scanned_all && registration.enabled && registration.empty_mach_queue_generation)
+            return true;
         if (current(registration))
             return true;
         if (!mach_lock.owns_lock()) {
@@ -465,11 +471,16 @@ bool CompatibilityKernel::probe_workqueue_kevents_locked(
             return false;
         if (registration.filter == darwin::kqueue::filter_mach_port)
             return mach_quiet(registration);
-        if (mach_lock.owns_lock())
-            mach_lock.unlock();
         if ((registration.filter == darwin::kqueue::filter_user && !registration.user_triggered) ||
             (registration.filter == darwin::kqueue::filter_signal && registration.data <= 0))
             return true;
+        if (scanned_all && !io_changed && registration.enabled &&
+            (registration.filter == darwin::kqueue::filter_process ||
+                registration.filter == darwin::kqueue::filter_vnode ||
+                registration.filter == darwin::kqueue::filter_timer))
+            return true;
+        if (mach_lock.owns_lock())
+            mach_lock.unlock();
         const auto stamp = source_generation(registration);
         if (stamp && registration.inactive_source_io_generation == stamp &&
             !(rebuild_descriptors && (registration.filter == darwin::kqueue::filter_read ||
@@ -593,7 +604,11 @@ bool CompatibilityKernel::probe_workqueue_kevents_locked(
 void CompatibilityKernel::note_workqueue_kevent_transition()
 {
     workqueue_kevent_redrive_ = true;
-    ++workqueue_observation_generation_;
+    // Releasing a worker cannot expose an empty port or an untriggered
+    // user knote. Knote mutations invalidate the observation separately.
+    const auto& cache = workqueue_mach_poll_cache_;
+    if (!cache || !cache->mach_only || cache->busy_mach)
+        ++workqueue_observation_generation_;
     workqueue_timer_snapshot_.reset();
     note_timer_deadline_transition();
 }
@@ -633,11 +648,11 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
     const auto mach_start = indexed ? std::optional { generation } : std::nullopt;
     const bool mach_sources_empty = cached && !cached->busy_mach &&
         cached->matches(registrations, workqueue_observation_generation_) &&
-        (cached->generation == generation || !(indexed
-            ? shared_state_->mach_queue_generation.dirty_since(
+        (indexed
+            ? !shared_state_->mach_queue_generation.dirty_since(
                   workqueue_mach_subscription_, cached->generation)
-            : shared_state_->mach_queue_generation.changed_since(
-                  cached->generation, cached->dependencies, workqueue_mach_indices_.size())));
+            : !shared_state_->mach_queue_generation.changed_since(
+                  cached->generation, cached->dependencies, workqueue_mach_indices_.size()));
     // A completed negative probe also covers mixed queues until a producer,
     // timer, host probe or worker transition can make a knote eligible.
     // Busy buckets and servicers still need their live QoS pass.
@@ -654,9 +669,7 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
         return cached->scoped_generation == scoped_io_generation_locked(cached->interest) - local_io_event_generation_ &&
             shared_state_->io_object_generation->latest(cached->io_objects) <= cached->object_generation;
     };
-    // Keep the old watermark and cover stamps published ahead of the global epoch.
-    if (indexed && mach_sources_empty && other_sources_empty() &&
-        shared_state_->mach_queue_generation.latest(cached->dependencies) <= generation) {
+    if (indexed && mach_sources_empty && other_sources_empty()) {
         workqueue_kevent_deferred_redrive_ = workqueue_kevent_queued_;
         return true;
     }
@@ -725,9 +738,9 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
             if (it != buckets.end()) {
                 last_bucket = &*it;
             } else {
-                if (mach_lock.owns_lock())
-                    mach_lock.unlock();
                 const auto* processors = workqueue_processors(qos.bucket);
+                if (processors && mach_lock.owns_lock())
+                    mach_lock.unlock();
                 buckets.push_back({ qos.bucket, processors, std::nullopt });
                 last_bucket = &buckets.back();
                 if (!workqueue_kevent_bucket_active(qos.bucket, processors))

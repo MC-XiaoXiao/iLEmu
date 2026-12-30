@@ -1154,6 +1154,9 @@ void AddressSpace::invalidate_mapping_leases_locked(
     if (native_release_store_ && native_release_store_->entry >= address &&
         native_release_store_->entry < end)
         native_release_store_.reset();
+    std::erase_if(native_fast_traps_, [address, end](const auto& site) {
+        return site.address >= address && site.address < end;
+    });
     std::erase_if(mapping_leases_, [address, end](const auto& entry) {
         const auto overlaps =
             static_cast<std::uint64_t>(entry.second.begin) < end &&
@@ -1230,6 +1233,7 @@ std::shared_ptr<AddressSpace::RetiredMappings> AddressSpace::retire_mappings(Ret
         native_memory_session_ != nullptr;
     native_image_probe_address_.reset();
     native_release_store_.reset();
+    native_fast_traps_.clear();
     native_canonical_arenas_.fill({});
     imported_native_slots_ = false;
     invalidate_native_mirrors_locked();
@@ -4346,6 +4350,7 @@ std::unique_ptr<AddressSpace> AddressSpace::clone() const
     result->shared_file_writer_ = shared_file_writer_;
     result->native_image_probe_address_ = native_image_probe_address_;
     result->native_release_store_ = native_release_store_;
+    result->native_fast_traps_ = native_fast_traps_;
 
     result->exclusive_write_tracked_pages_ = exclusive_write_tracked_pages_;
     result->exclusive_write_backings_ = exclusive_write_backings_;
