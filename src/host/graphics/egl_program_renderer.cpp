@@ -4,6 +4,7 @@
 
 #include "egl_program_renderer.hpp"
 #include "egl_rectangle.hpp"
+#include "egl_shader_source.hpp"
 #include "readback_pixels.hpp"
 #include "egl_framebuffer_fetch.hpp"
 #include "egl_program_target.hpp"
@@ -214,6 +215,9 @@ namespace {
 
     bool compile_bound_shader(GLuint shader, std::string_view source)
     {
+        const auto ordered = egl_shader::order_directives(source);
+        if (!ordered.empty())
+            source = ordered;
         if (!shader || source.size() > static_cast<std::size_t>(std::numeric_limits<GLint>::max()))
             return false;
         const auto* bytes = source.empty() ? "" : source.data();
@@ -322,6 +326,24 @@ namespace {
         PFNGLGETFRAGDATALOCATIONPROC GetFragDataLocation { };
         PFNGLTEXIMAGE3DPROC TexImage3D { };
         PFNGLTEXSUBIMAGE3DPROC TexSubImage3D { };
+        PFNGLGENQUERIESPROC GenQueries {};
+        PFNGLDELETEQUERIESPROC DeleteQueries {};
+        PFNGLBEGINQUERYPROC BeginQuery {};
+        PFNGLENDQUERYPROC EndQuery {};
+        PFNGLGETQUERYOBJECTUIVPROC GetQueryObjectuiv {};
+
+        bool queries() const
+        {
+            return GenQueries && DeleteQueries && BeginQuery && EndQuery && GetQueryObjectuiv;
+        }
+        void load_queries(bool ext)
+        {
+            GenQueries = reinterpret_cast<PFNGLGENQUERIESPROC>(eglGetProcAddress(ext ? "glGenQueriesEXT" : "glGenQueries"));
+            DeleteQueries = reinterpret_cast<PFNGLDELETEQUERIESPROC>(eglGetProcAddress(ext ? "glDeleteQueriesEXT" : "glDeleteQueries"));
+            BeginQuery = reinterpret_cast<PFNGLBEGINQUERYPROC>(eglGetProcAddress(ext ? "glBeginQueryEXT" : "glBeginQuery"));
+            EndQuery = reinterpret_cast<PFNGLENDQUERYPROC>(eglGetProcAddress(ext ? "glEndQueryEXT" : "glEndQuery"));
+            GetQueryObjectuiv = reinterpret_cast<PFNGLGETQUERYOBJECTUIVPROC>(eglGetProcAddress(ext ? "glGetQueryObjectuivEXT" : "glGetQueryObjectuiv"));
+        }
         PFNGLGENSAMPLERSPROC GenSamplers { };
         PFNGLDELETESAMPLERSPROC DeleteSamplers { };
         PFNGLBINDSAMPLERPROC BindSampler { };
@@ -1037,6 +1059,9 @@ namespace {
                     (gl_extensions
                         ? reinterpret_cast<const char*>(gl_extensions) : "") +
                     " ";
+                if (host_es_major_version_ >= 3 ||
+                    extension_list.find(" GL_EXT_occlusion_query_boolean ") != std::string::npos)
+                    es3_.load_queries(host_es_major_version_ < 3);
                 persistent_.enabled = es3_.BufferStorageEXT && es3_.MapBufferRange &&
                     es3_.FenceSync && es3_.ClientWaitSync && es3_.DeleteSync &&
                     extension_list.find(" GL_EXT_buffer_storage ") != std::string::npos;
@@ -1082,6 +1107,8 @@ namespace {
             if (context_ != EGL_NO_CONTEXT && surface_ != EGL_NO_SURFACE &&
                 eglMakeCurrent(display_, surface_, surface_, context_)) {
                 delete_texture(feedback_color_);
+                for (const auto view : isolated_views_)
+                    delete_texture(view);
                 for (const auto& [key, program] : programs_) {
                     static_cast<void>(key);
                     glDeleteProgram(program.object);
@@ -1415,8 +1442,12 @@ namespace {
             glGetBooleanv(GL_SHADER_COMPILER, &compiler);
             if (glGetError() != GL_NO_ERROR)
                 return std::nullopt;
+            GLfloat anisotropy = 1.0F;
+            if (anisotropy_)
+                glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &anisotropy);
             return Limits { values[0], values[1], values[2], values[3],
-                values[4], values[5], values[6], compiler == GL_TRUE };
+                values[4], values[5], values[6], compiler == GL_TRUE,
+                native_framebuffer_fetch_ || fetch_texture_unit_ >= 0, es3_.queries(), anisotropy };
         }
         bool draw(const DisplayFrame& frame, GlesRenderTargetKey key,
             const GlesProgramDraw& draw, std::uint32_t mode,
@@ -2249,7 +2280,15 @@ namespace {
                     ? dynamic_cast<EglFdProgramTarget*>(source->second.shared_target.get()) : nullptr;
                 // publish() already queued the reacquire wait. Both the FD
                 // blit and the FBO store GL's bottom row at texture row zero.
-                if (fd && fd->current(*sample.renderer, *sample.surface)) {
+                auto params = parameters_for(GlesResourceStore::Texture {});
+                params.sampler.min_filter = sample.sampler.min_filter;
+                params.sampler.mag_filter = sample.sampler.mag_filter;
+                params.sampler.wrap_s = sample.sampler.wrap_s;
+                params.sampler.wrap_t = sample.sampler.wrap_t;
+                params.sampler.max_anisotropy = sample.sampler.max_anisotropy;
+                // An IOSurface can be bound at several units with different
+                // filters. Without samplers each binding needs its own view.
+                if (es3_.BindSampler && fd && fd->current(*sample.renderer, *sample.surface)) {
                     source->second.last_used = use_sequence_;
                     performance_counters().record_gles_sync(PerfGlesSync::ResidentSample);
                     bind_texture(sample.unit, source->second.color);
@@ -2275,26 +2314,17 @@ namespace {
                         if (!capture || capture->identity() != program_target_identity())
                             return false;
                         snapshot.imported = import_fd(sample.unit, std::move(capture));
-                        // A previous guest sampler may have changed the
-                        // swizzle, mip range or comparison state on this name.
-                        auto params = parameters_for(GlesResourceStore::Texture {});
-                        params.sampler.min_filter = sample.sampler.min_filter;
-                        params.sampler.mag_filter = sample.sampler.mag_filter;
-                        params.sampler.wrap_s = sample.sampler.wrap_s;
-                        params.sampler.wrap_t = sample.sampler.wrap_t;
-                        params.sampler.max_anisotropy = sample.sampler.max_anisotropy;
-                        std::optional<Parameters> uncached;
-                        texture_parameters(sample.unit, params, uncached);
-                        continue;
+                        if (!snapshot.imported)
+                            return false;
                     }
                 }
-                if (source != targets_.end())
-                    source->second.sample_parameters.reset();
-                const auto& sampler = sample.sampler;
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(sampler.min_filter));
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(sampler.mag_filter));
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, static_cast<GLint>(sampler.wrap_s));
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, static_cast<GLint>(sampler.wrap_t));
+                if (es3_.BindSampler) {
+                    if (!configure_sampler(static_cast<GLuint>(sample.unit), params.sampler))
+                        return false;
+                } else {
+                    std::optional<Parameters> uncached;
+                    texture_parameters(sample.unit, params, uncached);
+                }
             }
 #else
             if (!draw.resident_samples.empty())
@@ -2305,16 +2335,16 @@ namespace {
                 return false;
             for (auto& rect : program->second.rectangles) {
                 const auto unit = rect.unit;
-                if (!state.resources || unit >= units)
+                if (unit >= units)
                     continue;
-                std::uint32_t width {}, height {};
+                auto [width, height] = draw.rectangle_sizes[unit];
                 if (draw.resident_sample_targets[unit] != GlesRenderTargetKey {}) {
                     // Resident packets intentionally omit the guest levels.
                     // bind_textures validated the live EGL source above.
                     const auto& source = targets_.at(draw.resident_sample_targets[unit]);
                     width = source.width;
                     height = source.height;
-                } else if (const auto* texture = state.resources->texture(draw.textures[unit])) {
+                } else if (const auto* texture = state.resources ? state.resources->texture(draw.textures[unit]) : nullptr) {
                     if (const auto it = texture->levels.find(0); it != texture->levels.end()) {
                         width = it->second.width;
                         height = it->second.height;
@@ -2472,6 +2502,18 @@ namespace {
                             pointer);
                     }
                 }
+                // Queries are scoped to one packet. The FIFO completion at
+                // glEndQueryEXT orders the aggregate across all its draws.
+                GLuint query {};
+                if (draw.samples_passed && !draw.samples_passed->load()) {
+                    if (!es3_.queries())
+                        return false;
+                    es3_.GenQueries(1, &query);
+                    if (!query)
+                        return false;
+                    es3_.BeginQuery(GL_ANY_SAMPLES_PASSED, query);
+                }
+                bool success = true;
                 samples.issued = true;
                 if (fetch) {
                     auto& shader = program->second;
@@ -2489,7 +2531,7 @@ namespace {
                     bound_framebuffer_ = 0;
                     raster_.scissor_enabled.reset();
                     raster_.scissor_box.reset();
-                    const bool success = target.fetch.draw(mode, draw.vertex_count,
+                    success = target.fetch.draw(mode, draw.vertex_count,
                             draw.indices, draw.indices_u32, fetch_buffer_,
                             static_cast<GLuint>(fetch_texture_unit_),
                             frame.width, frame.height, state.scissor_enabled,
@@ -2498,8 +2540,6 @@ namespace {
                     bound_array_buffer_.reset();
                     bound_element_buffer_.reset();
                     active_texture_unit_.reset();
-                    if (!success)
-                        return false;
                 } else if (indices.empty()) {
                     if (instanced)
                         es3_.DrawArraysInstanced(mode, 0, count, instances);
@@ -2511,6 +2551,16 @@ namespace {
                 } else {
                     glDrawElements(mode, count, type, index_pointer);
                 }
+                if (query) {
+                    es3_.EndQuery(GL_ANY_SAMPLES_PASSED);
+                    GLuint passed {};
+                    es3_.GetQueryObjectuiv(query, GL_QUERY_RESULT, &passed);
+                    es3_.DeleteQueries(1, &query);
+                    if (success && passed)
+                        draw.samples_passed->store(true);
+                }
+                if (!success)
+                    return false;
             }
             if (!samples.finish() || glGetError() != GL_NO_ERROR)
                 return false;
@@ -3119,6 +3169,37 @@ namespace {
             }
         }
 
+        // On ES2 a texture name owns the filter/wrap state. Preserve an
+        // earlier unit's view when a second alias needs different parameters.
+        std::array<GLuint, units> isolated_views_ {};
+        bool bind_view_parameters(std::size_t unit, const Parameters& params,
+            std::optional<Parameters>& cached, std::uint32_t width, std::uint32_t height,
+            GLuint destination)
+        {
+            const auto source = bound_textures_[unit];
+            const auto earlier = std::span { bound_textures_ }.first(unit);
+            if (es3_.BindSampler || cached == params || std::ranges::find(earlier, source) == earlier.end()) {
+                texture_parameters(unit, params, cached);
+                return true;
+            }
+            auto& view = isolated_views_[unit];
+            if (!view)
+                glGenTextures(1, &view);
+            if (!flip_read_framebuffer_)
+                glGenFramebuffers(1, &flip_read_framebuffer_);
+            if (!view || !flip_read_framebuffer_)
+                return false;
+            bind_framebuffer(flip_read_framebuffer_);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source, 0);
+            bind_texture(unit, view);
+            glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0,
+                static_cast<GLsizei>(width), static_cast<GLsizei>(height), 0);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+            bind_framebuffer(destination);
+            sampling(GL_TEXTURE_2D, 0, params.sampler);
+            return glGetError() == GL_NO_ERROR;
+        }
+
         void release_flip(FlippedRows& rows)
         {
             delete_texture(rows.texture);
@@ -3238,18 +3319,20 @@ namespace {
             }
         }
 
-        void bind_fd_sample(std::size_t unit, const std::shared_ptr<GlesProgramTarget>& image,
-            const Parameters& params)
+        bool bind_fd_sample(std::size_t unit, const std::shared_ptr<GlesProgramTarget>& image,
+            const Parameters& params, GLuint destination)
         {
             for (auto& sample : fd_samples_) {
                 if (sample.target->matches(*image)) {
                     bind_texture(unit, sample.target->cached_texture(), false);
-                    texture_parameters(unit, params, sample.parameters);
-                    return;
+                    const auto size = image->surface()->descriptor();
+                    return bind_view_parameters(unit, params, sample.parameters,
+                        size.width, size.height, destination);
                 }
             }
             fd_samples_.push_back({ import_fd(unit, image), {} });
             texture_parameters(unit, params, fd_samples_.back().parameters);
+            return true;
         }
 #elif defined(__ANDROID__)
         struct ImportedTexture {
@@ -3386,7 +3469,9 @@ namespace {
                         return false;
                     const auto params = parameters_for(*texture);
                     if (!es3_.BindSampler) {
-                        texture_parameters(unit, params, source.sample_parameters);
+                        if (!bind_view_parameters(unit, params, source.sample_parameters,
+                                source.width, source.height, destination.framebuffer))
+                            return false;
                     } else if (!draw.samplers[unit]) {
                         if (!configure_sampler(static_cast<GLuint>(unit), params.sampler))
                             return false;
@@ -3413,7 +3498,14 @@ namespace {
                         image->api() != GlesProgramTarget::Api::ExternalMemoryFd ||
                         draw.flip_sample_rows[unit])
                         return false;
-                    bind_fd_sample(unit, image, parameters_for(*texture));
+                    const auto params = parameters_for(*texture);
+                    if (es3_.BindSampler && !draw.samplers[unit]) {
+                        if (!configure_sampler(static_cast<GLuint>(unit), params.sampler))
+                            return false;
+                        using_sampler[unit] = true;
+                    }
+                    if (!bind_fd_sample(unit, image, params, destination.framebuffer))
+                        return false;
                     continue;
                 }
 #endif

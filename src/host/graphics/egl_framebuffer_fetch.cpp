@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "egl_framebuffer_fetch.hpp"
+#include "egl_shader_source.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -36,29 +37,6 @@ namespace {
     static_assert(representable(GL_TRIANGLES, 65538, 65538, false));
     static_assert(representable(GL_TRIANGLES, 65538, 0, true));
 
-    // Preserve offsets/newlines while excluding comments from source matching.
-    std::string mask_comments(std::string_view source)
-    {
-        std::string result { source };
-        for (std::size_t offset = 0; offset + 1U < source.size();) {
-            const auto pair = source.substr(offset, 2U);
-            if (pair != "//" && pair != "/*") {
-                ++offset;
-                continue;
-            }
-            auto end = pair == "//" ? source.find('\n', offset + 2U)
-                                    : source.find("*/", offset + 2U);
-            if (end == std::string_view::npos)
-                end = source.size();
-            else if (pair == "/*")
-                end += 2U;
-            for (; offset < end; ++offset)
-                if (result[offset] != '\n')
-                    result[offset] = ' ';
-        }
-        return result;
-    }
-
     std::size_t preamble_end(std::string_view masked)
     {
         std::size_t offset { };
@@ -69,11 +47,12 @@ namespace {
             }
             if (masked[offset] != '#')
                 break;
-            auto end = masked.find('\n', offset);
-            while (end != std::string_view::npos && end > 0U &&
-                   masked[end - 1U] == '\\')
-                end = masked.find('\n', end + 1U);
-            offset = end == std::string_view::npos ? masked.size() : end + 1U;
+            const auto directive = masked.find_first_not_of(" \t", offset + 1);
+            if (directive != std::string_view::npos &&
+                (masked.substr(directive).starts_with("if") ||
+                    masked.substr(directive).starts_with("else")))
+                break;
+            offset += egl_shader::line_end(masked.substr(offset));
         }
         return offset;
     }
@@ -90,15 +69,35 @@ EglFramebufferFetchSource EglFramebufferFetchSource::prepare(
     if (source.find("GL_EXT_shader_framebuffer_fetch") == std::string_view::npos &&
         source.find("gl_LastFragData") == std::string_view::npos)
         return result;
-    auto masked = mask_comments(source);
+    auto masked = egl_shader::mask_comments(source);
     static const std::regex extension(
-        R"(#[ \t]*extension[ \t]+GL_EXT_shader_framebuffer_fetch[ \t]*:[ \t]*(?:require|enable|warn|disable)[^\n]*)");
+        R"(#[ \t]*extension[ \t]+GL_EXT_shader_framebuffer_fetch[ \t]*:[ \t]*(?:require|enable|warn|disable)\b)");
     for (auto it =
              std::sregex_iterator(masked.begin(), masked.end(), extension);
         it != std::sregex_iterator(); ++it) {
         const auto offset = static_cast<std::size_t>(it->position());
         const auto length = static_cast<std::size_t>(it->length());
         result.fragment.replace(offset, length, length, ' ');
+    }
+    // A host without the extension also lacks its predefined macro.
+    // Resolve the guest guards without defining a reserved GL_ name. Keep
+    // positions stable until the gl_LastFragData replacements below.
+    static const std::regex guard(
+        R"((#[ \t]*if(n?)def[ \t]+|\bdefined[ \t]*\([ \t]*|\bdefined[ \t]+)GL_EXT_shader_framebuffer_fetch\b)");
+    for (auto it = std::sregex_iterator(masked.begin(), masked.end(), guard);
+        it != std::sregex_iterator(); ++it) {
+        const auto offset = static_cast<std::size_t>(it->position());
+        auto end = offset + static_cast<std::size_t>(it->length());
+        if ((*it)[1].str().find('(') != std::string::npos) {
+            end = masked.find_first_not_of(" \t", end);
+            if (end == std::string::npos || masked[end] != ')')
+                continue;
+            ++end;
+        }
+        const std::string_view value = masked[offset] == '#'
+            ? ((*it)[2].length() ? "#if 0" : "#if 1") : "1";
+        result.fragment.replace(offset, end - offset, end - offset, ' ');
+        result.fragment.replace(offset, value.size(), value);
     }
     static const std::regex identifier(R"(\bgl_LastFragData\b)");
     static const std::regex access(R"(gl_LastFragData\s*\[\s*0\s*\])");
@@ -131,7 +130,7 @@ EglFramebufferFetchSource EglFramebufferFetchSource::prepare(
                               ";\nuniform highp vec2 " + result.inverse_size +
                               ";\n";
     result.fragment.insert(
-        preamble_end(mask_comments(result.fragment)), declarations);
+        preamble_end(egl_shader::mask_comments(result.fragment)), declarations);
     return result;
 }
 
