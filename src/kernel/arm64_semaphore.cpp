@@ -65,6 +65,18 @@ namespace {
     }
 }
 
+std::uint64_t Arm64DarwinKernel::relative_deadline(const Cpu64& cpu,
+    std::uint64_t seconds, std::uint32_t nanoseconds)
+{
+    const auto now = cpu.counter_ticks();
+    const auto frequency = cpu.counter_frequency();
+    constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+    const auto fraction = time_to_ticks(nanoseconds, frequency);
+    if (fraction > maximum - now || seconds > (maximum - now - fraction) / frequency)
+        return maximum;
+    return now + seconds * frequency + fraction;
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsd_named_semaphore(
     std::uint32_t number, const Arguments& args)
 {
@@ -381,6 +393,10 @@ std::optional<std::uint64_t> Arm64DarwinKernel::compute_wait_deadline() const
         if (wait.deadline && (!deadline || *wait.deadline < *deadline))
             deadline = wait.deadline;
     }
+    for (const auto& [slot, wait] : record_lock_waits_) {
+        if (wait.deadline && (!deadline || *wait.deadline < *deadline))
+            deadline = wait.deadline;
+    }
     for (const auto& [slot, wait] : clock_waits_) {
         if (!deadline || wait.deadline < *deadline)
             deadline = wait.deadline;
@@ -408,9 +424,10 @@ void Arm64DarwinKernel::collect_ready_threads(
     ready.clear();
     using M = Arm64WakeMask;
     const bool direct = intersects(mask, M::Direct | M::Deadline);
-    const bool timed = direct && ((!clock_waits_.empty() &&
-        (deadline_dirty_ || (cached_deadline_ && now >= *cached_deadline_))) ||
-        (!workqueue_idle_threads_.empty() && workqueue_idle_threads_.front().deadline <= now));
+    const bool check_deadlines = deadline_dirty_ || (cached_deadline_ && now >= *cached_deadline_);
+    const bool timed = direct &&
+        ((check_deadlines && (!clock_waits_.empty() || !record_lock_waits_.empty())) ||
+            (!workqueue_idle_threads_.empty() && workqueue_idle_threads_.front().deadline <= now));
     const bool psynch = direct && psynch_poll_required(now);
     // Notification generations are protected by mach_mutex. Other negative
     // stamps are atomic and can rule out acquiring the lock altogether.
@@ -483,6 +500,17 @@ void Arm64DarwinKernel::collect_direct_waits_locked(
             ready.push_back({ slot, mach::success, std::nullopt });
         }
         erase_woken_slots(clock_waits_, std::span { ready }.subspan(clocks));
+        // A conflicting owner may never generate another I/O event.
+        for (auto it = record_lock_waits_.begin(); it != record_lock_waits_.end();) {
+            const auto deadline = it->second.deadline;
+            if (!deadline || now < *deadline) {
+                ++it;
+                continue;
+            }
+            ready.push_back({ it->first, error::timed_out, true });
+            it = record_lock_waits_.erase(it);
+            invalidate_wait_sources();
+        }
     }
     const auto semaphores = ready.size();
     for (const auto& [slot, wait] : semaphore_waits_) {

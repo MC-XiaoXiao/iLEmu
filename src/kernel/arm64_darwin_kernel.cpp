@@ -1101,7 +1101,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(
-    const Arguments& args, Arm64FileSync* file_sync)
+    const Cpu64& cpu, const Arguments& args, Arm64FileSync* file_sync)
 {
     const auto fd = word(args[0]);
     const auto operation = static_cast<std::uint32_t>(args[1]);
@@ -1138,8 +1138,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(
         return sync_file(fd, file_sync);
     if (operation == fcntl_command::get_record_lock ||
         operation == fcntl_command::set_record_lock ||
-        operation == fcntl_command::set_record_lock_wait)
-        return record_lock(fd, operation, args[2]);
+        operation == fcntl_command::set_record_lock_wait ||
+        operation == fcntl_command::set_record_lock_timeout)
+        return record_lock(cpu, fd, operation, args[2]);
     if (operation == fcntl_command::static_content)
         return static_content_hint(fd);
     if (operation == fcntl_command::single_writer) {
@@ -2779,7 +2780,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     }
     case 92:
     case 406:
-        return fcntl(args, file_sync);
+        return fcntl(cpu, args, file_sync);
     case 93: // select
     case 407: // select_nocancel
         return select(cpu, args);

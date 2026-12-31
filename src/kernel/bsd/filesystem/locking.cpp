@@ -448,8 +448,7 @@ bool CompatibilityKernel::dispatch_bsd_record_locking(
 {
     // F_SETLKWTIMEOUT uses the same flocktimeout as the later OFD command,
     // but its locks are owned by the process and released on close.
-    constexpr std::uint32_t set_record_lock_timeout = 10;
-    const bool timed_posix = command == set_record_lock_timeout &&
+    const bool timed_posix = command == darwin::fcntl_command::set_record_lock_timeout &&
         shared_state_->darwin_version >= DarwinGeneration::Ios7;
     const bool ofd = command == darwin::fcntl_command::set_ofd_lock ||
                      command == darwin::fcntl_command::set_ofd_lock_wait ||

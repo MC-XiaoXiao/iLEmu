@@ -243,6 +243,8 @@ private:
     [[nodiscard]] bool kevents_clean(std::uint64_t now) const;
     mutable std::optional<Arm64WaitSources> cached_sources_;
     mutable std::optional<std::uint64_t> cached_deadline_;
+    static std::uint64_t relative_deadline(const Cpu64& cpu,
+        std::uint64_t seconds, std::uint32_t nanoseconds);
     [[nodiscard]] std::optional<std::uint64_t> compute_wait_deadline() const;
     mutable bool deadline_dirty_ = true;
     mutable std::uint64_t wait_summary_revision_ = 1;
@@ -265,7 +267,8 @@ private:
 
     std::map<std::uint32_t, FileLockWait> file_lock_waits_;
     ReturnValue flock(int fd, std::uint32_t operation);
-    ReturnValue record_lock(int fd, std::uint32_t operation, std::uint64_t address);
+    ReturnValue record_lock(const Cpu64& cpu, int fd, std::uint32_t operation,
+        std::uint64_t address);
     void release_record_locks(std::uint32_t file);
     ReturnValue install_open_file(int fd, OpenFile file, bool truncate,
         bool retire_kevents = true);
@@ -515,7 +518,7 @@ private:
     bool create_file_metadata(const std::filesystem::path& host, int descriptor,
         std::uint32_t type, std::uint32_t mode,
         std::optional<std::uint32_t> protection = std::nullopt);
-    ReturnValue fcntl(const Arguments& args, Arm64FileSync* file_sync);
+    ReturnValue fcntl(const Cpu64& cpu, const Arguments& args, Arm64FileSync* file_sync);
     ReturnValue preallocate_file(const Arguments& args);
     ReturnValue fileport(std::uint32_t number, const Arguments& args);
     ReturnValue extended_attribute(std::uint32_t number, const Arguments& args);
@@ -781,6 +784,7 @@ private:
     struct RecordLockWait {
         std::shared_ptr<bsd::RegularFileOpenDescription> description;
         bsd::RecordLockRange range;
+        std::optional<std::uint64_t> deadline;
     };
     std::map<std::uint32_t, RecordLockWait> record_lock_waits_;
     std::set<std::uint32_t> signal_suspends_;

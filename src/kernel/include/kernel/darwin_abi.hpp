@@ -105,6 +105,7 @@ namespace fcntl_command {
     inline constexpr std::uint32_t get_record_lock = 7;
     inline constexpr std::uint32_t set_record_lock = 8;
     inline constexpr std::uint32_t set_record_lock_wait = 9;
+    inline constexpr std::uint32_t set_record_lock_timeout = 10;
     inline constexpr std::uint32_t preallocate = 42;
     inline constexpr std::uint32_t set_ofd_lock = 90;
     inline constexpr std::uint32_t set_ofd_lock_wait = 91;

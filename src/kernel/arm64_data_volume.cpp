@@ -1319,7 +1319,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::flock(
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
-    int fd, std::uint32_t operation, std::uint64_t address)
+    const Cpu64& cpu, int fd, std::uint32_t operation, std::uint64_t address)
 {
     const auto file = files_.find(fd);
     if (file == files_.end() || file->second.description->posix_shared_memory)
@@ -1339,9 +1339,22 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
     };
     static_assert(sizeof(UserFlock) == wire::size &&
                   std::endian::native == std::endian::little);
-    UserFlock request;
-    if (!memory_.copy_out(address, std::as_writable_bytes(std::span { &request, 1 })))
+    // Darwin LP64 flocktimeout appends a 64-bit timespec to the flock.
+    struct UserFlockTimeout {
+        UserFlock lock;
+        std::int64_t seconds;
+        std::int64_t nanoseconds;
+    };
+    static_assert(sizeof(UserFlockTimeout) == wire::size + 16);
+    const bool timed = operation == darwin::fcntl_command::set_record_lock_timeout;
+    UserFlockTimeout argument { };
+    const auto bytes = std::as_writable_bytes(std::span { &argument, 1 });
+    if (!memory_.copy_out(address, bytes.first(timed ? sizeof(argument) : wire::size)))
         return ReturnValue::failure(error::bad_address);
+    auto& request = argument.lock;
+    if (argument.seconds < 0 || argument.nanoseconds < 0 ||
+        argument.nanoseconds >= 1'000'000'000)
+        return ReturnValue::failure(error::invalid_argument);
     const bool query = operation == darwin::fcntl_command::get_record_lock;
     if (request.type != wire::read && request.type != wire::write &&
         (query || request.type != wire::unlock))
@@ -1417,10 +1430,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
         shared_state_->note_io_event_transition();
         return { };
     }
-    if (operation != darwin::fcntl_command::set_record_lock_wait)
+    if (operation == darwin::fcntl_command::set_record_lock)
         return ReturnValue::failure(error::would_block);
-    invalidate_wait_sources();
-    record_lock_waits_.emplace(current_thread_slot_, RecordLockWait { description, range });
+    // A zero timespec, like F_SETLKW, waits indefinitely in XNU msleep.
+    std::optional<std::uint64_t> deadline;
+    if (argument.seconds || argument.nanoseconds)
+        deadline = relative_deadline(cpu, static_cast<std::uint64_t>(argument.seconds),
+            static_cast<std::uint32_t>(argument.nanoseconds));
+    invalidate_wait_summary();
+    record_lock_waits_.emplace(current_thread_slot_,
+        RecordLockWait { description, range, deadline });
     thread_blocked_ = true;
     return { };
 }
@@ -1467,7 +1486,7 @@ void Arm64DarwinKernel::collect_ready_file_locks(
         }
         shared_state_->note_io_event_transition();
         ready.push_back({ slot, 0, false });
-        invalidate_wait_sources();
+        invalidate_wait_summary();
         entry = record_lock_waits_.erase(entry);
     }
 }
