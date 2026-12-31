@@ -42,7 +42,7 @@ bool independent_firmware_read(const KernelSharedState& state,
 
     // FilePageCache keys live descriptor-backed mappings and pending VM
     // snapshots by device/inode. Conservatively exclude even private aliases.
-    // New file mappings and namespace changes wait for the queue to drain.
+    // An existing writable alias may still generate a writeback.
     const auto vnode = state.shared_mapping_page_cache->retain_file_object(descriptor);
     return vnode && vnode.use_count() == 1;
 }
@@ -138,8 +138,10 @@ bool CompatibilityKernel::try_lane_file_read(Cpu& cpu, std::uint32_t fd, bool po
             (file_status_flags_.at(fd) & darwin::open_flag::access_mode) == darwin::open_flag::read_only &&
             independent_firmware_read(*shared_state_, hfs_volumes_, rootfs_, path, host);
     };
-    if (busy && (!immutable() || (!positioned &&
-            shared_state_->file_io.conflicts_with_read(host, description->identifier()))))
+    if (busy && (shared_state_->file_io.conflicts_with_read(host,
+            positioned ? std::nullopt : std::optional { description->identifier() }) ||
+            (shared_state_->shared_file_writer->pending() &&
+                shared_state_->shared_mapping_page_cache->pending_writeback(host))))
         return false;
     auto& cursor = file_offsets_.at(fd);
     const auto guard = positioned ? std::unique_lock<std::mutex> {} : cursor.lock();
@@ -163,7 +165,7 @@ bool CompatibilityKernel::try_lane_file_read(Cpu& cpu, std::uint32_t fd, bool po
             result = static_cast<std::uint32_t>(count);
     }
 #endif
-    if (!result && (busy || immutable()))
+    if (!result && immutable())
         result = cached_firmware_read(host, path, offset, std::span { bytes }.first(r[2]));
     if (!result)
         return false;
@@ -256,12 +258,23 @@ std::shared_ptr<FileIoOperation> CompatibilityKernel::prepare_file_io(Cpu& cpu,
         operation->mapping_identity =
             shared_state_->shared_mapping_page_cache->retain_file_object(
                 description->host_descriptor());
-    if (kind == FileIoOperation::Kind::Read && (position || (!asynchronous && vectors.empty() && size <= 65536U)) &&
-        access == darwin::open_flag::read_only && description->is_regular_file() &&
-        !description->posix_shared_memory && file_rename_effects_.empty()) {
+    if (kind == FileIoOperation::Kind::Read && access == darwin::open_flag::read_only &&
+        description->is_regular_file() && !description->posix_shared_memory &&
+        file_rename_effects_.empty() && !shared_state_->filesystem_renames_pending.load(
+            std::memory_order_acquire)) {
+        const auto host = description->host_descriptor();
         const bool firmware = independent_firmware_read(*shared_state_,
-            hfs_volumes_, rootfs_, file->second, description->host_descriptor());
-        operation->independent_read = position && firmware;
+            hfs_volumes_, rootfs_, file->second, host);
+        // A pread has no cursor effects. A synchronous read can also pass
+        // unrelated operations once all older users of this fileglob retire.
+        // Leave mutable AIO and its signal/completion ordering in the FIFO.
+        const bool busy = !shared_state_->file_io.empty() || shared_state_->shared_file_writer->pending();
+        operation->independent_read = (position && firmware) ||
+            (!asynchronous && busy &&
+                !shared_state_->file_io.conflicts_with_read(host,
+                    position ? std::nullopt : std::optional { description->identifier() }) &&
+                (!shared_state_->shared_file_writer->pending() ||
+                    !shared_state_->shared_mapping_page_cache->pending_writeback(host)));
         if (firmware && !asynchronous && vectors.empty() && size && size <= 65536U) {
             operation->firmware_epoch = shared_state_->guest_file_generation_registry->mutation_generation();
             operation->firmware_generation = file_descriptor_generation(description->host_descriptor());

@@ -18,6 +18,26 @@ namespace {
     constexpr unsigned max_indices = 512;
     constexpr unsigned max_snapshot = 3584;
 
+    // One synchronous gate invocation only. A new drain or suspension cancels
+    // the hint. It never certifies guest memory, which is checked again below.
+    struct NeutralDrain {
+        const UserlandHleCall* call {};
+        const OpenGlesHle* owner {};
+        std::uint32_t generation {}, cursor {};
+    };
+    thread_local NeutralDrain neutral_drain;
+
+    constexpr bool neutral_setter(std::string_view symbol)
+    {
+        return symbol.starts_with("_glUniform") || symbol == "_glBindTexture" ||
+            symbol == "_glEnable" || symbol == "_glDisable" || symbol == "_glScissor" ||
+            symbol == "_glViewport" || symbol == "_glActiveTexture" || symbol == "_glColorMask" ||
+            symbol == "_glClearColor" || symbol == "_glPixelStorei" ||
+            symbol == "_glTexParameteri" || symbol == "_glTexParameterf" ||
+            symbol.starts_with("_glBlend") || symbol == "_glDepthMask" ||
+            symbol == "_glDepthFunc" || symbol == "_glFrontFace" || symbol == "_glCullFace";
+    }
+
     // GLI uses all 16 slots for attributes. Legacy slots 0..15 are ES2, 16..18 vertex/normal/color and
     // 19..26 the per-client-texture-unit coordinates. ARM walks high to low.
     struct Array {
@@ -409,6 +429,7 @@ bool OpenGlesHle::has_linked_program(const ContextState* context) const
 
 void OpenGlesHle::finish_guest_call(UserlandHleCall& call)
 {
+    const auto drained = std::exchange(neutral_drain, {});
     if (!guest_ || !guest_->mapping.valid())
         return;
     // A live mutation may be waiting for a previous writer. Publish the
@@ -425,6 +446,31 @@ void OpenGlesHle::finish_guest_call(UserlandHleCall& call)
     }
     if (sync_lease_ && sync_lease_->consumed)
         sync_lease_.reset();
+    const auto& guest = *guest_;
+    if (drained.call == &call && drained.owner == this && guest.gli && guest.last_header_valid_ &&
+        drained.generation == guest.generation && drained.cursor == guest.host_read_offset &&
+        guest.records.empty() && guest.waiting.expired() && !guest.owner_retired &&
+        guest.owner_processor == call.cpu().processor_id() &&
+        guest.owner_tls == call.cpu().cthread_self().value_or(0) &&
+        guest.owner_stack_page == call.cpu().registers()[13] / AddressSpace::page_size &&
+        guest.last_owner_tls_ == guest.owner_tls && guest.last_owner_context_ == guest.owner_context &&
+        !sync_lease_ && !program_flush_failed_ && jit_draws_ && renderer_lifetime_->active() &&
+        retired_guest_programs_.empty() && guest_context()) {
+        // Compare the complete live shadow, including page certificates.
+        // A revoked draw guard, a racing producer or any change to the owner
+        // takes the ordinary reconstruction and VM guard path.
+        GliHeader live;
+        constexpr auto start = offsetof(Prefix, has_program);
+        const auto bytes = std::as_writable_bytes(std::span { &live, 1 });
+        if (guest.last_header_size_ == bytes.size() - start && guest.last_enabled_ == 2 &&
+            call.memory().copy_out(guest.data, bytes) && live.prefix.enabled == 2 &&
+            live.prefix.draws == 1 && !live.prefix.publication_busy &&
+            live.prefix.write_offset == drained.cursor && live.prefix.owner_tls == guest.owner_tls &&
+            live.prefix.owner_stack_page == guest.owner_context &&
+            live.prefix.texture_slot == guest.owner_stack_page &&
+            std::memcmp(bytes.data() + start, guest.last_header_.data(), bytes.size() - start) == 0)
+            return;
+    }
     sync_guest_frontend(call.memory());
 }
 
@@ -801,6 +847,7 @@ OpenGlesHle::Handler OpenGlesHle::GuestRetry::retain(OpenGlesHle& owner) const
 bool OpenGlesHle::drain_guest_records(AddressSpace& memory,
     UserlandHleCall* call, GuestRetry retry)
 {
+    neutral_drain = {};
     if (!guest_)
         return true;
     auto& guest = *guest_;
@@ -812,7 +859,8 @@ bool OpenGlesHle::drain_guest_records(AddressSpace& memory,
     }
     // A cancelled sibling drops its wait token, but the draw and its
     // unconsumed suffix still precede any newly published ring bytes.
-    if (!guest.records.empty() && !replay_guest_records(memory, call, retry))
+    const bool resumed = !guest.records.empty();
+    if (resumed && !replay_guest_records(memory, call, retry))
         return false;
     if (!guest.mapping.valid())
         return true;
@@ -863,7 +911,10 @@ bool OpenGlesHle::drain_guest_records(AddressSpace& memory,
             memory.read32(cursor) == end && memory.write32(cursor, guest.record_start()))
             guest.host_read_offset = guest.record_start();
     }
-    return end == begin || replay_guest_records(memory, call, retry);
+    const bool complete = end == begin || replay_guest_records(memory, call, retry);
+    if (resumed || !complete)
+        neutral_drain = {};
+    return complete;
 }
 
 bool OpenGlesHle::replay_guest_records(AddressSpace& memory,
@@ -906,6 +957,7 @@ bool OpenGlesHle::replay_guest_records(AddressSpace& memory,
         Kind kind;
         std::uint8_t width {};
         bool integer {};
+        bool neutral {};
     };
     constexpr auto classify = [](const GuestFrontend::Command& cmd) {
         auto kind = Kind::Fixed;
@@ -919,6 +971,7 @@ bool OpenGlesHle::replay_guest_records(AddressSpace& memory,
         else if (cmd.symbol == "_glDrawArrays" || cmd.symbol == "_glDrawElements")
             kind = Kind::Draw;
         Record record { cmd, kind };
+        record.neutral = neutral_setter(cmd.symbol);
         if (uniform) {
             const auto suffix = cmd.symbol.size() - (kind == Kind::Fixed ? 2 : 3);
             record.width = static_cast<std::uint8_t>(cmd.symbol[suffix] - '0');
@@ -941,6 +994,19 @@ bool OpenGlesHle::replay_guest_records(AddressSpace& memory,
         : std::span<const Record> { legacy }.first(
             guest.extended ? legacy.size() : std::size(GuestFrontend::commands));
     GuestDraw snapshot;
+    const auto neutral_boundary = [&] {
+        const auto symbol = call->symbol();
+        if (symbol == "_gliSetInteger")
+            return call->argument(0) == guest.owner_context &&
+                call->argument(1) != eagl_gli::iosurface_attachment &&
+                call->argument(1) != eagl_gli::iosurface_orientation;
+        return call->prefix_argument(0) == guest.owner_context &&
+            (neutral_setter(symbol) || symbol == "_glGetError" ||
+                symbol == "_glGenTextures" || symbol == "_glGenBuffers" ||
+                symbol == "_glGenFramebuffers" || symbol == "_glGenFramebuffersOES");
+    };
+    bool neutral = guest.gli && context && retry.through_gate && call && !resume &&
+        !guest.pending_offset && guest.last_header_valid_ && !sync_lease_ && neutral_boundary();
     while (guest.pending_offset < guest.records.size()) {
         const auto records = std::span<const std::uint32_t> { guest.records }.subspan(guest.pending_offset);
         const auto opcode = records.front() >> 16;
@@ -949,6 +1015,7 @@ bool OpenGlesHle::replay_guest_records(AddressSpace& memory,
             bytes < 4 || bytes % 4 || bytes > records.size_bytes())
             return malformed();
         const auto& record = directory[opcode];
+        neutral = neutral && record.neutral;
         const auto& command = record.command;
         const auto kind = record.kind;
         const auto data = records.subspan(1, bytes / 4 - 1);
@@ -1014,6 +1081,8 @@ bool OpenGlesHle::replay_guest_records(AddressSpace& memory,
         }
         guest.pending_offset += bytes / 4;
     }
+    if (neutral)
+        neutral_drain = { call, this, guest.generation, guest.host_read_offset };
     guest.records.clear();
     guest.pending_offset = 0;
     return true;

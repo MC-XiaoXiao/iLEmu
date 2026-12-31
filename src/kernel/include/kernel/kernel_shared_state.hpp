@@ -666,7 +666,10 @@ struct KernelSharedState {
 
     DarwinCoalitionRuntime coalitions;
     diagnostic_snapshot::Microstackshots microstackshots;
-    HidEventQueue hid_event_queue;
+    HidEventQueue hid_event_queue { [this](std::uint32_t pid) {
+        const std::lock_guard lock { mach_mutex };
+        return matches_launch_gesture_locked(pid);
+    } };
     std::shared_ptr<SensorInput> sensors;
     std::shared_ptr<class CameraInput> camera_input;
     std::shared_ptr<class AudioInput> audio_input;
@@ -1249,6 +1252,7 @@ struct KernelSharedState {
         struct Pulse {
             std::uint64_t edge {};
             std::chrono::steady_clock::time_point queued {};
+            std::chrono::steady_clock::time_point refreshed {};
             bool operator==(const Pulse&) const = default;
         };
         Pulse notification_pulse, receiver_pulse, callback_pulse;
@@ -1766,21 +1770,38 @@ struct KernelSharedState {
     struct ForegroundIpcBoostEntry {
         std::uint32_t pid { };
         std::chrono::steady_clock::time_point deadline;
+        // Separate bounds prevent a shorter chain from inheriting a longer
+        // lifetime when a server reuses a reply port.
         std::chrono::steady_clock::time_point propagate_until;
+        std::chrono::steady_clock::time_point relay_until;
         std::uint32_t reply_object {};
     };
     std::vector<ForegroundIpcBoostEntry> foreground_ipc_boosts;
     std::atomic<bool> foreground_ipc_boosts_active { false };
 
-    void note_foreground_ipc_boost_locked(std::uint32_t target_pid,
-        bool direct, std::chrono::steady_clock::time_point deadline,
-        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now(),
-        std::uint32_t reply_object = 0)
+    void note_foreground_ipc_boost_locked(std::uint32_t sender_pid,
+        std::uint32_t target_pid, bool direct,
+        std::chrono::steady_clock::time_point now, std::uint32_t reply_object)
     {
-        constexpr std::size_t limit = 16;
-        const ForegroundIpcBoostEntry boost { target_pid, deadline,
-            direct ? deadline : std::chrono::steady_clock::time_point::min(), reply_object };
+        constexpr std::size_t limit = 32;
+        constexpr auto lease = std::chrono::milliseconds { 350 };
         auto& boosts = foreground_ipc_boosts;
+        ForegroundIpcBoostEntry boost { target_pid, {}, {}, {}, reply_object };
+        if (direct) {
+            // Bound the entire three-server chain to the original request.
+            boost.deadline = boost.propagate_until = boost.relay_until = now + lease;
+        } else {
+            // A forwarded reply right can belong to a different task. Its
+            // object identifies the reply, while the sender supplies the grant.
+            for (const auto& source : boosts) {
+                if (source.pid != sender_pid || source.propagate_until <= now)
+                    continue;
+                boost.deadline = std::max(boost.deadline, source.propagate_until);
+                boost.propagate_until = std::max(boost.propagate_until, source.relay_until);
+            }
+            if (boost.deadline <= now)
+                return;
+        }
         std::erase_if(boosts,
             [now](const auto& entry) { return entry.deadline <= now; });
         const auto found = std::find_if(boosts.begin(), boosts.end(),
@@ -1788,10 +1809,9 @@ struct KernelSharedState {
                 return entry.pid == target_pid && entry.reply_object == reply_object;
             });
         if (found != boosts.end()) {
-            // Indirect traffic neither revokes nor renews a direct grant.
-            found->deadline = std::max(found->deadline, deadline);
-            if (direct)
-                found->propagate_until = std::max(found->propagate_until, deadline);
+            found->deadline = std::max(found->deadline, boost.deadline);
+            found->propagate_until = std::max(found->propagate_until, boost.propagate_until);
+            found->relay_until = std::max(found->relay_until, boost.relay_until);
         } else if (boosts.size() == limit) {
             const auto earliest = std::min_element(boosts.begin(), boosts.end(),
                 [](const auto& a, const auto& b) { return a.deadline < b.deadline; });
@@ -1808,15 +1828,31 @@ struct KernelSharedState {
         foreground_ipc_boosts_active.store(true, std::memory_order_release);
     }
 
-    [[nodiscard]] std::uint8_t foreground_ipc_boost_hops_locked(
-        std::uint32_t pid, std::chrono::steady_clock::time_point now) const
+    // A system UI task can send at default QoS before its Darwin role is
+    // installed. Seed the same reply-scoped hint on both enqueue paths.
+    void note_ui_request_locked(std::uint32_t sender, std::uint32_t destination,
+        std::optional<std::uint32_t> reply)
     {
-        if (foreground_ipc_boosts_active.load(std::memory_order_relaxed)) {
-            for (const auto& entry : foreground_ipc_boosts)
-                if (entry.pid == pid && now < entry.propagate_until)
-                    return 1U;
+        if (!sender)
+            return;
+        const auto source = processes.find(sender);
+        if (source == processes.end() ||
+            (!source->second.executable_path.ends_with("/SpringBoard") &&
+                !source->second.executable_path.ends_with("/backboardd")))
+            return;
+        const auto* port = mach_port_objects.find(destination);
+        if (!port || !port->receive_owner || port->receive_owner == sender)
+            return;
+        if (!reply) {
+            // One-way render and extension updates have no reply to retire
+            // their hint. Limit these to known graphical clients.
+            const auto target = processes.find(port->receive_owner);
+            if (target == processes.end() || (!target->second.core_animation_remote_abi &&
+                    target->second.executable_path.find(".appex/") == std::string::npos))
+                return;
         }
-        return 0;
+        note_foreground_ipc_boost_locked(sender, port->receive_owner, true,
+            std::chrono::steady_clock::now(), reply.value_or(0));
     }
 
     void erase_foreground_ipc_boost_locked(std::uint32_t pid)
@@ -1931,9 +1967,13 @@ struct KernelSharedState {
     std::optional<XnuThreadId> enqueue_mach_message_locked(
         std::uint32_t destination, MachMessage&& message)
     {
+        const auto sender = message.sender_pid;
+        const auto reply = message.reply_object;
         const auto receiver = handoff_mach_message_locked(destination, message);
         if (!receiver)
             queue_mach_message_locked(destination, std::move(message));
+        else
+            note_ui_request_locked(sender, destination, reply);
         return receiver;
     }
 
@@ -1954,6 +1994,7 @@ struct KernelSharedState {
             ++older)
             older->qos.override_tier = message.qos.override_tier;
         queue.push_back(std::move(message));
+        note_ui_request_locked(queue.back().sender_pid, destination, queue.back().reply_object);
         note_mach_queue_activity_locked(destination, was_empty);
     }
 
@@ -2210,6 +2251,7 @@ struct KernelSharedState {
     // exists. Spawn consumes this candidate; Home cancels it, while Lock keeps
     // an in-flight selection available for the existing held-launch path.
     std::optional<std::uint64_t> pending_application_launch_touch_sequence;
+    std::chrono::steady_clock::time_point pending_application_launch_touch_until {};
     // A delayed SETEXEC in an older background child cannot have been caused
     // by this physical gesture. Exact PID-owned handoffs remain independent.
     std::uint64_t pending_application_launch_incarnation_boundary { };
@@ -2729,6 +2771,36 @@ struct KernelSharedState {
             return std::nullopt;
         return ForegroundTransitionProcess { process_id,
             process->second.incarnation };
+    }
+
+    [[nodiscard]] static bool foreground_spawn_policy(const ProcessExecutionPolicy& policy)
+    {
+        const auto qos = policy.qos_policy();
+        return policy.type() != DarwinProcessType::LegacyAppleDaemon &&
+               !policy.darwin_backgrounded() && !qos.background &&
+               (qos.clamp == XnuQosTier::Unspecified || qos.clamp > XnuQosTier::Background) &&
+               policy.visible().value_or(true);
+    }
+
+    [[nodiscard]] bool matches_launch_gesture_locked(std::uint32_t pid) const
+    {
+        const auto process = processes.find(pid);
+        if (process == processes.end() || process->second.exited ||
+            !foreground_spawn_policy(*process->second.execution_policy))
+            return false;
+        // Older launchd versions leave interactive applications untyped.
+        // A daemon in an app bundle is not a foreground application.
+        const auto type = process->second.execution_policy->type();
+        if (type != DarwinProcessType::Unspecified && type != DarwinProcessType::App &&
+            type != DarwinProcessType::TalApp)
+            return false;
+        if (foreground_application_attempt_process_id == pid ||
+            pending_application_handoff_process_id == pid)
+            return true;
+        return pending_application_launch_touch_sequence &&
+               process->second.incarnation >= pending_application_launch_incarnation_boundary &&
+               std::chrono::steady_clock::now() < pending_application_launch_touch_until &&
+               hid_event_queue.system_ui_touch(*pending_application_launch_touch_sequence);
     }
 
     [[nodiscard]] bool foreground_application_owns_home_locked() const

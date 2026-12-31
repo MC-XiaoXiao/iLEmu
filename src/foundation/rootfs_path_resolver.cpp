@@ -8,7 +8,11 @@
 #include "foundation/rootfs_path_resolver.hpp"
 #include "foundation/open_path_cache.hpp"
 
+#include <algorithm>
 #include <array>
+#include <memory>
+#include <unordered_map>
+#include <unordered_set>
 #include <cerrno>
 #include <deque>
 #include <mutex>
@@ -127,9 +131,9 @@ std::filesystem::path RootfsPathResolver::resolve(std::string_view guest_path,
 
 namespace {
 
-    // Cache only directory prefixes. The last component is always inspected,
-    // including redirects that restart resolution at the guest root.
-    struct OpenPaths {
+    // A miss pins the watch descriptor while doing the full walk outside the
+    // cache lock. A reset detaches the whole epoch, including in-flight walks.
+    struct Watches {
         struct Identity {
             dev_t device;
             ino_t inode;
@@ -142,85 +146,22 @@ namespace {
             }
         };
 
-        struct Entry {
-            std::string root;
-            std::string guest;
-            std::string host;
-            std::string canonical;
-        };
-        struct Proof {
-            int fd { -1 };
-            std::uint64_t epoch { }, device { }, inode { };
-            std::size_t parent { };
-            std::string path;
-
-            bool matches(int descriptor, std::uint64_t current,
-                const std::filesystem::path& name, std::uint64_t dev,
-                std::uint64_t ino) const
-            {
-                return fd == descriptor && epoch == current && device == dev &&
-                    inode == ino && path == name.native();
-            }
-        };
-        std::array<Proof, 128> proofs;
-        std::mutex mutex;
-        std::array<Entry, 8> entries;
-        std::string previous_parent;
-        std::size_t next { };
-        std::uint64_t epoch { 1 };
         int events { -1 };
-        // All entries in an epoch share the same host root and ancestor watches.
         std::filesystem::path root;
-        Identity root_identity { };
-        bool root_fully_watched { };
+        Identity root_identity {};
+        bool root_fully_watched {};
+        std::unordered_set<int> permanent;
+        std::unordered_map<int, unsigned> references;
 
-        Proof& slot(int fd)
-        {
-            return proofs[static_cast<unsigned>(fd) % proofs.size()];
-        }
-
-        std::size_t find_parent(const std::filesystem::path& volume,
-            const std::filesystem::path& path) const
-        {
-            const auto name = std::string_view { path.native() };
-            const auto parent = name.substr(0, name.rfind('/'));
-            for (std::size_t i = 0; i < next; ++i) {
-                if (entries[i].root == volume.native() && entries[i].host == parent)
-                    return i;
-            }
-            return next;
-        }
-
-        ~OpenPaths()
+        ~Watches()
         {
             if (events >= 0)
                 ::close(events);
-        }
-
-        void reset()
-        {
-            if (events >= 0)
-                ::close(events);
-            events = -1;
-            root.clear();
-            next = 0;
-            ++epoch;
-        }
-
-        void refresh()
-        {
-            if (events < 0)
-                return;
-            // Any event, overflow or unexpected error drops the whole proof.
-            alignas(std::uint64_t) char buffer[512];
-            if (::read(events, buffer, sizeof(buffer)) >= 0 || errno != EAGAIN ||
-                (!root_fully_watched && !root_identity.matches(root)))
-                reset();
         }
 
         enum class Watch { Ancestor, Root, Guest };
 
-        bool watch(const std::filesystem::path& directory, Watch kind)
+        int watch(const std::filesystem::path& directory, Watch kind)
         {
 #if defined(__linux__)
             if (events < 0)
@@ -231,10 +172,12 @@ namespace {
                 IN_DELETE_SELF | IN_MOVE | IN_DELETE |
                 (kind == Watch::Root ? 0U : IN_DONT_FOLLOW) |
                 (kind == Watch::Ancestor ? 0U : IN_ATTRIB | IN_CREATE | IN_MODIFY);
-            return events >= 0 &&
-                ::inotify_add_watch(events, directory.c_str(), mask) >= 0;
+            const int id = events < 0 ? -1 : ::inotify_add_watch(events, directory.c_str(), mask);
+            if (id >= 0 && kind != Watch::Guest)
+                permanent.insert(id);
+            return id;
 #else
-            return false;
+            return -1;
 #endif
         }
 
@@ -263,7 +206,7 @@ namespace {
                     root_fully_watched = false;
                     break;
                 }
-                if (!watch(current, Watch::Ancestor))
+                if (watch(current, Watch::Ancestor) < 0)
                     root_fully_watched = false;
                 const auto child = current / remaining.front();
                 remaining.pop_front();
@@ -284,7 +227,118 @@ namespace {
                 }
             }
             // Follow the final host link even for a partially watchable root.
-            return watch(root, Watch::Root) && root_identity.matches(root);
+            return watch(root, Watch::Root) >= 0 && root_identity.matches(root);
+        }
+    };
+
+    struct OpenPaths {
+        struct Entry {
+            std::string guest, host, canonical;
+            std::vector<int> watches;
+            std::uint64_t serial {}, used {};
+        };
+        struct Proof {
+            std::uint64_t serial, device, inode;
+            std::size_t parent;
+            std::string path;
+            std::uint64_t used;
+        };
+        std::mutex mutex, setup;
+        std::shared_ptr<Watches> watches;
+        std::array<Entry, 128> entries;
+        std::unordered_map<int, Proof> proofs;
+        std::size_t count {};
+        std::uint64_t epoch { 1 }, clock {};
+        std::string previous_parent;
+
+        void reset()
+        {
+            watches.reset();
+            proofs.clear();
+            count = 0;
+            ++epoch;
+        }
+
+        void refresh(std::unique_lock<std::mutex>& lock)
+        {
+            while (watches && !watches->root_fully_watched) {
+                const auto snapshot = watches;
+                lock.unlock();
+                const bool valid = snapshot->root_identity.matches(snapshot->root);
+                lock.lock();
+                if (snapshot != watches)
+                    continue;
+                if (!valid)
+                    reset();
+                break;
+            }
+#if defined(__linux__)
+            // Eviction removes only unreferenced watches. Ignore their
+            // IN_IGNORED acknowledgements, never a live watch or overflow.
+            while (watches) {
+                alignas(inotify_event) char buffer[4096];
+                const auto n = ::read(watches->events, buffer, sizeof(buffer));
+                if (n < 0 && errno == EAGAIN)
+                    return;
+                if (n <= 0) {
+                    reset();
+                    return;
+                }
+                for (ssize_t i = 0; i < n;) {
+                    const auto& event = *reinterpret_cast<const inotify_event*>(buffer + i);
+                    if (event.mask != IN_IGNORED || watches->permanent.contains(event.wd) ||
+                        watches->references.contains(event.wd)) {
+                        reset();
+                        return;
+                    }
+                    i += sizeof(event) + event.len;
+                }
+            }
+#endif
+        }
+
+        void release(const std::vector<int>& ids)
+        {
+#if defined(__linux__)
+            for (auto id : ids) {
+                if (--watches->references.at(id) == 0) {
+                    watches->references.erase(id);
+                    if (!watches->permanent.contains(id))
+                        ::inotify_rm_watch(watches->events, id);
+                }
+            }
+#endif
+        }
+
+        std::size_t find_parent(const std::filesystem::path& volume,
+            const std::filesystem::path& path)
+        {
+            if (!watches || watches->root != volume)
+                return count;
+            const auto name = std::string_view { path.native() };
+            const auto parent = name.substr(0, name.rfind('/'));
+            for (std::size_t i = 0; i < count; ++i) {
+                if (entries[i].host == parent) {
+                    entries[i].used = ++clock;
+                    return i;
+                }
+            }
+            return count;
+        }
+
+        const Entry* proof(int fd, const std::filesystem::path& path,
+            std::uint64_t device, std::uint64_t inode)
+        {
+            const auto it = proofs.find(fd);
+            if (it == proofs.end())
+                return nullptr;
+            auto& proof = it->second;
+            auto& parent = entries[proof.parent];
+            if (proof.serial != parent.serial || proof.device != device ||
+                proof.inode != inode || proof.path != path.native())
+                return nullptr;
+            proof.used = parent.used = ++clock;
+            return &parent;
         }
     };
 
@@ -298,41 +352,45 @@ void bind_open_path(int fd, const std::filesystem::path& root,
 #if defined(__linux__)
     if (fd < 0 || path.native().size() > 512)
         return;
-    const std::lock_guard lock { open_paths.mutex };
-    open_paths.refresh();
-    const auto parent = open_paths.find_parent(root, path);
-    if (parent == open_paths.next)
+    auto& cache = open_paths;
+    std::unique_lock lock { cache.mutex };
+    cache.refresh(lock);
+    const auto parent = cache.find_parent(root, path);
+    if (parent == cache.count)
         return;
-    // The watch pins the parent resolution. Verify the leaf itself is
-    // the opened regular vnode, including for descriptors opened elsewhere.
-    struct stat leaf { };
+    const auto serial = cache.entries[parent].serial;
+    lock.unlock();
+    struct stat leaf {};
     if (::lstat(path.c_str(), &leaf) != 0 || !S_ISREG(leaf.st_mode) ||
         leaf.st_dev != device || leaf.st_ino != inode)
         return;
-    open_paths.slot(fd) =
-        { fd, open_paths.epoch, device, inode, parent, path.native() };
+    lock.lock();
+    cache.refresh(lock);
+    if (parent >= cache.count || cache.entries[parent].serial != serial)
+        return;
+    if (cache.proofs.size() >= 512 && !cache.proofs.contains(fd))
+        cache.proofs.erase(std::ranges::min_element(cache.proofs, {},
+            [](const auto& item) { return item.second.used; }));
+    cache.proofs.insert_or_assign(fd, OpenPaths::Proof {
+        serial, device, inode, parent, path.native(), ++cache.clock });
 #endif
 }
 
 void forget_open_path(int fd)
 {
     const std::lock_guard lock { open_paths.mutex };
-    auto& proof = open_paths.slot(fd);
-    if (proof.fd == fd)
-        proof.fd = -1;
+    open_paths.proofs.erase(fd);
 }
 
 std::optional<std::string> canonical_open_path(int fd,
-    const std::filesystem::path& path,
-    std::uint64_t device, std::uint64_t inode)
+    const std::filesystem::path& path, std::uint64_t device, std::uint64_t inode)
 {
-    const std::lock_guard lock { open_paths.mutex };
-    open_paths.refresh();
-    const auto& proof = open_paths.slot(fd);
-    if (!proof.matches(fd, open_paths.epoch, path, device, inode))
+    std::unique_lock lock { open_paths.mutex };
+    open_paths.refresh(lock);
+    const auto* parent = open_paths.proof(fd, path, device, inode);
+    if (!parent)
         return std::nullopt;
-    const auto& parent = open_paths.entries[proof.parent];
-    auto key = parent.canonical;
+    auto key = parent->canonical;
     if (key.back() != '/')
         key += '/';
     key += path.filename().native();
@@ -349,16 +407,16 @@ std::uint64_t watched_parent_epoch(const std::filesystem::path& root,
     const std::filesystem::path& path, int fd, std::uint64_t device,
     std::uint64_t inode)
 {
-    const std::lock_guard lock { open_paths.mutex };
-    open_paths.refresh();
-    if (fd >= 0) {
-        const auto& proof = open_paths.slot(fd);
-        if (proof.matches(fd, open_paths.epoch, path, device, inode) &&
-            open_paths.entries[proof.parent].root == root.native())
-            return open_paths.epoch;
-    }
-    return open_paths.find_parent(root, path) == open_paths.next
-        ? 0 : open_paths.epoch;
+    auto& cache = open_paths;
+    std::unique_lock lock { cache.mutex };
+    cache.refresh(lock);
+    if (!cache.watches || cache.watches->root != root)
+        return 0;
+    if (fd >= 0)
+        if (const auto* entry = cache.proof(fd, path, device, inode))
+            return entry->serial;
+    const auto index = cache.find_parent(root, path);
+    return index == cache.count ? 0 : cache.entries[index].serial;
 }
 
 std::filesystem::path resolve_read_only_open(
@@ -374,69 +432,101 @@ std::filesystem::path resolve_read_only_open(
         return resolver.resolve(path);
 
     auto& cache = open_paths;
-    const std::lock_guard lock { cache.mutex };
-    cache.refresh();
-    for (std::size_t i = 0; i < cache.next; ++i) {
-        const auto& entry = cache.entries[i];
-        if (entry.root != root.native() || entry.guest != parent)
+    std::unique_lock lock { cache.mutex };
+    cache.refresh(lock);
+    if (cache.watches && cache.watches->root != root)
+        cache.reset();
+    const auto epoch = cache.epoch;
+    for (std::size_t i = 0; i < cache.count; ++i) {
+        auto& entry = cache.entries[i];
+        if (entry.guest != parent)
             continue;
+        entry.used = ++cache.clock;
+        const auto serial = entry.serial;
         auto host = entry.host + "/" + std::string { leaf };
+        lock.unlock();
         char byte;
-        if (::readlink(host.c_str(), &byte, 1) < 0 && errno == EINVAL)
-            return host;
+        if (::readlink(host.c_str(), &byte, 1) < 0 && (errno == EINVAL || errno == ENOENT)) {
+            lock.lock();
+            cache.refresh(lock);
+            if (i < cache.count && cache.entries[i].serial == serial)
+                return host;
+            lock.unlock();
+        }
         return resolver.resolve(path);
     }
 
-    // Avoid setting up watches for isolated lookups during boot.
-    if (cache.previous_parent != parent) {
-        cache.previous_parent = parent;
+    const bool repeat = cache.previous_parent == parent;
+    cache.previous_parent = parent;
+    auto watches = cache.watches;
+    lock.unlock();
+    // Only one installer changes the shared watch set. Other misses can
+    // always resolve normally, without waiting behind setup or filesystem I/O.
+    const std::unique_lock setup { cache.setup, std::try_to_lock };
+    if (!repeat || !setup)
         return resolver.resolve(path);
-    }
-
-    // Watch the containing directory of every link as well as the resolved
-    // chain. Repeat the walk under observation to close the setup race.
     std::vector<std::filesystem::path> dependencies;
     const auto host = resolver.resolve(parent, "/", true, &dependencies);
     if (dependencies.size() > 24 || host.native().size() > 512)
         return resolver.resolve(path);
-    if (cache.next == cache.entries.size() || (cache.next && cache.root != root))
-        cache.reset();
-    bool covered = cache.next || cache.watch_root(root);
-    // The resolver records prefixes in traversal order, restarting at root
-    // after each redirect. Watch each link's parent before its target chain.
-    std::vector<std::pair<std::filesystem::path, OpenPaths::Identity>> watched;
+    if (!watches) {
+        watches = std::make_shared<Watches>();
+        if (!watches->watch_root(root))
+            return resolver.resolve(path);
+    }
+    std::vector<std::pair<std::filesystem::path, Watches::Identity>> watched;
+    std::vector<int> ids;
     auto cover = [&](const std::filesystem::path& directory) {
         if (directory == root)
             return true;
-        struct stat status { };
+        struct stat status {};
         if (::lstat(directory.c_str(), &status) != 0 || !S_ISDIR(status.st_mode))
             return false;
-        watched.emplace_back(directory, OpenPaths::Identity { status.st_dev, status.st_ino });
-        return cache.watch(directory, OpenPaths::Watch::Guest);
+        const auto id = watches->watch(directory, Watches::Watch::Guest);
+        if (id < 0)
+            return false;
+        ids.push_back(id);
+        watched.emplace_back(directory, Watches::Identity { status.st_dev, status.st_ino });
+        return true;
     };
+    bool covered = true;
     for (const auto& dependency : dependencies)
         covered = covered && cover(dependency.parent_path());
     covered = covered && cover(host);
     std::vector<std::filesystem::path> checked;
     std::error_code error;
-    // Android can expose the same root through /data/user/0 and /data/data.
-    // Keep the namespace spelling separate from the pager's canonical key.
     const auto canonical = covered ? std::filesystem::canonical(host, error)
-                                   : std::filesystem::path { };
+                                   : std::filesystem::path {};
     covered = !error && !canonical.empty() && canonical.native().size() <= 512 &&
         resolver.resolve(parent, "/", true, &checked) == host &&
-        checked == dependencies && cache.root_identity.matches(root);
+        checked == dependencies && watches->root_identity.matches(root);
     for (const auto& [directory, identity] : watched)
         covered = covered && identity.matches(directory);
 
-    const auto epoch = cache.epoch;
-    cache.refresh();
-    if (covered && cache.epoch == epoch) {
-        cache.entries[cache.next++] =
-            { root.native(), std::string { parent }, host.native(), canonical.native() };
-    } else if (cache.epoch == epoch) {
-        cache.reset();
+    lock.lock();
+    if (cache.epoch == epoch && (!cache.watches || cache.watches == watches)) {
+        cache.watches = watches;
+        for (auto id : ids)
+            ++watches->references[id];
+        cache.refresh(lock);
+        if (cache.epoch == epoch) {
+            if (covered) {
+                auto slot = cache.count;
+                if (slot == cache.entries.size()) {
+                    slot = std::ranges::min_element(cache.entries, {}, &OpenPaths::Entry::used)
+                        - cache.entries.begin();
+                    cache.release(cache.entries[slot].watches);
+                } else {
+                    ++cache.count;
+                }
+                cache.entries[slot] = { std::string { parent }, host.native(), canonical.native(),
+                    std::move(ids), ++cache.clock, cache.clock };
+            } else {
+                cache.release(ids);
+            }
+        }
     }
+    lock.unlock();
     return resolver.resolve(path);
 }
 

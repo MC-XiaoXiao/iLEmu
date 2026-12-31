@@ -63,6 +63,48 @@ namespace {
             number == 340U || number == 341U || number == 342U || number == 470U;
     }
 
+    // Only cache ENOENT for a watched leaf on a read-only firmware volume.
+    // Use the resolved host name so a redirected guest link or the preferences
+    // fallback still goes through normal resolution on every open. Called with
+    // filesystem_mutex held, including the mount-table check.
+    std::filesystem::file_status read_only_open_status(const KernelSharedState& state,
+        const hfs::VolumeLayout& volumes, const std::filesystem::path& root,
+        const std::filesystem::path& host, std::error_code& error)
+    {
+        struct Missing {
+            std::string path;
+            std::uint64_t parent {}, mutation {};
+        };
+        static thread_local std::array<Missing, 256> misses;
+        if (host.native().size() > 512)
+            return std::filesystem::status(host, error);
+        auto& entry = misses[std::hash<std::string> {}(host.native()) % misses.size()];
+        const auto& registry = *state.guest_file_generation_registry;
+        const auto immutable = [&] {
+            const auto* mount = kernel_bsd::mounted_entry_for_host_path(root, state.mounts, host);
+            return mount && (mount->flags & 1U) &&
+                (volumes.for_host_path(host).mount_flags & 1U);
+        };
+        if (entry.parent && entry.path == host.native() &&
+            entry.mutation == registry.mutation_generation() && immutable() &&
+            watched_parent_epoch(root, host) == entry.parent) {
+            error = std::make_error_code(std::errc::no_such_file_or_directory);
+            return std::filesystem::file_status { std::filesystem::file_type::not_found };
+        }
+        const auto status = std::filesystem::status(host, error);
+        if (status.type() != std::filesystem::file_type::not_found ||
+            error != std::errc::no_such_file_or_directory || !immutable())
+            return status;
+        const auto serial = watched_parent_epoch(root, host);
+        const auto mutation = registry.mutation_generation();
+        struct stat leaf {};
+        // A dangling symlink is not proof of absence in this directory.
+        if (serial && ::lstat(host.c_str(), &leaf) < 0 && errno == ENOENT &&
+            watched_parent_epoch(root, host) == serial && registry.mutation_generation() == mutation)
+            entry = { host.native(), serial, mutation };
+        return status;
+    }
+
     // PhotoLibrary publishes a finished data fork, then unlinks the staging
     // name. Android app storage can reject link(2) even within one directory.
     // A snapshot is safe for this handoff only. General links need a shared
@@ -617,21 +659,19 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
             return false;
         if (!shared_state_->shared_file_writer->pending() && shared_state_->file_io.only_reads())
             return true;
-        const bool metadata = (number == 338U || number == 340U) &&
-            !shared_state_->shared_file_writer->pending();
-        int mode = O_RDONLY | O_NONBLOCK;
+        // Only compare identities. O_PATH cannot activate a device or
+        // block opening a FIFO. Namespace mutations remain global barriers.
 #ifdef O_PATH
-        // Metadata needs an inode identity only. Never activate a device.
-        if (metadata)
-            mode = O_PATH;
+        constexpr int mode = O_PATH;
+#else
+        constexpr int mode = O_RDONLY | O_NONBLOCK;
 #endif
         const int fd = ::open(host.c_str(), mode | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0)
             return false;
-        // Descriptor writes cannot rename an unrelated vnode. Opaque host
-        // work and VM writeback still need the stronger firmware proof.
-        const bool allowed = metadata ? !shared_state_->file_io.conflicts_with_read(fd)
-            : independent_firmware_read(*shared_state_, hfs_volumes_, rootfs_, host, fd);
+        const bool allowed = !shared_state_->file_io.conflicts_with_read(fd) &&
+            (!shared_state_->shared_file_writer->pending() ||
+                !shared_state_->shared_mapping_page_cache->pending_writeback(fd));
         ::close(fd);
         return allowed;
     };
@@ -660,11 +700,14 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
             open_simple_device(cpu, *device, r[1]);
             return true;
         }
-        auto host = resolve_read_path(cpu, *path, true, !r[1] && path->front() == '/');
+        const bool ordinary = !r[1] && path->front() == '/';
+        auto host = resolve_read_path(cpu, *path, true, ordinary);
         if (!lookup_allowed(host))
             return false;
         std::error_code error;
-        const auto status = std::filesystem::status(host, error);
+        const auto status = ordinary
+            ? read_only_open_status(*shared_state_, hfs_volumes_, rootfs_, host, error)
+            : std::filesystem::status(host, error);
         if (status.type() == std::filesystem::file_type::not_found) {
             bsd_error(cpu, darwin::error::no_entry);
             return true;
@@ -1489,7 +1532,9 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             ? query_hfs_metadata(host, true, false) : std::nullopt;
         {
             std::lock_guard filesystem_lock { shared_state_->filesystem_mutex };
-            auto status = std::filesystem::status(host, error);
+            auto status = ordinary
+                ? read_only_open_status(*shared_state_, hfs_volumes_, rootfs_, host, error)
+                : std::filesystem::status(host, error);
             const auto exists = std::filesystem::exists(status);
             // Match exists(path, error) for a known not_found status.
             if (std::filesystem::status_known(status))

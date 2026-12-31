@@ -10,6 +10,7 @@
 #include "kernel/opengles_hle.hpp"
 
 #include "graphics/gles_vertex_format.hpp"
+#include "graphics/gles_sampler_state.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -237,18 +238,33 @@ bool OpenGlesHle::direct_sample(const ResidentProgramTarget& entry,
     if (!texture || (texture->target != gles_abi::texture_2d &&
                         texture->target != gles_abi::texture_rectangle_apple))
         return reject(PublishSource::Target);
-    if (src.framebuffer_level || texture->levels.size() != 1 ||
-        texture->levels.begin()->first || texture->base_level)
+    if (src.framebuffer_level || !texture->levels.contains(0) || texture->base_level)
         return reject(PublishSource::Level);
-    if (texture->swizzle != GlesResourceStore::TextureParameters{}.swizzle)
-        return reject(PublishSource::Swizzle);
-    const auto& image = texture->levels.begin()->second;
+    const auto& image = texture->levels.at(0);
+    if (image.host_surface != src.host_surface || image.surface_id != src.backing_identifier ||
+        (image.host_surface && image.host_surface->gpu_generation() > image.host_generation))
+        return reject(PublishSource::Stale);
     if (image.texels || image.width != entry.size.width || image.height != entry.size.height ||
         (image.internal_format != gles_abi::rgba && image.internal_format != gles_abi::bgra_apple &&
             image.internal_format != 0x8058U))
         return reject(PublishSource::Format);
-    const auto filter = sampler ? sampler->min_filter : texture->min_filter;
-    return filter == gles_abi::nearest || filter == gles_abi::linear || reject(PublishSource::Filter);
+    // Separate sampler objects are available only on the ES3 worker. The
+    // image swizzle remains texture state, shared by all aliases of this key.
+    const bool separate = program_renderer_ && program_renderer_->supports_feedback_samples(true);
+    if (!separate && texture->swizzle != GlesResourceStore::TextureParameters{}.swizzle)
+        return reject(PublishSource::Swizzle);
+    const auto state = GlesSamplerState::from_parameters(*texture,
+        texture->target == gles_abi::texture_rectangle_apple);
+    const auto filter = sampler ? sampler->min_filter : state.min_filter;
+    if ((sampler ? sampler->compare_mode : texture->compare_mode) != 0)
+        return reject(PublishSource::Filter);
+    // Extra defined mips are irrelevant for a non-mip filter. A mip filter
+    // is equivalent only when the legal pyramid ends at level zero.
+    if (filter == gles_abi::nearest || filter == gles_abi::linear)
+        return true;
+    return (separate && (!texture->max_level ||
+                (texture->immutable_format && texture->immutable_levels == 1) ||
+                (image.width == 1 && image.height == 1))) || reject(PublishSource::Filter);
 }
 
 bool OpenGlesHle::prefer_program_draw(UserlandHleCall& call,
@@ -333,6 +349,18 @@ std::optional<GlesRenderTargetKey> OpenGlesHle::program_draw_flush(
             }
             if (!direct_sample(entry, name, draw.samplers[unit] ? &*draw.samplers[unit] : nullptr, reason))
                 return key;
+            for (std::size_t other = 0; other < unit; ++other) {
+                if (draw.resident_sample_targets[other] != key || bindings[other] == name)
+                    continue;
+                const auto* previous = resources_.texture(bindings[other]);
+                const auto* current = resources_.texture(name);
+                if (!previous || !current || previous->swizzle != current->swizzle ||
+                    !program_renderer_->supports_feedback_samples(true)) {
+                    if (reason)
+                        *reason = PublishSource::Swizzle;
+                    return key;
+                }
+            }
             draw.resident_sample_targets[unit] = key;
         }
     }

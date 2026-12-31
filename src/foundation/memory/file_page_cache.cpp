@@ -62,14 +62,19 @@ namespace {
         return descriptor;
     }
 
+    [[nodiscard]] bool reusable_pager_descriptor(int descriptor)
+    {
+        const auto flags = ::fcntl(descriptor, F_GETFL);
+        return flags >= 0 && (flags & O_ACCMODE) == O_RDWR &&
+               (flags & O_APPEND) == 0;
+    }
+
     [[nodiscard]] int open_mapping_descriptor(
         const std::filesystem::path& path, int source_descriptor)
     {
         if (source_descriptor < 0)
             return open_file_descriptor(path);
-        const auto flags = ::fcntl(source_descriptor, F_GETFL);
-        if (flags >= 0 && (flags & O_ACCMODE) == O_RDWR &&
-            (flags & O_APPEND) == 0)
+        if (reusable_pager_descriptor(source_descriptor))
             return ::fcntl(source_descriptor, F_DUPFD_CLOEXEC, 0);
 #if defined(__linux__)
         // Reopen the pinned object, not its potentially replaced pathname.
@@ -2763,15 +2768,24 @@ std::optional<std::shared_ptr<GuestFileBacking>> FilePageCache::open_mapping(
 std::shared_ptr<FileMappingPreparation> FileMappingPreparation::begin(
     std::shared_ptr<FilePageCache> cache, const std::filesystem::path& path,
     std::uint64_t file_offset, std::uint64_t size, int source_descriptor,
-    bool defer_completion, std::uint64_t eof_alignment)
+    bool defer_completion, std::uint64_t eof_alignment, Identity identity)
 {
     if (!cache)
         return { };
     auto preparation = cache->prepare_mapping(
         path, file_offset, size, std::nullopt, std::nullopt, { }, { }, { },
-        source_descriptor, defer_completion, eof_alignment);
-    if (preparation)
+        source_descriptor, defer_completion, eof_alignment, identity);
+    if (preparation) {
         preparation->cache_ = std::move(cache);
+        // HostFileMappingPreparer owns two single-worker lanes. Distribute
+        // cold work across both, without counting synchronous loader opens.
+        // The completion closure enforces the same digest on either lane.
+        if (preparation->use_identity_lane_) {
+            static std::atomic_uint next_lane {};
+            preparation->use_identity_lane_ =
+                next_lane.fetch_add(1, std::memory_order_relaxed) % 2 == 0;
+        }
+    }
     return preparation;
 }
 
@@ -2812,7 +2826,8 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
     std::shared_ptr<const std::vector<std::byte>> immutable_snapshot,
     std::shared_ptr<const ImmutableFileView> immutable_file_view,
     std::shared_ptr<const GuestFileBacking> reusable_mapping,
-    int source_descriptor, bool defer_completion, std::uint64_t eof_alignment)
+    int source_descriptor, bool defer_completion, std::uint64_t eof_alignment,
+    FileMappingPreparation::Identity identity_policy)
 {
     if (size == 0 || eof_alignment == 0 ||
         file_offset % guest_memory_page_size != 0) {
@@ -2896,12 +2911,20 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
     if (size > available && size - available > padding) {
         return { };
     }
+    // The private page key already compares the entire fstat generation
+    // (including ctime), the registry revision, range and sharing mode.
+    // Never publish a synthetic digest into a content-addressed index.
+    const bool data = identity_policy == FileMappingPreparation::Identity::Generation &&
+        !expected_content_identity && !immutable_file_view && !immutable_snapshot &&
+        !snapshot_view && !reusable;
     // An immutable view already carries the exact generation and content
     // identity. Use its content-addressed backing as the page-cache key and
     // avoid rebuilding the guest namespace path for every shared-cache range.
     // Ordinary mappings retain the namespace/canonical split below because
     // their path can be replaced while a descriptor remains alive.
     const auto normalized_path = [&] {
+        if (data)
+            return std::string {}; // A vnode key is independent of the spelling of an alias.
         if (immutable_file_view)
             return immutable_file_view->backing_path().string();
         if (reusable)
@@ -2936,8 +2959,33 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
             generation_revision = observed.revision;
         }
     }
+    if (data && generation_registry && (file_stat.st_nlink > 1 || !generation_revision)) {
+        // Hard links have separate namespace records. Use the oldest matching
+        // observation until a guest mutation establishes a newer boundary.
+        // Detached descriptors never borrow the replacement's revision.
+        auto& registry = *generation_registry;
+        const std::lock_guard lock { registry.mutex_ };
+        const auto aliases = registry.vnode_aliases_.find({ generation.device, generation.inode });
+        std::uint64_t first = 0, mutation = 0;
+        if (aliases != registry.vnode_aliases_.end()) {
+            for (const auto alias : aliases->second) {
+                const auto& observed = alias->second.snapshot;
+                if (observed.generation != generation)
+                    continue;
+                if (!first || first > observed.revision)
+                    first = observed.revision;
+                if (observed.last_mutation != GuestFileMutationKind::Observation)
+                    mutation = std::max(mutation, observed.revision);
+            }
+        }
+        generation_revision = first ? std::max(first, mutation) : registry.next_revision_++;
+    }
     std::optional<ContentIdentity> content_identity;
-    if (immutable_file_view) {
+    if (data) {
+        // Empty means no portable identity. The vnode key is always checked
+        // independently of this field, including on a detached descriptor.
+        content_identity.emplace();
+    } else if (immutable_file_view) {
         content_identity = immutable_file_view->content_identity();
     } else if (reusable) {
         const std::scoped_lock lock { mutex_ };
@@ -2996,7 +3044,15 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
     }
     bool retained_pager = false;
     if (source_descriptor >= 0 && !immutable_file_view && !reusable) {
-        if (content_identity) {
+        if (data) {
+            const std::shared_lock lock { mutex_ };
+            const auto it = data_pagers_.find({ generation.device, generation.inode });
+            if (it != data_pagers_.end()) {
+                auto pager = it->second.lock();
+                if (pager && reusable_pager_descriptor(pager->file_descriptor))
+                    descriptor_owner = std::move(pager);
+            }
+        } else if (content_identity) {
             const std::scoped_lock lock { global_identity_mutex };
             const auto entry = global_identities.find(normalized_path);
             if (entry != global_identities.end() &&
@@ -3019,7 +3075,7 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
     }
     auto preparation = std::make_shared<FileMappingPreparation>();
     const auto cached_identity = content_identity.has_value();
-    preparation->requires_identity_ = !cached_identity;
+    preparation->use_identity_lane_ = !cached_identity;
     preparation->completion_ =
         [this, path, file_offset, size, expected_content_identity,
             immutable_snapshot = std::move(immutable_snapshot),
@@ -3028,7 +3084,7 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
             descriptor_owner = std::move(descriptor_owner), descriptor,
             file_stat, file_size, available, generation, modified,
             normalized_path, generation_registry, generation_revision,
-            content_identity, retained_pager]() mutable -> std::shared_ptr<GuestFileBacking> {
+            content_identity, retained_pager, data]() mutable -> std::shared_ptr<GuestFileBacking> {
         if (!content_identity) {
             const auto identity_result = shared_file_identity(
                 normalized_path, descriptor, generation, generation_revision);
@@ -3069,7 +3125,7 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
         std::shared_ptr<GuestFileIoState> io_state;
         if (reusable) {
             io_state = reusable->io_state;
-        } else if (retained_pager) {
+        } else if (data || retained_pager) {
             io_state = descriptor_owner;
         } else if (!immutable_file_view) {
             const std::scoped_lock lock { global_identity_mutex };
@@ -3107,6 +3163,16 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
         mapping->io_state = std::move(io_state);
         if (mapping->io_state->file_descriptor >= 0) {
             const std::scoped_lock lock { mutex_ };
+            // A concurrent preparation may have published another pager.
+            // Only share descriptors suitable for positioned writeback.
+            if (data && reusable_pager_descriptor(mapping->io_state->file_descriptor)) {
+                auto& pager = data_pagers_[{ generation.device, generation.inode }];
+                if (auto existing = pager.lock(); existing &&
+                    reusable_pager_descriptor(existing->file_descriptor))
+                    mapping->io_state = std::move(existing);
+                else
+                    pager = mapping->io_state;
+            }
             auto& owner = file_objects_[{ generation.device, generation.inode }];
             mapping->object_identity = owner.lock();
             if (!mapping->object_identity) {
@@ -3115,6 +3181,8 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
             }
             if (++file_object_insertions_since_prune_ >= 64U) {
                 std::erase_if(file_objects_,
+                    [](const auto& entry) { return entry.second.expired(); });
+                std::erase_if(data_pagers_,
                     [](const auto& entry) { return entry.second.expired(); });
                 file_object_insertions_since_prune_ = 0;
             }
@@ -3300,6 +3368,24 @@ FilePageCache::load_pages(const std::filesystem::path& path,
         result.push_back(load_page(*mapping, offset, byte_count));
     }
     return result;
+}
+
+bool FilePageCache::pending_writeback(int descriptor) const
+{
+    const auto generation = file_descriptor_generation(descriptor);
+    if (!generation)
+        return true;
+    std::shared_ptr<const GuestFileIoState> vnode;
+    {
+        const std::shared_lock lock { mutex_ };
+        const auto it = file_objects_.find({ generation->device, generation->inode });
+        if (it != file_objects_.end())
+            vnode = it->second.lock();
+    }
+    if (!vnode)
+        return false;
+    const std::lock_guard lock { vnode->writeback_mutex };
+    return !vnode->pending_writeback_pages.empty();
 }
 
 std::shared_ptr<const GuestFileIoState> FilePageCache::retain_file_object(int descriptor)

@@ -276,9 +276,9 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
         // on the same panel edge. Sequence numbers are per registration.
         if (unread && delivered->sequence == delivered->receiver_sequence &&
             unread->callback_sequence == unread->receiver_sequence &&
-            delivered->next_deadline &&
-            delivered->next_deadline == unread->next_deadline &&
-            unread->notification_queued_at < delivered->notification_queued_at)
+            delivered->receiver_pulse.edge &&
+            delivered->receiver_pulse.edge == unread->notification_pulse.edge &&
+            unread->notification_pulse.queued < delivered->receiver_pulse.queued)
             snapshot.preceding_receiver = unread->last_receiver_processor;
     } else if (unread) {
         snapshot.dependency = unread->last_receiver_processor;

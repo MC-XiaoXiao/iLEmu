@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <mutex>
 #include <utility>
@@ -2042,32 +2043,15 @@ void record_application_spawn(KernelSharedState& state,
     SceneCoordinator* scenes, bool force_foreground)
 {
     std::lock_guard lock { state.mach_mutex };
-    // Older SpringBoard launches fork through launchd and then SETEXEC in the
-    // child, so that successful child has parent PID 1 rather than the
-    // SpringBoard PID. Keep this exception causal: a SETEXEC application is
-    // foreground-observable only while a physical touch or exact handoff is
-    // still pending. A child created before the touch cannot claim it merely
-    // because its background initialization delayed SETEXEC. Diagnostic input
-    // completion is not foreground intent.
-    // Ordinary/background launches retain the sender guard.
-    const auto exact_foreground_handoff =
-        state.foreground_application_attempt_process_id == process_id ||
-        state.pending_application_handoff_process_id == process_id;
-    const auto process = state.processes.find(process_id);
-    const auto physical_launch_candidate =
-        state.pending_application_launch_touch_sequence &&
-        process != state.processes.end() &&
-        process->second.incarnation >=
-            state.pending_application_launch_incarnation_boundary;
-    const auto causal_setexec_foreground =
-        force_foreground &&
-        (physical_launch_candidate || exact_foreground_handoff);
-    if ((!process_is_springboard_locked(state, sender_process_id) &&
-            !causal_setexec_foreground) ||
-        process_id == 0U || !is_application_executable_path(executable_path) ||
-        std::find(arguments.begin(), arguments.end(), "--suspended") !=
-            arguments.end()) {
+    // launchd may install an image directly or fork a helper that later
+    // performs SETEXEC. Both paths need the same gesture or exact handoff.
+    if (!process_id || !is_application_executable_path(executable_path) ||
+        std::ranges::find(arguments, "--suspended") != arguments.end())
         return;
+    if (!process_is_springboard_locked(state, sender_process_id)) {
+        if ((sender_process_id != 1U && !force_foreground) ||
+            !state.matches_launch_gesture_locked(process_id))
+            return;
     }
     const auto physical_touch_sequence =
         state.pending_application_launch_touch_sequence;

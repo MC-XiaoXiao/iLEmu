@@ -13,11 +13,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -28,6 +30,31 @@ namespace ilemu {
 
 class HidEventQueue {
 public:
+    HidEventQueue() = default;
+    explicit HidEventQueue(std::function<bool(std::uint32_t)> launch_query)
+        : launch_query_ { std::move(launch_query) }
+    {
+    }
+
+    // The session knows the scanout owner. Bind its routing decision to the
+    // accepted primary Down, so later display changes and extra fingers cannot
+    // reclassify a gesture. The kernel owns the lifetime of the launch intent.
+    void note_touch_target(bool system_ui) const
+    {
+        const std::lock_guard lock { mutex_ };
+        next_down_on_system_ui_ = system_ui;
+    }
+    [[nodiscard]] bool system_ui_touch(std::uint64_t sequence) const
+    {
+        const std::lock_guard lock { mutex_ };
+        return sequence && sequence == system_ui_touch_sequence_;
+    }
+    [[nodiscard]] bool matches_launch_gesture(std::uint32_t pid) const
+    {
+        // The query takes the Mach lock before inspecting the HID sequence.
+        return launch_query_ && launch_query_(pid);
+    }
+
     enum class ClientDelivery { Callback, NativeQueues };
     struct Consumer {
         std::uint32_t process;
@@ -74,6 +101,8 @@ public:
         std::uint64_t timestamp;
         std::uint64_t input_sequence { };
         std::vector<Contact> contacts { };
+        // Host age is independent of mach_absolute_time and its pacing.
+        std::chrono::steady_clock::time_point pending_since {};
     };
     struct ObserverDelivery {
         Observer observer;
@@ -166,10 +195,16 @@ public:
             (!std::holds_alternative<KeyboardInput>(event.input) ||
                              consumer_->keyboard_events);
         const auto observed = touch && has_digitizer_observer_locked();
+        const bool system_ui_down = touch && touch->phase == TouchPhase::Down &&
+            std::exchange(next_down_on_system_ui_, false);
         if (!primary && !observed)
             return false;
         if (touch) {
+            if (event.pending_since == std::chrono::steady_clock::time_point {})
+                event.pending_since = touch->host_sample_time.value_or(std::chrono::steady_clock::now());
             snapshot_contacts_locked(event, *touch);
+            if (touch->phase == TouchPhase::Down && event.contacts.size() == 1)
+                system_ui_touch_sequence_ = system_ui_down ? event.input_sequence : 0;
             if (contact_count)
                 *contact_count = event.contacts.size();
             for (auto& state : observers_) {
@@ -392,8 +427,7 @@ private:
     struct MoveCost {
         bool turn;
         double error_squared;
-        std::uint64_t span;
-
+        // Prefer removing a straight sample, then minimize position error.
         auto operator<=>(const MoveCost&) const = default;
     };
 
@@ -417,8 +451,7 @@ private:
             : 0.5;
         const auto x = dx - (dx + sx) * fraction;
         const auto y = dy - (dy + sy) * fraction;
-        return { dot <= 0 || cross * cross > dot * dot / 16.0,
-            x * x + y * y, after.input_sequence - before.input_sequence };
+        return { dot < 0 || cross * cross > dot * dot / 16.0, x * x + y * y };
     }
 
     void prefer_recent_native_move_locked()
@@ -426,6 +459,9 @@ private:
         if (native_touch_moves_delivered_ < initial_native_move_count)
             return;
         const auto& last = *last_native_touch_handoff_;
+        if (events_.size() < 3)
+            return;
+        const auto stale_before = std::chrono::steady_clock::now() - std::chrono::milliseconds { 14 };
         double path_error = 0;
         while (events_.size() >= 3) {
             const auto& first_event = events_[0];
@@ -445,7 +481,9 @@ private:
             // Each replacement moves the line from the last handoff by
             // at most this distance over the previously skipped samples.
             path_error += std::sqrt(cost.error_squared);
-            if (cost.turn || path_error > 0.5)
+            // Under backlog permit acceleration along a straight segment.
+            // Keep turns and the two newest original samples for velocity.
+            if (cost.turn || (first_event.pending_since >= stale_before && path_error > 0.5))
                 return;
             events_.pop_front();
         }
@@ -490,20 +528,22 @@ private:
             }))
             return;
 
-        // Preserve the onset and endpoint. At the existing queue limit,
-        // drop the least disruptive interior point, preferring straight
-        // segments over turns even when reports are evenly spaced.
-        const auto cost = [](auto it) { return move_cost(it[-1], *it, it[1]); };
-        auto discard = first + 1;
-        auto least = cost(discard);
-        for (auto sample = discard + 1; sample != queue.end() - 1; ++sample) {
-            const auto candidate = cost(sample);
-            if (candidate < least) {
-                discard = sample;
-                least = candidate;
+        // Prefer retaining the first two recognition moves and the newest
+        // pair. Even a run of reversals must fit, so protect both endpoints
+        // and discard the least costly interior sample if the middle turns.
+        const auto middle = first + 2;
+        auto remove = middle;
+        auto best = move_cost(middle[-1], *middle, middle[1]);
+        if (best.turn) {
+            for (const auto& candidate : { middle - 1, middle + 1 }) {
+                const auto cost = move_cost(candidate[-1], *candidate, candidate[1]);
+                if (cost < best) {
+                    remove = candidate;
+                    best = cost;
+                }
             }
         }
-        queue.erase(discard);
+        queue.erase(remove);
     }
 
     [[nodiscard]] static bool is_move(const Event& event)
@@ -532,7 +572,10 @@ private:
         Observer observer;
         std::deque<Event> events;
     };
+    const std::function<bool(std::uint32_t)> launch_query_;
     mutable std::mutex mutex_;
+    mutable bool next_down_on_system_ui_ { };
+    std::uint64_t system_ui_touch_sequence_ { };
     std::optional<Consumer> consumer_;
     std::deque<Event> events_;
     std::vector<ObserverState> observers_;

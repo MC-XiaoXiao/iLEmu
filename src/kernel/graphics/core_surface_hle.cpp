@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -63,6 +64,21 @@ namespace {
     constexpr std::string_view client_buffer_wrap_image_transport {
         "__coreSurfaceClientBufferWrapClientImage"
     };
+
+    // A serial core may migrate between threads. Invalidate old thread-local
+    // observations before a Release can suspend or recycle a client address.
+    constexpr std::size_t metadata_slots = 16;
+    std::array<std::atomic_uint64_t, metadata_slots> client_epochs {};
+    std::size_t metadata_slot(std::uint32_t client)
+    {
+        return ((client >> 4) ^ (client >> 10)) % metadata_slots;
+    }
+
+    void invalidate_metadata()
+    {
+        for (auto& epoch : client_epochs)
+            epoch.fetch_add(1, std::memory_order_release);
+    }
 
     constexpr std::size_t client_buffer_alignment = 16;
     constexpr std::size_t pixel_buffer_alignment = 64;
@@ -126,6 +142,7 @@ CoreSurfaceHle::CoreSurfaceHle(UserlandHleRegistry& registry,
                            : std::make_shared<SurfaceStore>() }
     , presentation_tracker_ { std::move(presentations) }
 {
+    invalidate_metadata();
     registry.register_prefix(core_surface_image, client_buffer_prefix,
         [this](UserlandHleCall& call) { dispatch(call); });
     registry.register_prefix(io_surface_image, surface_transport::io_surface_client.symbol_prefix,
@@ -162,6 +179,7 @@ CoreSurfaceHle::CoreSurfaceHle(UserlandHleRegistry& registry,
 
 void CoreSurfaceHle::reset()
 {
+    invalidate_metadata();
     property_keys_ = {};
     buffers_.clear();
     clients_by_id_.clear();
@@ -180,6 +198,7 @@ void CoreSurfaceHle::reset()
 
 void CoreSurfaceHle::inherit_state(const CoreSurfaceHle& parent)
 {
+    invalidate_metadata();
     property_keys_ = {};
     buffers_ = parent.buffers_;
     for (auto& [client, buffer] : buffers_) {
@@ -780,6 +799,7 @@ std::uint32_t CoreSurfaceHle::create_buffer(UserlandHleCall& call,
     }
     if (publish && !owns_memory)
         update_mapping_references(call.memory(), id, base, size, true);
+    client_epochs[metadata_slot(client)].fetch_add(1, std::memory_order_release);
     buffers_[client] = Buffer { client, id, base, size, width, height,
         bytes_per_row, pixel_format, 1, 1, transport, owns_memory, { },
         std::move(planes) };
@@ -1117,7 +1137,36 @@ void CoreSurfaceHle::dispatch(UserlandHleCall& call)
         return;
     }
 
-    auto* buffer = find(argument);
+    // unordered_map preserves node addresses across rehash. Only cache direct
+    // host clients, never a guest wrapper whose identifier can change. A weak
+    // lifetime alone is insufficient because pending CPU accesses retain it.
+    struct Metadata {
+        const CoreSurfaceHle* owner {};
+        std::uint32_t client {};
+        std::uint64_t epoch {};
+        std::weak_ptr<const BufferLifetime> generation;
+        Buffer* buffer {};
+    };
+    static thread_local std::array<Metadata, metadata_slots> metadata;
+    Buffer* buffer = nullptr;
+    if (iosurface && operation.starts_with("Get") && !operation.starts_with("GetSeed") &&
+        !operation.starts_with("GetBaseAddress")) {
+        const auto slot = metadata_slot(argument);
+        const auto epoch = client_epochs[slot].load(std::memory_order_acquire);
+        auto& entry = metadata[slot];
+        if (entry.owner == this && entry.client == argument && entry.epoch == epoch &&
+            !entry.generation.expired()) {
+            buffer = entry.buffer;
+        } else {
+            buffer = find(argument);
+            // Never refill during a deferred final release. Its continuation
+            // can erase the node without another dispatch.
+            if (buffer && buffer->identity.use_count() == 1)
+                entry = { this, argument, epoch, buffer->identity, buffer };
+        }
+    } else {
+        buffer = find(argument);
+    }
     if (buffer == nullptr) {
         const auto transport = transport_kind();
         const auto& profile = surface_transport::for_kind(transport);
@@ -1140,7 +1189,16 @@ void CoreSurfaceHle::dispatch(UserlandHleCall& call)
         call.set_return(0);
         return;
     }
-    const auto& buffer_abi = surface_transport::for_kind(buffer->transport);
+    if (operation == "GetWidth")
+        return call.set_return(buffer->width);
+    if (operation == "GetHeight")
+        return call.set_return(buffer->height);
+    if (operation == "GetBytesPerRow")
+        return call.set_return(buffer->bytes_per_row);
+    if (operation == "GetAllocSize")
+        return call.set_return(buffer->allocation_size);
+    if (operation == "GetPixelFormatType" || operation == "GetPixelFormat")
+        return call.set_return(buffer->pixel_format);
     if (operation == "Lock" || operation == "LockPlane") {
         synchronize_buffer(call, *buffer, false);
     } else if (operation == "Unlock" || operation == "UnlockPlane") {
@@ -1149,21 +1207,18 @@ void CoreSurfaceHle::dispatch(UserlandHleCall& call)
         call.set_return(buffer->base);
     } else if (operation == "GetID") {
         call.set_return(buffer->id);
-    } else if (operation == "GetWidth") {
-        call.set_return(buffer->width);
-    } else if (operation == "GetHeight") {
-        call.set_return(buffer->height);
-    } else if (operation == "GetBytesPerRow") {
-        call.set_return(buffer->bytes_per_row);
     } else if (operation == "CreateMachPort") {
         call.set_return(create_mach_port(call, *buffer));
     } else if (operation == "Retain") {
         ++buffer->references;
+        const auto& buffer_abi = surface_transport::for_kind(buffer->transport);
         static_cast<void>(call.memory().write32(
             buffer->client + buffer_abi.reference_count_offset,
             buffer->references));
         call.set_return(argument);
     } else if (operation == "Release") {
+        if (buffer->references <= 1)
+            client_epochs[metadata_slot(buffer->client)].fetch_add(1, std::memory_order_release);
         release_buffer(call, *buffer);
     } else if (operation == "GetPlaneCount") {
         call.set_return(static_cast<std::uint32_t>(buffer->planes.size()));
@@ -1198,17 +1253,12 @@ void CoreSurfaceHle::dispatch(UserlandHleCall& call)
             call.set_return(plane.element_width);
         else
             call.set_return(plane.element_height);
-    } else if (operation == "GetAllocSize") {
-        call.set_return(buffer->allocation_size);
     } else if (operation == "GetWidthOfPlane") {
         call.set_return(call.argument(1) == 0 ? buffer->width : 0);
     } else if (operation == "GetHeightOfPlane") {
         call.set_return(call.argument(1) == 0 ? buffer->height : 0);
     } else if (operation == "GetBytesPerRowOfPlane") {
         call.set_return(call.argument(1) == 0 ? buffer->bytes_per_row : 0);
-    } else if (operation == "GetPixelFormatType" ||
-               operation == "GetPixelFormat") {
-        call.set_return(buffer->pixel_format);
     } else if (operation == "GetBaseAddressOfPlane") {
         call.set_return(call.argument(1) == 0 ? buffer->base : 0);
     } else if (operation == "GetSeed" || operation == "GetSeedOfPlane") {

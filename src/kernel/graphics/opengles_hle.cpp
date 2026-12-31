@@ -5,6 +5,7 @@
 // Adapt guest GLES contexts, drawing commands and resources to the
 // renderer boundary.
 
+#include "../../host/graphics/vulkan_program_transfer.hpp"
 #include "graphics/frame_work_counters.hpp"
 #include "kernel/opengles_hle.hpp"
 
@@ -2055,14 +2056,75 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         return;
     }
     const auto retry_draw = [this, indexed](UserlandHleCall& resumed) { draw(resumed, indexed); };
-    if (!program_draw && pending_program_targets_.contains(binding->key))
-        return await_program_flush(call, retry_draw, binding->key, PublishSource::NonProgramDestination);
-    auto reason = PublishSource::Other;
-    if (const auto flush = program_draw ? program_draw_flush(*binding, *program_draw, &reason) : std::nullopt) {
-        // No draw has been submitted and no destination has been modified.
-        // Re-enter preparation after the previous target's core commit;
-        // temporary attributes, spans and context pointers stay on this stack.
-        return await_program_flush(call, retry_draw, flush, reason);
+    const auto rectangle_unit = [&](std::size_t i) {
+        return program_draw ? program->rectangle_units[i]
+            : programmable ? programmable->rectangle_textures[i]
+                           : !draw_tex && context->texture_units[i].texture_rectangle_enabled;
+    };
+    const auto texture_name = [&](std::size_t i) {
+        const auto& unit = context->texture_units[i];
+        return rectangle_unit(i)
+            ? (unit.bound_texture_rectangle ? unit.bound_texture_rectangle
+                                            : context->default_texture_rectangle)
+            : context->texture_2d(unit);
+    };
+    const auto enabled_unit = [&](std::size_t i) {
+        return program_draw ? program_draw->textures[i] != 0U
+            : programmable ? programmable->sampled_textures[i]
+                           : rectangle_unit(i) || context->texture_units[i].texture_2d_enabled;
+    };
+    if (!pending_program_targets_.empty()) {
+        ProgramFlushRetry batch {};
+        auto reason = PublishSource::Other;
+        if (program_draw) {
+            if (const auto flush = program_draw_flush(*binding, *program_draw, &reason)) {
+                batch.collect(pending_program_targets_, *flush, [&] {
+                    program_draw->resident_sample_targets.fill({});
+                    return program_draw_flush(*binding, *program_draw);
+                });
+            }
+            // Secondary outputs are published immediately. Include their
+            // previous resident contents in the same dependency as the inputs.
+            for (auto i = primary + 1U; i < framebuffer.draw_buffers.size(); ++i) {
+                const auto& color = framebuffer.color_attachments[i];
+                if (!framebuffer.draw_buffers[i] || !color.texture)
+                    continue;
+                const auto* image = framebuffer_level(*context, context->bound_framebuffer, i);
+                if (!image || !image->host_surface)
+                    continue;
+                const auto key = image->host_surface->key();
+                if (pending_program_targets_.contains(key) &&
+                    std::ranges::find(batch.keys, key) == batch.keys.end()) {
+                    if (batch.keys.empty())
+                        reason = PublishSource::Mrt;
+                    batch.keys.push_back(key);
+                }
+            }
+        } else {
+            for (const auto& [key, resident] : pending_program_targets_) {
+                if (key == binding->key) {
+                    reason = PublishSource::NonProgramDestination;
+                    batch.keys.push_back(key);
+                    continue;
+                }
+                for (std::size_t i = 0; i < gles_abi::texture_unit_count; ++i) {
+                    if (!enabled_unit(i) || (programmable && programmable->framebuffer_fetch &&
+                            i == programmable->fragment_operation_texture_unit))
+                        continue;
+                    if (samples_target(resident.binding, texture_name(i))) {
+                        if (batch.keys.empty())
+                            reason = PublishSource::NonProgramSource;
+                        batch.keys.push_back(key);
+                        break;
+                    }
+                }
+            }
+        }
+        if (!batch.keys.empty()) {
+            const auto first_key = batch.keys.front();
+            batch.resume = retry_draw;
+            return await_program_flush(call, std::move(batch), first_key, reason);
+        }
     }
     // Display inputs carry owned pixels or a native content lease. Both
     // rendering paths read native input on the worker before drawing.
@@ -2182,15 +2244,9 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     for (std::size_t unit_index = 0; unit_index < state.texture_units.size();
         ++unit_index) {
         const auto& unit = context->texture_units[unit_index];
-        const auto rectangle_enabled =
-            program_draw ? program->rectangle_units[unit_index]
-            : programmable ? programmable->rectangle_textures[unit_index]
-                         : !draw_tex && unit.texture_rectangle_enabled;
+        const auto rectangle_enabled = rectangle_unit(unit_index);
         auto& raster_unit = state.texture_units[unit_index];
-        raster_unit.enabled =
-            program_draw   ? program_draw->textures[unit_index] != 0U
-            : programmable ? programmable->sampled_textures[unit_index]
-                           : rectangle_enabled || unit.texture_2d_enabled;
+        raster_unit.enabled = enabled_unit(unit_index);
         if (opaque_copy)
             raster_unit.base_format = gles_abi::rgb;
         raster_unit.rectangle = rectangle_enabled;
@@ -2199,10 +2255,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         raster_unit.environment =
             programmable ? programmable->texture_environments[unit_index]
                          : unit.texture_environment;
-        raster_unit.texture = rectangle_enabled
-            ? (unit.bound_texture_rectangle ? unit.bound_texture_rectangle
-                                            : context->default_texture_rectangle)
-            : context->texture_2d(unit);
+        raster_unit.texture = texture_name(unit_index);
         raster_unit.samples_render_target =
             state.fragment_operation !=
                 GlesFragmentOperation::TextureEnvironment &&
@@ -2220,10 +2273,6 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             continue;
         if (program_draw && program_draw->resident_sample_targets[unit_index] != TargetKey{})
             continue;
-        if (!program_draw)
-            for (const auto& [key, resident] : pending_program_targets_)
-                if (samples_target(resident.binding, raster_unit.texture))
-                    return await_program_flush(call, retry_draw, key, PublishSource::NonProgramSource);
         // Matching program bindings always require refresh below. Do it
         // once after the writer check, without first scanning every shared
         // page for a pixmap cache hit that the program cannot use.
@@ -2350,7 +2399,9 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         renderer_->failure_reason() == PerfFallbackReason::None;
     if (native_rendered) {
         record_submitted_draw(call, target_key);
-        static_cast<void>(binding->host_surface->mark_gpu_write());
+        const auto damage = raster_damage(state, target->width, target->height);
+        if (damage.width && damage.height)
+            static_cast<void>(binding->host_surface->mark_gpu_write(damage));
         if (binding->framebuffer_texture != 0U) {
             resources_.update_texture_render_target_generation(
                 binding->framebuffer_texture, binding->framebuffer_level);
@@ -5035,6 +5086,9 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             set_gl_error(call, gles_abi::invalid_value);
             return;
         }
+        const auto* texture = std::as_const(resources_).texture(binding);
+        const auto previous = texture && texture->levels.contains(image_level)
+            ? texture->levels.at(image_level).revision : 0;
         auto error = resources_.update_texture_2d(call.memory(), binding,
             image_level, static_cast<std::uint32_t>(x),
             static_cast<std::uint32_t>(y), static_cast<std::uint32_t>(width),
@@ -5048,6 +5102,11 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             texture_client_bitmap_profile(call, context->guest_capabilities),
             resources_.buffer(
                 context->additional_binding(gles_abi::pixel_unpack_buffer)));
+        if (!error && previous && width && height) {
+            const auto& updated = std::as_const(resources_).texture(binding)->levels.at(image_level);
+            texture_updates.record(renderer_owner_, previous, updated.revision,
+                { x, y, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height) });
+        }
         if (error == gles_abi::no_error && level == 0)
             error = generate_texture_mipmaps(resources_, binding, false, image_level);
         if (error != gles_abi::no_error)

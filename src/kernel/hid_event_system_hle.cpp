@@ -17,6 +17,7 @@
 #include "kernel/ringer_switch_state.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <mutex>
 #include <string>
@@ -288,13 +289,16 @@ bool HidEventSystemHle::enqueue_touch(const TouchInput& input,
     if (input_sequence)
         *input_sequence = sequence;
     std::size_t contact_count = 0;
+    const auto now = std::chrono::steady_clock::now();
+    const auto sampled = std::min(input.host_sample_time.value_or(now), now);
     const auto queued = state_->hid_event_queue.enqueue(
-        { sanitized, timestamp ? *timestamp : state_->clock.now(), sequence },
+        { sanitized, timestamp ? *timestamp : state_->clock.now(), sequence, {}, sampled },
         &contact_count);
     // Additional fingers belong to the same physical launch gesture.
     if (queued && contact_count == 1) {
         if (input.phase == TouchPhase::Down) {
             state_->pending_application_launch_touch_sequence = sequence;
+            state_->pending_application_launch_touch_until = sampled + std::chrono::milliseconds { 1500 };
             state_->pending_application_launch_incarnation_boundary =
                 state_->next_process_incarnation;
         } else if (input.phase == TouchPhase::Cancel)

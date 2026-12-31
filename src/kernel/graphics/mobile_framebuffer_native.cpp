@@ -16,6 +16,7 @@
 #include "kernel/graphics_call_lease.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <string>
@@ -35,6 +36,7 @@ struct MobileFramebufferHle::NativeSubmission {
             std::shared_ptr<SurfaceTransportLease> transport;
             HostRectangle source_rectangle, destination_rectangle, clip;
             HostRotation rotation;
+            std::optional<std::array<HostTexturedVertex, 6>> triangles;
         };
         std::vector<Copy> copies;
         std::vector<HostRectangle> damage;
@@ -47,7 +49,7 @@ struct MobileFramebufferHle::NativeSubmission {
             if (copies.empty())
                 return false;
             const auto& layer = copies.front();
-            return panel_layer_mode(*layer.source, full, layer.source_rectangle,
+            return !layer.triangles && panel_layer_mode(*layer.source, full, layer.source_rectangle,
                 layer.destination_rectangle, layer.rotation, background, single_panel_layer,
                 target_lease->camera != nullptr) == HostCompositeMode::Copy;
         }
@@ -85,6 +87,13 @@ struct MobileFramebufferHle::NativeSubmission {
                 const bool graphics = camera && &copy != &copies.front();
                 if (graphics && !capture_overlay)
                     continue;
+                if (copy.triangles) {
+                    if (!encoder->copy_triangles(copy.source, graphics ? camera->overlay : target,
+                            *copy.triangles, copy.clip, HostCompositeMode::PremultipliedSourceOver,
+                            0xffU, HostFilter::Nearest))
+                        return false;
+                    continue;
+                }
                 if (!encoder->copy(copy.source,
                         graphics ? camera->overlay : target,
                         copy.source_rectangle, copy.destination_rectangle,
@@ -117,31 +126,28 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
         return SubmissionResult::Failed;
     if (!ensure_scanout_surface())
         return SubmissionResult::Failed;
-    const auto exact_rectangle =
-        [](const Rectangle& rectangle) -> std::optional<HostRectangle> {
-        const auto exact = [](float value) {
-            return std::isfinite(value) && std::trunc(value) == value;
+    const auto valid = [](const Rectangle& r) {
+        return std::isfinite(r.x) && std::isfinite(r.y) &&
+            std::isfinite(r.width) && std::isfinite(r.height) &&
+            r.width > 0 && r.height > 0;
+    };
+    // Match the software compositor's half-open coverage. Use the original
+    // floating point mapping below, even after rounding and viewport clipping.
+    const auto coverage = [](const Rectangle& r, std::uint32_t width, std::uint32_t height) {
+        const auto edge = [](double v, std::uint32_t limit) {
+            return static_cast<std::int32_t>(std::clamp(std::floor(v + 0.5), 0.0, double(limit)));
         };
-        if (!exact(rectangle.x) || !exact(rectangle.y) ||
-            !exact(rectangle.width) || !exact(rectangle.height) ||
-            rectangle.x < 0.0F || rectangle.y < 0.0F ||
-            rectangle.width <= 0.0F || rectangle.height <= 0.0F ||
-            static_cast<double>(rectangle.x) >
-                static_cast<double>(std::numeric_limits<std::int32_t>::max()) ||
-            static_cast<double>(rectangle.y) >
-                static_cast<double>(std::numeric_limits<std::int32_t>::max()) ||
-            static_cast<double>(rectangle.width) >
-                static_cast<double>(
-                    std::numeric_limits<std::uint32_t>::max()) ||
-            static_cast<double>(rectangle.height) >
-                static_cast<double>(
-                    std::numeric_limits<std::uint32_t>::max())) {
-            return std::nullopt;
-        }
-        return HostRectangle { static_cast<std::int32_t>(rectangle.x),
-            static_cast<std::int32_t>(rectangle.y),
-            static_cast<std::uint32_t>(rectangle.width),
-            static_cast<std::uint32_t>(rectangle.height) };
+        const auto x = edge(r.x, width), y = edge(r.y, height);
+        return HostRectangle { x, y,
+            static_cast<std::uint32_t>(edge(double(r.x) + r.width, width) - x),
+            static_cast<std::uint32_t>(edge(double(r.y) + r.height, height) - y) };
+    };
+    const auto visible = [&](const Rectangle& r) {
+        return coverage(r, display_->width(), display_->height());
+    };
+    const auto exact = [](const Rectangle& r, HostRectangle bounds) {
+        return r.x == double(bounds.x) && r.y == double(bounds.y) &&
+               r.width == double(bounds.width) && r.height == double(bounds.height);
     };
 
     struct PreparedLayer {
@@ -153,6 +159,7 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
         std::uint64_t generation { };
         HostRotation rotation { };
         bool video { };
+        std::optional<std::array<HostTexturedVertex, 6>> triangles;
     };
     std::vector<PreparedLayer> prepared_layers;
     prepared_layers.reserve(layers_.size());
@@ -227,46 +234,81 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
                 SurfaceStore::CpuImportResult::Completed) {
             return SubmissionResult::Failed;
         }
-        const auto source_rectangle = exact_rectangle(effective_state.source);
-        const auto destination_rectangle =
-            exact_rectangle(effective_state.destination);
-        if (!backing ||
+        const auto& src = effective_state.source;
+        const auto& dst = effective_state.destination;
+        if (!backing || !source || !valid(src) || !valid(dst) ||
             (!video && backing->pixel_format != surface_pixel_format_bgra &&
-                !surface_is_packed_555(backing->pixel_format)) ||
-            !source || !source_rectangle || !destination_rectangle ||
-            static_cast<std::uint32_t>(source_rectangle->x) >
-                backing->width -
-                    std::min(backing->width, source_rectangle->width) ||
-            source_rectangle->width > backing->width ||
-            static_cast<std::uint32_t>(source_rectangle->y) >
-                backing->height -
-                    std::min(backing->height, source_rectangle->height) ||
-            source_rectangle->height > backing->height ||
-            static_cast<std::uint32_t>(destination_rectangle->x) >
-                display_->width() -
-                    std::min(display_->width(), destination_rectangle->width) ||
-            destination_rectangle->width > display_->width() ||
-            static_cast<std::uint32_t>(destination_rectangle->y) >
-                display_->height() - std::min(display_->height(),
-                                         destination_rectangle->height) ||
-            destination_rectangle->height > display_->height()) {
+                !surface_is_packed_555(backing->pixel_format)))
             return SubmissionResult::Failed;
-        }
-        // QuartzCore submits portrait panel coordinates for a landscape
-        // drawable. The low flag bits give the clockwise quarter turns.
+        const auto destination = visible(dst);
+        if (!destination.width || !destination.height)
+            continue;
+        const auto origin = coverage(src, backing->width, backing->height);
+        // Test the original extents before clipping. A scaled quarter turn
+        // preserves the transposed aspect ratio (allow half a pixel of rounding).
         auto rotation = HostRotation::Identity;
-        if (source_rectangle->width == destination_rectangle->height &&
-            source_rectangle->height == destination_rectangle->width &&
-            source_rectangle->width != source_rectangle->height) {
+        if (src.width != src.height && dst.width != dst.height &&
+            (src.width > src.height) != (dst.width > dst.height) &&
+            std::abs(double(src.width) * dst.width - double(src.height) * dst.height) <=
+                0.5 * std::max(src.width, src.height)) {
             if ((state.flags & 3U) == 1U)
                 rotation = HostRotation::Clockwise90;
             else if ((state.flags & 3U) == 3U)
                 rotation = HostRotation::Clockwise270;
         }
-        prepared_layers.push_back({ layer, effective_state, source,
-            *source_rectangle, *destination_rectangle,
-            std::max(source->cpu_generation(), source->gpu_generation()),
-            rotation, video });
+        PreparedLayer prepared { layer, effective_state, source, origin, destination,
+            std::max(source->cpu_generation(), source->gpu_generation()), rotation, video, {} };
+        if (!exact(src, origin) || !exact(dst, destination)) {
+            // A quarter turn still maps each screen axis independently.
+            // Check only visible pixel centers, and only when an endpoint
+            // changed. Nearest sampling clamps at the backing's outer texels.
+            const auto axis = [](double first, std::uint32_t count, std::uint32_t limit,
+                                  const auto& map) -> std::optional<std::array<float, 2>> {
+                const double start = map(first), end = map(first + count);
+                const std::array endpoints { float(start), float(end) };
+                const double a = endpoints[0], b = endpoints[1];
+                if (!limit || !std::isfinite(a) || !std::isfinite(b))
+                    return {};
+                if (a != start || b != end) {
+                    const auto texel = [limit](double coordinate) {
+                        return std::floor(std::clamp(coordinate, 0.0, double(limit - 1)));
+                    };
+                    for (std::uint32_t i = 0; i < count; ++i) {
+                        const double offset = i + 0.5;
+                        const double sample = (a * (count - offset) + b * offset) / count;
+                        if (texel(sample) != texel(map(first + offset)))
+                            return {};
+                    }
+                }
+                return endpoints;
+            };
+            const bool rotated = rotation != HostRotation::Identity;
+            const auto horizontal = axis(destination.x, destination.width,
+                rotated ? backing->height : backing->width, [&](double x) {
+                    const auto u = (x - dst.x) / dst.width;
+                    return rotated ? src.y + (rotation == HostRotation::Clockwise90 ? 1 - u : u) * src.height
+                                   : src.x + u * src.width;
+                });
+            const auto vertical = axis(destination.y, destination.height,
+                rotated ? backing->width : backing->height, [&](double y) {
+                    const auto v = (y - dst.y) / dst.height;
+                    return rotated ? src.x + (rotation == HostRotation::Clockwise270 ? 1 - v : v) * src.width
+                                   : src.y + v * src.height;
+                });
+            if (!horizontal || !vertical)
+                return SubmissionResult::Failed;
+            const auto vertex = [&](unsigned column, unsigned row) {
+                const auto x = double(destination.x) + column * destination.width;
+                const auto y = double(destination.y) + row * destination.height;
+                const auto u = (*horizontal)[column], v = (*vertical)[row];
+                return HostTexturedVertex { { float(x), float(y) },
+                    { rotated ? v : u, rotated ? u : v } };
+            };
+            const auto a = vertex(0, 0), b = vertex(1, 0);
+            const auto c = vertex(0, 1), d = vertex(1, 1);
+            prepared.triangles = std::array { a, b, c, c, b, d };
+        }
+        prepared_layers.push_back(std::move(prepared));
     }
     // The hardware video plane sits below the alpha-bearing graphics
     // plane. Plane numbers identify hardware slots, not a painter's order.
@@ -415,21 +457,15 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
                     return layer.order == order;
                 });
             if (current == prepared_layers.end()) {
-                if (const auto old_destination =
-                        exact_rectangle(submitted.state.destination)) {
-                    add_damage(*old_destination);
-                }
+                add_damage(visible(submitted.state.destination));
                 continue;
             }
             if (current->state != submitted.state ||
                 current->source->key() != submitted.surface_key) {
-                if (const auto old_destination =
-                        exact_rectangle(submitted.state.destination)) {
-                    add_damage(*old_destination);
-                }
+                add_damage(visible(submitted.state.destination));
                 add_damage(current->destination_rectangle);
             } else if (current->generation != submitted.generation) {
-                if (current->rotation != HostRotation::Identity) {
+                if (current->triangles || current->rotation != HostRotation::Identity) {
                     add_damage(current->destination_rectangle);
                     continue;
                 }
@@ -469,7 +505,7 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
     }
     std::optional<CameraPreview> preview;
 #if defined(__ANDROID__)
-    if (!prepared_layers.empty() && prepared_layers.front().video &&
+    if (!prepared_layers.empty() && prepared_layers.front().video && !prepared_layers.front().triangles &&
         prepared_layers.front().rotation != HostRotation::FlipVertical &&
         (prepared_layers.size() == 1 || !prepared_layers[1].video) &&
         host_graphics_->native_presentation_available()) {
@@ -519,7 +555,7 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
 #if defined(__ANDROID__)
     if (prepared_layers.size() == 1 && !prepared_layers.front().video) {
         const auto& panel = prepared_layers.front();
-        if (panel.rotation == HostRotation::Identity &&
+        if (!panel.triangles && panel.rotation == HostRotation::Identity &&
             panel.source_rectangle == full_display &&
             panel.destination_rectangle == full_display) {
             const auto camera = panel.source->camera_scanout();
@@ -586,7 +622,7 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
             if (const auto clip = intersection(rectangle, layer.destination_rectangle))
                 work->copies.push_back(
                     { layer.source, transport, layer.source_rectangle,
-                        layer.destination_rectangle, *clip, layer.rotation });
+                        layer.destination_rectangle, *clip, layer.rotation, layer.triangles });
         }
     }
     std::function<bool()> can_assist;

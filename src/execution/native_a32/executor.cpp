@@ -370,7 +370,11 @@ struct CarrierTurn {
     {
         if (owner.retired)
             throw std::runtime_error("native-a32 session was retired");
-        if (dispatch && dispatch->same_vm && owner.runner.supports_async_channels()) {
+        // The synchronous RUN transport cannot cancel a published request.
+        // A worker with a coordinator hook needs a generation-tagged carrier
+        // even when it is the only thread admitted from this VM.
+        if (dispatch && (dispatch->same_vm || dispatch->interrupt_callback) &&
+            owner.runner.supports_async_channels()) {
             channel = &owner.runner.acquire_channel(dispatch->slot, dispatch->direct_owner,
                 dispatch->background, dispatch->entry.view ? &*dispatch->entry.view : nullptr);
             ++owner.active_carriers;

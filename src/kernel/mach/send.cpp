@@ -225,11 +225,13 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap,
                 process_.pid, cpu.processor_id(), shared_state_->clock.now())))
         return false;
     const auto receive_address = trap == 32U && args[8] ? args[8] : r[0];
-    if (receiving && !memory_.writable_private_data_range(receive_address,
-            std::min(r[3], mach_ipc::maximum_inline_reply_size)))
-        return false;
     const auto identifier = read_little_word(bytes, 20);
-    const auto bits = read_little_word(bytes, 0);
+    const auto raw_bits = read_little_word(bytes, 0);
+    const auto header = mach_transport::UserHeader::copyin_bits(
+        raw_bits, reply_name, shared_state_->darwin_version);
+    if (!header)
+        return false;
+    const auto bits = *header;
     if (bytes.size() > 256U && (bits & darwin::mig_wire::message_complex_bit))
         return false;
     const bool inserting = identifier == xnu::mig::mach_port::id(
@@ -264,10 +266,11 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap,
             identifier != xnu::mig::mach_port::id(
                 xnu::mig::mach_port::Routine::mach_port_get_set_status);
         const auto task = shared_state_->task_port_pids.find(*target);
-        const bool self_task = task != shared_state_->task_port_pids.end() && task->second == process_.pid;
+        const bool task_port = task != shared_state_->task_port_pids.end();
+        const bool self_task = task_port && task->second == process_.pid;
         // These flavors read only the process record protected by mach_mutex.
         // BASIC, EVENTS and thread times require scheduler statistics.
-        const bool task_info = task != shared_state_->task_port_pids.end() &&
+        const bool task_info = task_port &&
             task_mig::Information::handles(identifier) &&
             bytes.size() == 40U && [&] {
                 using namespace darwin::mach::task_info;
@@ -275,23 +278,27 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap,
                 return flavor == security_token_flavor || flavor == audit_token_flavor ||
                     flavor == dyld_info_flavor;
             }();
-        const bool special_port_query = self_task &&
+        // The read-only servers validate the target task's own namespace.
+        // Setters and VM changes remain restricted to the caller's task.
+        const bool special_port_query = task_port && bytes.size() == 36U &&
             identifier == xnu::mig::task::id(xnu::mig::task::Routine::task_get_special_port);
-        const bool context_query = self_task && port_mig::Context::handles(identifier);
+        const bool get_context = task_port && identifier == port_mig::Context::get_identifier;
+        const bool context_query = get_context || (self_task && identifier == port_mig::Context::set_identifier);
         const bool vm_query = self_task && memory_.owns_exclusive_access() &&
             (vm_mig::Allocation::handles(identifier) ||
                 vm_mig::Deallocation::handles(identifier) ||
                 vm_mig::Protection::handles(identifier));
-        const bool get_attributes = self_task && identifier ==
+        const bool get_attributes = task_port && bytes.size() == 44U && identifier ==
             xnu::mig::mach_port::id(xnu::mig::mach_port::Routine::mach_port_get_attributes);
-        if (!receiving && !clock_query && !host_query && !host_service_query &&
-            !port_query && !task_info && !special_port_query && !get_attributes &&
-            !(context_query && identifier == port_mig::Context::get_identifier))
+        const bool read_only = clock_query || host_query || host_service_query ||
+            port_query || task_info || special_port_query || get_attributes || get_context;
+        if (!read_only && (!receiving || raw_bits != bits))
             return false;
         const auto reply_destination = resolve_name_with_right(
             *shared_state_, process_.pid, reply_name, xnu::ipc::Right::Receive);
         const auto* reply_port = reply_destination ? shared_state_->mach_port_objects.find(*reply_destination) : nullptr;
-        if (!reply_port || shared_state_->preferred_mach_receive_waiter_locked(*reply_destination))
+        if (!reply_port || shared_state_->preferred_mach_receive_waiter_locked(*reply_destination) ||
+            preferred_pending_mach_receiver_locked(*reply_destination, false))
             return false;
         if (!receiving) {
             const auto reply = *reply_destination;
@@ -341,6 +348,41 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap,
             (queue != shared_state_->mach_queues.end() && !queue->second.empty()) ||
             shared_state_->mach_send_waiters.contains(*reply_destination) ||
             shared_state_->mach_send_possible_armed_destinations.contains(*reply_destination))
+            return false;
+        // Native SVC entry has materialized the caller's general registers.
+        // No other thread's state is available without the scheduler.
+        if (allow_vm_mutations && identifier == xnu::mig::thread_act::id(
+                xnu::mig::thread_act::Routine::thread_get_state)) {
+            using namespace darwin::arm_thread;
+            if (bytes.size() != 40U || read_little_word(bytes, 32U) != general_state_flavor ||
+                read_little_word(bytes, 36U) < general_state_word_count ||
+                !target_port || !target_port->kernel_owned ||
+                find_thread_owner(*shared_state_, *target) !=
+                    std::pair { process_.pid, static_cast<std::uint32_t>(cpu.processor_id()) })
+                return false;
+            std::array<std::uint32_t, 4U + general_state_word_count> payload {
+                0U, 1U, darwin::mach::success, general_state_word_count };
+            const auto capacity = mach_ipc::rpc_reply_size(*shared_state_, r, 24U + sizeof(payload));
+            if (r[3] < capacity || !memory_.writable_private_data_range(receive_address, capacity) ||
+                !read_state(cpu, general_state_flavor, std::span { payload }.subspan(4)))
+                return false;
+            shared_state_->mach_port_objects.make_send_once(*reply_destination);
+            cpu.registers()[0] = mach_ipc::copyout_kernel_reply_locked<payload.size()>(
+                memory_, *shared_state_, receive_address, r, *reply_destination, identifier, payload);
+            return true;
+        }
+        // A large advertised receive buffer can cross a mapping boundary.
+        // Classify only the maximum output of the selected fixed-layout MIG
+        // routine, including its trailer. Each server checks actual capacity.
+        const auto bound = port_query || special_port_query || host_service_query ? 40U
+            : clock_query || get_context ? 44U
+            : task_info ? 40U + 4U * darwin::mach::task_info::audit_token_word_count
+            : get_attributes ? 40U + 17U * 4U
+            : host_query ? 24U + 4U * host_mig::InformationResult::maximum_words
+            : 0U;
+        const auto maximum = bound ? mach_ipc::rpc_reply_size(*shared_state_, r, bound)
+                                   : mach_ipc::maximum_inline_reply_size;
+        if (!memory_.writable_private_data_range(receive_address, std::min(r[3], maximum)))
             return false;
         if (mapping) {
             // This legacy provider replies in place. Admit only the captured
@@ -423,8 +465,8 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap,
                 : vm_mig::Deallocation::try_synchronous_locked(memory_, cpu, *shared_state_,
                     process_, r, bits, reply_name,
                     receive_address, identifier, true, bytes);
-        } else if (self_task &&
-            direct_port_rpc_locked(*shared_state_, process_.pid, *reply_destination, bytes)) {
+        } else if (get_attributes || (self_task &&
+            direct_port_rpc_locked(*shared_state_, process_.pid, *reply_destination, bytes))) {
             // The helpers check their exact reply capacity before mutation.
             // Dispatch the same snapshot we admitted, even if a sibling writes
             // the request buffer while this lane holds mach_mutex.
@@ -485,7 +527,7 @@ bool CompatibilityKernel::try_lane_mach_send(Cpu& cpu, std::uint32_t trap, bool 
         if (read_little_word(request, 12))
             return try_synchronous_mach_rpc(cpu, trap, allow_vm_mutations, request);
         if (read_little_word(request, 0) != disposition_copy_send ||
-            !pending_mach_receives_.empty() || output_.enabled("[mach]") ||
+            output_.enabled("[mach]") ||
             hid_event_system_hle_.has_pending_or_consumer(process_.pid, cpu.processor_id()))
             return false;
         bytes.emplace(request.begin(), request.end());
@@ -553,7 +595,8 @@ bool CompatibilityKernel::try_lane_mach_send(Cpu& cpu, std::uint32_t trap, bool 
     // including for a waiter on a port set or in another task.
     if (!port || port->kernel_owned || !port->receive_owner ||
         (!send_once && state.mach_message_count_locked(object) >= port->queue_limit) ||
-        state.preferred_mach_receive_waiter_locked(object))
+        state.preferred_mach_receive_waiter_locked(object) ||
+        (receiving && preferred_pending_mach_receiver_locked(object, false)))
         return false;
     std::optional<PendingMachReceive> receive;
     if (receiving) {
@@ -562,6 +605,7 @@ bool CompatibilityKernel::try_lane_mach_send(Cpu& cpu, std::uint32_t trap, bool 
         const auto target = resolve_receive_object(state, process_.pid, r[4]);
         if (!target || state.mach_port_sets.contains(*target) ||
             state.preferred_mach_receive_waiter_locked(*target) ||
+            preferred_pending_mach_receiver_locked(*target, false) ||
             state.mach_send_waiters.contains(*target) ||
             state.mach_send_possible_armed_destinations.contains(*target) ||
             state.mach_notifications.contains({ *target, mach_notify_no_senders }) ||
@@ -573,11 +617,11 @@ bool CompatibilityKernel::try_lane_mach_send(Cpu& cpu, std::uint32_t trap, bool 
         if (queue != state.mach_queues.end() && !queue->second.empty()) {
             const auto& first = queue->second.front();
             length = first.bytes.size();
-            if (length < message_header_size || length > maximum_rpc_request ||
+            if (length < message_header_size || length > 16384U ||
                 (read_little_word(first.bytes, 0) & message_complex_bit) ||
                 read_little_word(first.bytes, 12) || first.reply_object || first.reply_right ||
                 first.voucher_object || first.voucher_right || first.importance ||
-                first.destination_send_once_object ||
+                (first.destination_send_once_object && *first.destination_send_once_object != *target) ||
                 (first.destination_send_object && *first.destination_send_object != *target) ||
                 !first.port_transfers.empty() || !first.ool_port_arrays.empty() ||
                 !first.ool_payloads.empty() || !first.receive_pointer_fixups.empty() ||
@@ -811,13 +855,8 @@ std::optional<XnuThreadId> CompatibilityKernel::enqueue_user_mach_message_locked
                 shared_state_->active_application_scene->process_id == process_.pid);
         if (foreground ||
             shared_state_->foreground_ipc_boosts_active.load(std::memory_order_relaxed)) {
-            const auto now = std::chrono::steady_clock::now();
-            // Allow one further server lookup after the direct request.
-            const auto hops = foreground ? 2U :
-                shared_state_->foreground_ipc_boost_hops_locked(process_.pid, now);
-            if (hops > 0U)
-                shared_state_->note_foreground_ipc_boost_locked(remote_owner, hops == 2U,
-                    now + std::chrono::milliseconds { 250 }, now, *reply_object);
+            shared_state_->note_foreground_ipc_boost_locked(process_.pid,
+                remote_owner, foreground, std::chrono::steady_clock::now(), *reply_object);
         }
     }
     return receiver;

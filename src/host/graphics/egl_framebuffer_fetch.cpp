@@ -3,9 +3,11 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "egl_framebuffer_fetch.hpp"
-
+#include "graphics/gles_program_renderer.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstring>
 #include <limits>
 #include <regex>
 #include <vector>
@@ -143,7 +145,8 @@ void EglFramebufferFetch::release()
     width_ = height_ = 0;
 }
 
-bool EglFramebufferFetch::draw(GLenum mode, std::uint32_t count,
+static bool draw_fetch(GLuint& texture_, std::uint32_t& width_, std::uint32_t& height_,
+    bool disjoint, GLenum mode, std::uint32_t count,
     std::span<const std::uint16_t> indices,
     std::span<const std::uint32_t> indices_u32, GLuint index_buffer,
     GLuint texture_unit, std::uint32_t width, std::uint32_t height,
@@ -197,6 +200,27 @@ bool EglFramebufferFetch::draw(GLenum mode, std::uint32_t count,
     else if (!indices.empty())
         count = static_cast<std::uint32_t>(indices.size());
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, index_buffer);
+    const auto snapshot = [&] {
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(left),
+            static_cast<GLint>(bottom), static_cast<GLint>(left),
+            static_cast<GLint>(bottom), static_cast<GLsizei>(right - left),
+            static_cast<GLsizei>(top - bottom));
+    };
+    if (disjoint) {
+        snapshot();
+        if (!index_count) {
+            glDrawArrays(mode, 0, static_cast<GLsizei>(count));
+        } else {
+            const bool wide = !indices_u32.empty();
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                static_cast<GLsizeiptr>(wide ? indices_u32.size_bytes() : indices.size_bytes()),
+                wide ? static_cast<const void*>(indices_u32.data())
+                     : static_cast<const void*>(indices.data()), GL_STREAM_DRAW);
+            glDrawElements(mode, static_cast<GLsizei>(count),
+                wide ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, nullptr);
+        }
+        return true;
+    }
     const auto primitive = [&](GLenum topology,
                                std::initializer_list<std::uint32_t> corners) {
         std::array<std::uint32_t, 3> wide { };
@@ -209,10 +233,7 @@ bool EglFramebufferFetch::draw(GLenum mode, std::uint32_t count,
             narrow[index++] = static_cast<std::uint16_t>(value);
             needs_wide |= value > 65535U;
         }
-        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(left),
-            static_cast<GLint>(bottom), static_cast<GLint>(left),
-            static_cast<GLint>(bottom), static_cast<GLsizei>(right - left),
-            static_cast<GLsizei>(top - bottom));
+        snapshot();
         glBufferData(GL_ELEMENT_ARRAY_BUFFER,
             static_cast<GLsizeiptr>(index * (needs_wide ? 4U : 2U)),
             needs_wide ? static_cast<const void*>(wide.data())
@@ -245,4 +266,86 @@ bool EglFramebufferFetch::draw(GLenum mode, std::uint32_t count,
     return true;
 }
 
+bool EglFramebufferFetch::draw(GLenum mode, std::uint32_t count,
+    std::span<const std::uint16_t> indices,
+    std::span<const std::uint32_t> indices_u32, GLuint index_buffer,
+    GLuint texture_unit, std::uint32_t width, std::uint32_t height,
+    bool scissor_enabled, const std::array<std::int32_t, 4>& scissor,
+    bool uint_indices)
+{
+    return draw_fetch(texture_, width_, height_, false, mode, count, indices, indices_u32,
+        index_buffer, texture_unit, width, height, scissor_enabled, scissor, uint_indices);
+}
+
+// The linker's restricted position parser must first prove a direct attribute
+// write. Index order alone cannot prove that a strip or fan does not fold.
+static bool disjoint_pair(const GlesProgramDraw& draw, GLenum mode, GLuint location, bool xy_only)
+{
+    const auto count = !draw.indices_u32.empty() ? draw.indices_u32.size()
+        : !draw.indices.empty() ? draw.indices.size() : draw.vertex_count;
+    if (!((mode == GL_TRIANGLES && count == 6) ||
+            ((mode == GL_TRIANGLE_FAN || mode == GL_TRIANGLE_STRIP) && count == 4)))
+        return false;
+    const auto attribute = std::ranges::find(draw.attributes, location,
+        &GlesProgramDraw::Attribute::location);
+    if (attribute == draw.attributes.end() || attribute->type != GL_FLOAT ||
+        attribute->size < 2 || attribute->size > 4 || attribute->integer || attribute->divisor ||
+        std::ranges::count(draw.attributes, location, &GlesProgramDraw::Attribute::location) != 1)
+        return false;
+    const auto bytes = draw.bytes_for(*attribute);
+    const auto size = attribute->size * sizeof(float);
+    const auto stride = attribute->stride ? attribute->stride : size;
+    using Point = std::array<float, 2>;
+    std::array<Point, 6> points;
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        const auto corner = mode == GL_TRIANGLES || i < 3 ? i
+            : i == 3 && mode == GL_TRIANGLE_FAN ? 0 : i - 2;
+        const auto index = !draw.indices_u32.empty() ? draw.indices_u32[corner]
+            : !draw.indices.empty() ? draw.indices[corner] : corner;
+        if (size > bytes.size() || index > (bytes.size() - size) / stride)
+            return false;
+        std::array<float, 4> position { 0, 0, 0, 1 };
+        std::memcpy(position.data(), bytes.data() + index * stride, size);
+        if (!(std::abs(position[0]) <= 1 && std::abs(position[1]) <= 1) ||
+            (!xy_only && (position[2] != 0 || position[3] != 1)))
+            return false;
+        points[i] = { position[0], position[1] };
+    }
+    // Disjoint extents or two complementary halves of the same axis-aligned
+    // rectangle. The exact shared diagonal obeys the GL shared-edge rule.
+    bool same_bounds = true;
+    for (unsigned axis = 0; axis < 2; ++axis) {
+        const auto [a, b] = std::minmax({ points[0][axis], points[1][axis], points[2][axis] });
+        const auto [c, d] = std::minmax({ points[3][axis], points[4][axis], points[5][axis] });
+        if (b <= c || d <= a)
+            return true;
+        same_bounds &= a == c && b == d;
+    }
+    if (!same_bounds)
+        return false;
+    const auto left = std::min({ points[0][0], points[1][0], points[2][0] });
+    const auto right = std::max({ points[0][0], points[1][0], points[2][0] });
+    const auto bottom = std::min({ points[0][1], points[1][1], points[2][1] });
+    const auto top = std::max({ points[0][1], points[1][1], points[2][1] });
+    unsigned masks[2] {};
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        const auto [x, y] = points[i];
+        if ((x != left && x != right) || (y != bottom && y != top))
+            return false;
+        masks[i / 3] |= 1U << ((x == right ? 1U : 0U) + (y == top ? 2U : 0U));
+    }
+    const auto shared = masks[0] & masks[1];
+    return (masks[0] | masks[1]) == 15 && (shared == 9 || shared == 6);
+}
+
+bool draw_program_fetch(std::array<GLuint, 3>& storage, const GlesProgramDraw& draw,
+    GLenum mode, GLuint index_buffer, GLuint unit, std::uint32_t width, std::uint32_t height,
+    const GlesRasterState& raster, bool uint_indices, std::optional<GLuint> position, bool xy_only)
+{
+    const bool disjoint = position && (draw.indices_u32.empty() || uint_indices) &&
+        disjoint_pair(draw, mode, *position, xy_only);
+    return draw_fetch(storage[0], storage[1], storage[2], disjoint, mode, draw.vertex_count,
+        draw.indices, draw.indices_u32, index_buffer, unit, width, height, raster.scissor_enabled,
+        raster.scissor_box, uint_indices);
+}
 } // namespace ilemu

@@ -33,6 +33,16 @@ struct ApplicationDisplay {
     DisplayGeometry logical_geometry;
 };
 
+// Bundle metadata is independent of the device selected at install time.
+struct ApplicationDisplayMetadata {
+    DisplayOrientation orientation { DisplayOrientation::Portrait };
+    bool iphone_only { };
+    [[nodiscard]] ApplicationDisplay profile(DisplayGeometry geometry) const;
+};
+
+[[nodiscard]] ApplicationDisplayMetadata application_display_metadata(
+    const std::filesystem::path& rootfs, std::string_view executable_path);
+
 [[nodiscard]] ApplicationDisplay detect_application_display(
     const std::filesystem::path& rootfs, std::string_view executable_path,
     DisplayGeometry user_interface_geometry);

@@ -2169,7 +2169,7 @@ UserlandHleRegistry::prepare_installation(const DyldSharedCache& cache,
     }
     if (std::ranges::find(installations_, result) == installations_.end()) {
         installations_.push_back(result);
-        image_loaded_cache_.clear();
+        invalidate_image_queries();
     }
     return result;
 }
@@ -2681,7 +2681,7 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
 {
     const auto path = logical_image_path;
     if (loaded_images_.write().emplace(path).second)
-        image_loaded_cache_.clear();
+        invalidate_image_queries();
     if (mapping_size == 0 ||
         file_offset >
             std::numeric_limits<std::uint64_t>::max() - mapping_size) {
@@ -4185,6 +4185,17 @@ std::optional<std::uint32_t> UserlandHleRegistry::symbol_address(
     return std::nullopt;
 }
 
+std::uint64_t UserlandHleCall::loaded_image_generation() const
+{
+    return registry_.loaded_image_generation_;
+}
+
+void UserlandHleRegistry::invalidate_image_queries()
+{
+    ++loaded_image_generation_;
+    image_loaded_cache_.clear();
+}
+
 bool UserlandHleRegistry::image_loaded(std::string_view image_suffix) const
 {
     if (const auto cached = image_loaded_cache_.find(image_suffix);
@@ -4221,7 +4232,7 @@ bool UserlandHleRegistry::image_loaded_beneath(std::string_view directory) const
 void UserlandHleRegistry::record_loaded_image(std::string image_path)
 {
     if (loaded_images_.write().insert(std::move(image_path)).second)
-        image_loaded_cache_.clear();
+        invalidate_image_queries();
 }
 
 void UserlandHleRegistry::reset_mappings()
@@ -4236,7 +4247,7 @@ void UserlandHleRegistry::reset_mappings()
     installed_symbols_.reset();
     ++symbol_generation_;
     arm_call_images_.clear();
-    image_loaded_cache_.clear();
+    invalidate_image_queries();
     loaded_images_.reset();
     installations_.clear();
     parsed_image_cache_.reset();
@@ -4290,7 +4301,7 @@ void UserlandHleRegistry::inherit_mappings(const UserlandHleRegistry& parent)
     installed_symbols_ = parent.installed_symbols_;
     ++symbol_generation_;
     arm_call_images_ = parent.arm_call_images_;
-    image_loaded_cache_.clear();
+    invalidate_image_queries();
     loaded_images_.inherit(parent.loaded_images_);
     installations_ = parent.installations_;
     // Standalone symbol classification also depends on guest dependencies.

@@ -2,11 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#include "../../host/graphics/vulkan_program_transfer.hpp"
 #include "foundation/address_space.hpp"
 #include "foundation/cpu.hpp"
 #include "graphics/surface_store.hpp"
 #include "kernel/opengles_hle.hpp"
 #include "kernel/core_surface_hle.hpp"
+#include "kernel/iokit_abi.hpp"
 #include "opengles_dispatch_hle.hpp"
 
 #include <algorithm>
@@ -16,6 +18,9 @@
 #include <utility>
 
 namespace ilemu {
+// Producer-side storage lives with the worker whose readbacks it retains.
+ProgramPublications& pending_program_commits(GlesProgramWorker& worker);
+
 namespace {
     constexpr std::size_t result_limit = 64U * 1024U * 1024U;
 
@@ -257,7 +262,8 @@ void OpenGlesHle::cancel_pending_work(std::optional<std::size_t> processor)
     cancel_frame_draw(processor);
     if (sync_lease_ && (!processor || sync_lease_->owner == *processor)) {
         sync_lease_->cancelled = true;
-        sync_lease_->complete_core = { };
+        if (!processor)
+            sync_lease_->complete_core = { };
     }
 }
 
@@ -288,23 +294,30 @@ void OpenGlesHle::enter_graphics_call(
         return end > (1ULL << 32) ||
             (end > guest_->data && address < std::uint64_t { guest_->data } + guest_->capacity());
     };
+    const bool error_query = symbol == "_glGetError";
+    const bool parameter = symbol == "_gliSetInteger" && !flush_boundary(call);
     const auto idle_producer = [&] {
         const auto& guest = *guest_;
         if (!guest.gli)
             return call.memory().read32(guest.data + 16) == guest.host_read_offset;
-        if (call.prefix_argument(0) != guest.owner_context ||
+        // GLI names its context explicitly, whereas GL wrappers prefix it.
+        const auto handle = parameter ? call.argument(0) : call.prefix_argument(0).value_or(0);
+        if (!handle || handle != guest.owner_context ||
             guest.owner_tls != call.cpu().cthread_self().value_or(0) ||
+            (parameter && dispatch_hle_->context_for_handle(handle) != guest.owner_host_context) ||
             name_overlaps_ring())
             return false;
-        // Check both VM guard words along with the producer lock and cursor.
-        std::array<std::uint32_t, 5> prefix;
-        return call.memory().copy_out(guest.data + 8, std::as_writable_bytes(std::span { prefix })) &&
-            prefix[0] == 2 && !prefix[1] && prefix[2] == guest.host_read_offset && prefix[4] == 1;
+        // An error query cannot dereference a vertex page or enable draws.
+        // Still require the live owner, publication guard and empty cursor.
+        std::array<std::uint32_t, 7> prefix;
+        return call.memory().copy_out(guest.data, std::as_writable_bytes(std::span { prefix })) &&
+            prefix[0] == guest.owner_tls && prefix[1] == handle && prefix[2] == 2 &&
+            !prefix[3] && prefix[4] == guest.host_read_offset && (error_query || prefix[6] == 1);
     };
     if (guest_ && guest_->mapping.valid() &&
-        (symbol == "_glGetError" || (guest_->gli && jit_draws_ && !sync_lease_ &&
+        (error_query || (guest_->gli && jit_draws_ && !sync_lease_ &&
             retired_guest_programs_.empty() && renderer_lifetime_->active() &&
-            (shadow_neutral_setter(symbol) || generates_names(symbol) || sync_object_call(symbol)))) &&
+            (parameter || shadow_neutral_setter(symbol) || generates_names(symbol) || sync_object_call(symbol)))) &&
         guest_->last_header_valid_ && guest_->records.empty() && guest_->waiting.expired() &&
         guest_->owner_processor == call.cpu().processor_id() && !guest_->owner_retired &&
         guest_->owner_stack_page == call.cpu().registers()[13] / AddressSpace::page_size &&
@@ -476,8 +489,14 @@ bool OpenGlesHle::graphics_call_ready(
             sync_lease_.reset();
         return true;
     }
+    // A consumed readback is no longer resident on the worker. Recover it
+    // before even a fast draw can sample or overwrite its destination.
+    const auto needs_commit = [this] {
+        return program_renderer_ && !pending_program_targets_.empty() &&
+               !pending_program_commits(*program_renderer_).empty();
+    };
     // Defer collecting completed draws until the next observer or core poll.
-    if (jit_draws_ && !sync_lease_ && retired_guest_programs_.empty() &&
+    if (jit_draws_ && !sync_lease_ && !needs_commit() && retired_guest_programs_.empty() &&
         renderer_lifetime_->active()) {
         // A queued program draw is ordered by the same executor. Reap its
         // successful ticket at admission, or earlier if a failure is visible.
@@ -500,14 +519,14 @@ bool OpenGlesHle::graphics_call_ready(
                 return true;
         }
     }
-    if (jit_draws_ && renderer_lifetime_->active() && !needs_completion_poll() &&
+    if (jit_draws_ && renderer_lifetime_->active() && !needs_completion_poll() && !needs_commit() &&
         (pending_program_targets_.empty() ||
             (!flush_boundary(call) && !es3_framebuffer_access(call.symbol()) &&
                 !call.symbol().starts_with("_glDelete") && call.symbol() != "_gliDeleteObject")) &&
         retired_guest_programs_.empty() &&
         !should_wait_for_target_allocation(call)) {
         return !prepare_pixmap_surface(call, handler) &&
-               !prepare_texture_target(call, handler);
+               (call.symbol() == "_glCopyTexSubImage2D" || !prepare_texture_target(call, handler));
     }
     if (!renderer_lifetime_->activate()) {
         call.suspend_for_host(
@@ -533,6 +552,11 @@ bool OpenGlesHle::graphics_call_ready(
         return false;
     }
     sync_lease_.reset();
+    // Servicing a cancelled lease above can itself leave a pending copyout.
+    if (needs_commit()) {
+        await_program_flush(call, handler.retain());
+        return false;
+    }
     if (!retired_guest_programs_.empty()) {
         erase_host_programs(call, std::exchange(retired_guest_programs_, {}),
             [this, handler = handler.retain()](UserlandHleCall& resumed) {
@@ -603,12 +627,16 @@ bool OpenGlesHle::graphics_call_ready(
         (deleting_program || flush_boundary(call) ||
             es3_framebuffer_access(symbol))) {
         if (const auto key = boundary_target(call)) {
-            await_program_flush(call, handler.retain(), key, boundary_source(call));
+            ProgramFlushRetry batch { handler.retain(), {} };
+            batch.collect(pending_program_targets_, *key, [&] { return boundary_target(call); });
+            await_program_flush(call, std::move(batch), key, boundary_source(call));
             return false;
         }
     }
+    // CopyTexSubImage can preserve the destination entirely on the GPU.
+    // Its handler performs the ordinary texture preparation on CPU fallback.
     return !prepare_pixmap_surface(call, handler) &&
-           !prepare_texture_target(call, handler);
+           (symbol == "_glCopyTexSubImage2D" || !prepare_texture_target(call, handler));
 }
 
 bool OpenGlesHle::resident_clear(UserlandHleCall& call, const ContextState& context,
@@ -648,13 +676,21 @@ std::optional<GlesRenderTargetKey> OpenGlesHle::boundary_target(UserlandHleCall&
         // remain ordered by the shared program worker until observed.
         for (const auto& [key, entry] : pending_program_targets_) {
             const auto& binding = entry.binding;
-            if (!binding.framebuffer_texture)
-                return key;
-            if (const auto id = binding.backing_identifier) {
-                if (symbol == "_glFlush" ? !surface_store_->process_private(*id)
-                                         : !scanout_query_ || scanout_query_(*id))
+            // Pixmaps can have a transport ID without a texture name. Check
+            // the actual layer list first. Unknown/default outputs stay visible.
+            if (symbol == "_IOMobileFramebufferSwapEnd" && binding.backing_identifier &&
+                *binding.backing_identifier && binding.kind != RenderTargetKind::Display &&
+                binding.host_surface && scanout_query_) {
+                const auto id = *binding.backing_identifier;
+                if (id == iokit_abi::mobile_framebuffer_default_surface_id ||
+                    scanout_query_(id) || binding.host_surface->presentation_leased() ||
+                    binding.host_surface->key() != key)
                     return key;
+                continue;
             }
+            if (!binding.framebuffer_texture || (binding.backing_identifier &&
+                    (symbol != "_glFlush" || !surface_store_->process_private(*binding.backing_identifier))))
+                return key;
         }
         return {};
     }
@@ -835,7 +871,7 @@ std::optional<GlesRenderTargetKey> OpenGlesHle::boundary_target(UserlandHleCall&
         return texture(active_texture(*context, target >= gles_abi::cube_positive_x &&
             target <= gles_abi::cube_negative_z ? gles_abi::texture_cube_map : target), replace);
     }
-    // Global barriers re-enter this selector after each ordered commit.
+    // Global barriers cover the entire remaining residency table.
     return pending_program_targets_.begin()->first;
 }
 
@@ -850,100 +886,173 @@ void OpenGlesHle::await_program_flush(UserlandHleCall& call,
         lease->consume();
         fail_program_flush(call, handler, error);
     };
-    if (!program_renderer_)
+    if (!program_renderer_ || pending_program_targets_.empty())
         return fail(gles_abi::invalid_operation);
-    const auto& pending = target ? pending_program_targets_.at(*target) : pending_program_targets_.begin()->second;
-    const auto key = pending.binding.key;
-    const bool shared = pending.binding.host_surface &&
-                        program_renderer_->shares_target_with(*renderer_);
-    const auto pixels = static_cast<std::uint64_t>(pending.size.width) *
-                        pending.size.height;
-    if (!shared && pixels > result_limit / sizeof(std::uint32_t))
-        return fail(gles_abi::out_of_memory);
-    const auto bytes = shared ? 0U
-                              : static_cast<std::size_t>(pixels) * sizeof(std::uint32_t);
+    // Successful entries stay in both the batch and the core target table
+    // until committed. A failed worker publication has no image to retry.
+    const auto commit = [this, reason](ProgramPublications& entries, UserlandHleCall* observer) {
+        auto error = gles_abi::no_error;
+        std::erase_if(entries, [&](const ProgramPublication& item) {
+            const auto it = pending_program_targets_.find(item.key);
+            if (it == pending_program_targets_.end()) {
+                if (!error)
+                    error = gles_abi::invalid_operation;
+                return true;
+            }
+            const auto& binding = it->second.binding;
+            bool committed = false;
+            bool stale = false;
+            try {
+                stale = !item.succeeded || !binding_live(binding) ||
+                    (item.frame.host_surface && item.frame.host_surface != binding.host_surface) ||
+                    (binding.host_surface && !native_target_live(binding));
+                if (!stale && item.frame.host_surface) {
+                    if (binding.framebuffer_texture)
+                        resources_.update_texture_render_target_generation(
+                            binding.framebuffer_texture, binding.framebuffer_level);
+                    frame_work.published(reason);
+                    committed = true;
+                } else if (!stale && binding.kind == RenderTargetKind::Framebuffer &&
+                           !binding.backing_identifier) {
+                    // Private textures need neither a live thread nor guest memory.
+                    committed = resources_.commit_texture_render_target(
+                        binding.framebuffer_texture, binding.framebuffer_level, item.frame.pixels);
+                } else if (!stale && observer) {
+                    // Keep the original until guest copyout/presentation succeeds.
+                    committed = commit_render_target(*observer, binding, item.frame);
+                }
+            } catch (const std::bad_alloc&) {
+                error = gles_abi::out_of_memory;
+            } catch (...) {
+                // One failed destination must not skip its siblings.
+            }
+            if (!committed && !error)
+                error = gles_abi::invalid_operation;
+            if (!committed && !stale)
+                return false;
+            if (committed && reason == PublishSource::Evict)
+                performance_counters().record_gles_sync(PerfGlesSync::ResidentPublishEvict);
+            pending_program_targets_.erase(it);
+            return true;
+        });
+        return error;
+    };
+    auto& recovery = pending_program_commits(*program_renderer_);
+    if (!recovery.empty()) {
+        // Retry only the store operation, never the already consumed GPU readback.
+        if (const auto error = commit(recovery, &call))
+            return fail(error);
+        lease->consume();
+        return await_graphics_call(call, handler);
+    }
+    // An untargeted request (for example, fork preparation) covers every
+    // resident image. Keep that selection intact across admission retries.
+    if (!target) {
+        ProgramFlushRetry all { std::move(handler), {} };
+        all.keys.reserve(pending_program_targets_.size());
+        for (const auto& entry : pending_program_targets_)
+            all.keys.push_back(entry.first);
+        handler = std::move(all);
+    }
+    const auto first = target.value_or(pending_program_targets_.begin()->first);
+    const auto* retry = handler.target<ProgramFlushRetry>();
+    const auto keys = retry ? std::span<const TargetKey> { retry->keys }
+                            : std::span<const TargetKey> { &first, 1 };
+    struct CommitContext {
+        UserlandHleCall* observer {};
+        std::uint32_t error {};
+    };
+    std::shared_ptr<CommitContext> context;
+    std::function<void()> complete_core;
+    std::shared_ptr<ProgramPublications> batch;
     std::shared_ptr<GlesWorkResult> result;
-    std::shared_ptr<void> native_lifetime;
+    std::size_t bytes = 0;
     try {
-        if (shared)
-            native_lifetime = retain_native_target(pending.binding);
-        if (!shared || native_lifetime)
-            result = program_renderer_->enqueue_readback(key, bytes, renderer_,
-                pending.binding.host_surface, native_lifetime);
+        batch = std::make_shared<ProgramPublications>();
+        batch->reserve(keys.size());
+        const bool sharing = program_renderer_->shares_target_with(*renderer_);
+        for (const auto key : keys) {
+            const auto& entry = pending_program_targets_.at(key);
+            const auto& binding = entry.binding;
+            std::shared_ptr<void> lifetime;
+            if (sharing && binding.host_surface) {
+                lifetime = retain_native_target(binding);
+                if (!lifetime)
+                    return fail(gles_abi::invalid_operation);
+            } else {
+                const auto pixels = std::uint64_t { entry.size.width } * entry.size.height;
+                if (pixels > (result_limit - bytes) / sizeof(std::uint32_t)) {
+                    if (batch->empty())
+                        return fail(gles_abi::out_of_memory);
+                    break; // Re-enter for the remaining CPU frames after credit release.
+                }
+                bytes += static_cast<std::size_t>(pixels) * sizeof(std::uint32_t);
+            }
+            batch->push_back({ key, binding.host_surface, std::move(lifetime), {} });
+        }
+        // Allocate completion state before admission. Only the host batch
+        // crosses the FIFO. Cancellation leaves the core observer null.
+        context = std::make_shared<CommitContext>();
+        complete_core = [this, batch, context, commit, owner = renderer_owner_] {
+            if (owner != renderer_owner_ || !program_renderer_) {
+                context->error = gles_abi::invalid_operation;
+                return;
+            }
+            context->error = commit(*batch, context->observer);
+            if (!batch->empty())
+                pending_program_commits(*program_renderer_).swap(*batch);
+        };
+        result = enqueue_program_publications(*program_renderer_, renderer_, batch, bytes);
     } catch (const std::bad_alloc&) {
         return fail(gles_abi::out_of_memory);
     } catch (const std::exception&) {
         return fail(gles_abi::invalid_operation);
     }
-    if (shared && !native_lifetime)
-        return fail(gles_abi::invalid_operation);
     if (!result) {
-        call.suspend_for_host([bytes] { return gles_host_work_capacity(bytes); },
-            [this, key, reason, handler = std::move(handler)](UserlandHleCall& resumed) {
-                await_program_flush(resumed, handler, key, reason);
-            });
+        call.suspend_for_host([bytes, batch] {
+            for (const auto& item : *batch) {
+                const auto writer = item.lifetime ? item.surface->writer() : nullptr;
+                if (writer && !writer->ready())
+                    return false;
+            }
+            return gles_host_work_capacity(bytes);
+        }, [this, first, reason, handler = std::move(handler)](UserlandHleCall& resumed) {
+            await_program_flush(resumed, handler, first, reason);
+        });
         return;
     }
     lease->result = result;
-    lease->complete_core = [this, result, native_lifetime, reason,
-                               binding = pending.binding,
-                               owner = renderer_owner_] {
-        static_cast<void>(native_lifetime);
-        if (owner != renderer_owner_)
-            return;
-        // The worker consumed this key even if its observer was cancelled
-        // or publication failed. Never leave an unreachable dirty entry.
-        pending_program_targets_.erase(binding.key);
-        if (result->succeeded() && result->frame.host_surface)
-            frame_work.published(reason);
-        if (result->succeeded() && reason == PublishSource::Evict)
-            performance_counters().record_gles_sync(PerfGlesSync::ResidentPublishEvict);
-        if (result->succeeded() && result->frame.host_surface &&
-            result->frame.host_surface == binding.host_surface &&
-            binding_live(binding) && native_target_live(binding) &&
-            binding.framebuffer_texture)
-            resources_.update_texture_render_target_generation(
-                binding.framebuffer_texture, binding.framebuffer_level);
-    };
-    call.suspend_for_host([result] { return result->ready(); },
-        [this, result, lease, key, handler = std::move(handler)](
-            UserlandHleCall& resumed) {
-            if (!result->succeeded() || !pending_program_targets_.contains(key) ||
-                !binding_live(pending_program_targets_.at(key).binding)) {
+    lease->complete_core = std::move(complete_core);
+    if (retry) {
+        auto resume = std::move(handler.target<ProgramFlushRetry>()->resume);
+        handler = std::move(resume);
+    }
+    try {
+        call.suspend_for_host([result] { return result->ready(); },
+            [this, result, context, lease, handler = std::move(handler)](UserlandHleCall& resumed) {
+                context->observer = &resumed;
                 lease->consume();
-                fail_program_flush(
-                    resumed, handler, gles_abi::invalid_operation);
-                return;
-            }
-            bool committed = false;
-            try {
-                const auto& binding = pending_program_targets_.at(key).binding;
-                committed =
-                    result->frame.host_surface
-                        ? result->frame.host_surface == binding.host_surface &&
-                              native_target_live(binding)
-                        : commit_render_target(
-                              resumed, binding, std::move(result->frame));
-                collect_program_draw_errors();
-            } catch (const std::bad_alloc&) {
-                lease->consume();
-                fail_program_flush(resumed, handler, gles_abi::out_of_memory);
-                return;
-            } catch (...) {
-                lease->consume();
-                fail_program_flush(resumed, handler, gles_abi::invalid_operation);
-                return;
-            }
-            lease->consume();
-            if (committed)
-                // Other tasks may have consumed target capacity during the
-                // readback. The completed target is already removed above.
-                await_graphics_call(resumed, handler);
-            else
-                fail_program_flush(
-                    resumed, handler, gles_abi::invalid_operation);
-        },
-        result->ticket());
+                context->observer = nullptr;
+                try {
+                    collect_program_draw_errors();
+                } catch (const std::bad_alloc&) {
+                    context->error = gles_abi::out_of_memory;
+                } catch (...) {
+                    if (!context->error)
+                        context->error = gles_abi::invalid_operation;
+                }
+                if (result->succeeded() && !context->error)
+                    await_graphics_call(resumed, handler);
+                else
+                    fail_program_flush(resumed, handler,
+                        context->error ? context->error : gles_abi::invalid_operation);
+            }, result->ticket());
+    } catch (...) {
+        // The command is already in the FIFO. If parking the observer fails,
+        // the core must still consume its result once the worker finishes.
+        lease->cancelled = true;
+        throw;
+    }
 }
 
 void OpenGlesHle::fail_program_flush(UserlandHleCall& call,

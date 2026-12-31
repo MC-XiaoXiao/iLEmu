@@ -41,13 +41,13 @@ bool FileIoQueue::only_reads() const
 bool FileIoQueue::conflicts_with_read(int descriptor,
     std::optional<std::uint64_t> description) const
 {
-    const std::lock_guard lock { mutex_ };
     struct stat target {};
     // Metadata probes also pin directories and symlinks with O_PATH.
     // Hard links compare equal by device/inode regardless of their paths.
     if (::fstat(descriptor, &target) ||
         !(S_ISREG(target.st_mode) || S_ISDIR(target.st_mode) || S_ISLNK(target.st_mode)))
         return true;
+    const std::lock_guard lock { mutex_ };
     for (const auto* list : { &operations_, &admissions_ }) {
         for (const auto& prior : *list) {
             // Compare the immutable fileglob ID, including dup/fork aliases.

@@ -373,15 +373,18 @@ class PreparedFilePages;
 // does not expose a backing; completion publishes only a fully validated one.
 class FileMappingPreparation {
 public:
+    enum class Identity { Generation, Content };
     [[nodiscard]] static std::shared_ptr<FileMappingPreparation> begin(
         std::shared_ptr<FilePageCache> cache, const std::filesystem::path& path,
         std::uint64_t file_offset, std::uint64_t size, int source_descriptor = -1,
         bool defer_completion = false,
-        std::uint64_t eof_alignment = guest_memory_page_size);
+        std::uint64_t eof_alignment = guest_memory_page_size,
+        Identity identity = Identity::Content);
     [[nodiscard]] bool ready() const noexcept;
+    // Worker-selection hint for HostFileMappingPreparer. Both lanes run complete().
     [[nodiscard]] bool requires_identity() const noexcept
     {
-        return requires_identity_;
+        return use_identity_lane_;
     }
     [[nodiscard]] std::optional<std::shared_ptr<GuestFileBacking>> result() const;
     void complete();
@@ -398,7 +401,7 @@ private:
     std::function<std::shared_ptr<GuestFileBacking>()> completion_;
     std::shared_ptr<GuestFileBacking> result_;
     std::shared_ptr<void> admission_;
-    bool requires_identity_ { };
+    bool use_identity_lane_ { };
     std::atomic_flag started_ { };
     std::atomic<bool> ready_ { false };
 };
@@ -892,9 +895,11 @@ public:
     load_pages(const std::filesystem::path& path, std::uint64_t file_offset,
         std::uint32_t size);
 
+    // For read-side admission while the shared writer is busy elsewhere.
+    [[nodiscard]] bool pending_writeback(int descriptor) const;
+    [[nodiscard]] std::shared_ptr<const GuestFileIoState> retain_file_object(int descriptor);
     // Host descriptor writes bypass GuestPageBacking. Reflect their completed
     // byte range into every live MAP_SHARED page for the same file object.
-    [[nodiscard]] std::shared_ptr<const GuestFileIoState> retain_file_object(int descriptor);
     [[nodiscard]] std::size_t reflect_descriptor_write(int file_descriptor,
         std::uint64_t file_offset, std::span<const std::byte> bytes);
     [[nodiscard]] std::shared_ptr<SharedFileWriteback> capture_shared_vnode(int descriptor);
@@ -930,7 +935,8 @@ private:
         std::shared_ptr<const ImmutableFileView> immutable_file_view,
         std::shared_ptr<const GuestFileBacking> reusable_mapping,
         int source_descriptor = -1, bool defer_completion = false,
-        std::uint64_t eof_alignment = guest_memory_page_size);
+        std::uint64_t eof_alignment = guest_memory_page_size,
+        FileMappingPreparation::Identity identity = FileMappingPreparation::Identity::Content);
 
     struct Identity {
         GuestFileGeneration generation;
@@ -1038,6 +1044,10 @@ private:
     std::size_t mutable_page_prune_interval_ { 1024U };
     std::map<std::pair<std::uint64_t, std::uint64_t>,
         std::weak_ptr<const GuestFileIoState>> file_objects_;
+    // Unlike file_objects_, these descriptors were opened for pager I/O
+    // (never an arbitrary O_APPEND or write-only guest descriptor).
+    std::map<std::pair<std::uint64_t, std::uint64_t>,
+        std::weak_ptr<GuestFileIoState>> data_pagers_;
     std::size_t file_object_insertions_since_prune_ { };
     FilePageCacheStats stats_;
 };

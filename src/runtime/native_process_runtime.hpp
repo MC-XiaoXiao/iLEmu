@@ -131,7 +131,10 @@ public:
         const auto match = [&](const auto& pulse) -> std::optional<steady_clock::time_point> {
             if (!client.edge || pulse.edge != client.edge)
                 return {};
-            const auto end = std::min(client.queued, pulse.queued) + milliseconds { 6 };
+            // A coalesced notification keeps its queue age for fairness,
+            // but the shared-edge budget starts at the represented pulse.
+            const auto end = std::min(std::max(client.queued, client.refreshed),
+                std::max(pulse.queued, pulse.refreshed)) + milliseconds { 6 };
             return now < end ? std::optional { end } : std::nullopt;
         };
         if (auto end = match(panel.pending_pulse))
@@ -232,7 +235,8 @@ public:
         std::size_t available_lanes, Eligible eligible, Score score, Busy&& busy = {},
         std::span<Runtime*> owners = {}, bool native_mode = true, bool workers_idle = true,
         unsigned max_peer_rank = 3, bool reserve_lane = false,
-        std::optional<XnuThreadId> urgent = {}, std::size_t fast_lanes = SIZE_MAX)
+        std::optional<XnuThreadId> urgent = {}, std::size_t fast_lanes = SIZE_MAX,
+        bool isolated = false, bool interactive_demand = false)
     {
         const auto prefix = batch.size();
         auto mode = Admission::WorkersOnly;
@@ -246,6 +250,7 @@ public:
         // The policy pick can lose to an alias conflict. Grant the control
         // slot only to the actual first reservation, never a predicted owner.
         auto free_lanes = capacity(mode, available_lanes);
+        auto slow_lanes = isolated ? available_lanes - fast_lanes : 0U;
         // Independent VMs may share a processor. Return owners in batch order
         // so the session can prepare each reservation without another lookup.
         std::array<Runtime*, max_host_lanes> scratch;
@@ -463,10 +468,13 @@ public:
                     const bool direct = may_direct && !count && !state.occupied &&
                         !vm->pending_exec && !vm->event_delivery_pending && vm->warm_native_runner();
                     const bool background = background_peer(candidate.rank, candidate.queue.realtime);
-                    // Staging consumes Gold first, in exactly this order. Skip
-                    // a blocked critical task before taking its scheduler token.
+                    // Mirror stage() before taking a scheduler token. Silver
+                    // reservations never reduce the capacity seen by UI work.
+                    const bool use_slow = isolated && background && slow_lanes;
+                    const bool borrow_fast = isolated && background && !use_slow;
                     if (!direct && (count - prefix >= free_lanes ||
                             (native_mode && !background && !fast_lanes) ||
+                            (borrow_fast && (interactive_demand || fast_lanes <= 1)) ||
                             (reserve_lane && count - prefix + 1 == free_lanes && thread != urgent)))
                         continue;
                     // A JIT recovery step runs exclusively and serially with no
@@ -494,6 +502,8 @@ public:
                         free_lanes = capacity(mode, available_lanes);
                         // Immediate SVCs require exclusive ownership of this VM.
                         state.shareable = false;
+                    } else if (use_slow) {
+                        --slow_lanes;
                     } else if (fast_lanes) {
                         --fast_lanes;
                     }

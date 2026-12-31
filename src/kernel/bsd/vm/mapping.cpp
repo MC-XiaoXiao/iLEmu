@@ -7,6 +7,7 @@
 #include "mapping_range.hpp"
 #include "mapping_options.hpp"
 #include "foundation/host_file_mapping.hpp"
+#include "foundation/file_page_transform.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel.hpp"
 #include "../posix_shared_memory.hpp"
@@ -17,6 +18,19 @@
 #include <utility>
 
 namespace ilemu {
+namespace {
+    // A later mprotect can grant execute access to private data. Use the VM's
+    // transform exclusion for portable code identities without changing any
+    // page bytes or detaching clean pages from the vnode cache.
+    class DataMapping final : public FilePageTransform {
+    public:
+        std::shared_ptr<GuestPageBacking> apply(FilePageCache&,
+            std::shared_ptr<GuestPageBacking> page, std::uint64_t) const override
+        {
+            return page;
+        }
+    };
+} // namespace
 
 void CompatibilityKernel::wait_for_file_page(Cpu& cpu, FilePageFault fault)
 {
@@ -29,9 +43,32 @@ void CompatibilityKernel::wait_for_file_page(Cpu& cpu, FilePageFault fault)
 
 void CompatibilityKernel::dispatch_bsd_mmap(Cpu& cpu)
 {
-    if (shared_state_->shared_file_writer->pending()) {
-        static_cast<void>(defer_filesystem_dispatch(cpu, 197U));
-        return;
+    const auto& queue = shared_state_->file_io;
+    const bool writing = shared_state_->shared_file_writer->pending();
+    if (writing || !queue.empty()) {
+        const auto& r = cpu.registers();
+        // MAP_FIXED can retire unrelated shared pages. Writable shared
+        // mappings, namespace fallbacks and special objects stay ordered.
+        const auto independent = [&] {
+            if (r[3] & darwin::map_flag::fixed)
+                return false;
+            if (r[3] & darwin::map_flag::anonymous)
+                return true;
+            if ((r[3] & darwin::map_flag::shared) && (r[2] & 2U))
+                return false;
+            const auto file = regular_file_open_descriptions_.find(r[4]);
+            if (file == regular_file_open_descriptions_.end() ||
+                !file->second->is_regular_file() || file->second->posix_shared_memory ||
+                !file_rename_effects_.empty())
+                return false;
+            const auto fd = file->second->host_descriptor();
+            return (queue.empty() || !queue.conflicts_with_read(fd)) &&
+                (!writing || !shared_state_->shared_mapping_page_cache->pending_writeback(fd));
+        };
+        if (!independent()) {
+            static_cast<void>(defer_filesystem_dispatch(cpu, 197U));
+            return;
+        }
     }
     PendingFileMapping mapping;
     std::copy_n(cpu.registers().begin(), mapping.arguments.size(),
@@ -43,9 +80,15 @@ bool CompatibilityKernel::deliver_pending_file_mapping(Cpu& cpu)
 {
     const auto found = pending_file_mappings_.find(cpu.processor_id());
     if (found == pending_file_mappings_.end() ||
-        shared_state_->shared_file_writer->pending() ||
         !found->second.preparation->ready())
         return false;
+    if (shared_state_->shared_file_writer->pending()) {
+        const auto result = found->second.preparation->result();
+        if ((found->second.arguments[3] & darwin::map_flag::fixed) ||
+            (result && *result && found->second.cache->pending_writeback(
+                (*result)->io_state->file_descriptor)))
+            return false;
+    }
     auto mapping = std::move(found->second);
     pending_file_mappings_.erase(found);
     process_.waiting_for_events = false;
@@ -147,12 +190,19 @@ void CompatibilityKernel::complete_bsd_mapping(
                 if (shared)
                     mapping.mode = AddressSpace::PageMappingMode::SharedFile;
                 const auto source_descriptor = description->host_descriptor();
+                const bool executable = has_permission(permissions, MemoryPermission::Execute);
                 std::shared_ptr<HostFileMappingPreparer> preparer;
-                {
+                if (executable) {
                     const std::shared_lock lock { shared_state_->filesystem_mutex };
                     preparer = shared_state_->file_mapping_preparer;
                 }
-                if (preparer) {
+                if (!executable) {
+                    // No file contents or worker admission needed. Keep the
+                    // same pinned descriptor and final generation checks.
+                    mapping.preparation = FileMappingPreparation::begin(mapping.cache,
+                        mapping.path, range->file_offset, mapped_size, source_descriptor,
+                        false, guest_memory_page_size, FileMappingPreparation::Identity::Generation);
+                } else if (preparer) {
                     auto request = preparer->prepare(mapping.cache, mapping.path,
                         range->file_offset, mapped_size, source_descriptor);
                     if (!request) {
@@ -295,6 +345,15 @@ void CompatibilityKernel::complete_bsd_mapping(
                 mapping.attributes)) {
             bsd_error(cpu, darwin::error::no_memory);
             return;
+        }
+        if (mapping.mode == AddressSpace::PageMappingMode::CopyOnWrite &&
+            backing->content_identity.empty()) {
+            static const auto data = std::make_shared<const DataMapping>();
+            if (!memory_.transform_file_mapping(address, data)) {
+                static_cast<void>(unmap_memory(cpu, address, mapped_size));
+                bsd_error(cpu, darwin::error::no_memory);
+                return;
+            }
         }
         if (!mapping.path.empty()) {
             static_cast<void>(install_mapped_user_image(

@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#include "../host/graphics/vulkan_program_transfer.hpp"
 #include "graphics/gles_frame_draw.hpp"
 
 #include "graphics/camera_scanout.hpp"
@@ -277,7 +278,9 @@ std::shared_ptr<GlesWorkResult> GlesFrameDraw::enqueue(
                     return false;
                 auto& surface = *state->frame.host_surface;
                 const auto camera = surface.camera_scanout();
-                static_cast<void>(surface.mark_gpu_write());
+                const auto damage = raster_damage(state->raster, state->frame.width, state->frame.height);
+                if (damage.width && damage.height)
+                    static_cast<void>(surface.mark_gpu_write(damage));
                 if (camera)
                     surface.set_camera_scanout(preserve_camera_controls(
                         *camera, state->vertices, state->mode, state->raster));

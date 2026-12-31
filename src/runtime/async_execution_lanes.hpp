@@ -186,6 +186,8 @@ public:
         return free;
     }
 
+    bool split_clusters() const { return fast_workers_ && fast_workers_ < lanes_.size(); }
+
     void set_direct_owner(Runtime* vm) { direct_owner_ = vm; }
 
     void start_direct_turn()
@@ -347,13 +349,22 @@ public:
 
     // Build each request in its final channel. Staging is control-only and
     // preserves reservation order until the entire batch is configured.
-    PreparedGuestSlice& stage(bool allow_silver = true)
+    PreparedGuestSlice& stage(bool fast_lane_required, bool isolated)
     {
-        const auto limit = allow_silver ? lanes_.size() : fast_workers_;
-        auto index = staged_count_ ? staged_[staged_count_ - 1] + 1 : 0;
-        while (index < limit && lanes_[index].owner)
-            ++index;
-        if (index >= limit || staged_count_ >= staged_.size())
+        // Reservations need not be in channel order. A staged slice owns
+        // its channel even before submit publishes the runtime pointer.
+        const auto free_in = [&](std::size_t first, std::size_t end) {
+            while (first < end && (lanes_[first].owner || lanes_[first].slice))
+                ++first;
+            return first;
+        };
+        const bool slow_first = isolated && !fast_lane_required;
+        auto index = free_in(slow_first ? fast_workers_ : 0,
+            fast_lane_required ? fast_workers_ : lanes_.size());
+        if (slow_first && index == lanes_.size())
+            index = free_in(0, fast_workers_);
+        if (index >= lanes_.size() || (fast_lane_required && index >= fast_workers_) ||
+            staged_count_ >= staged_.size())
             throw std::logic_error { "no free execution lane to stage" };
         staged_[staged_count_++] = index;
         return lanes_[index].slice.emplace();
@@ -399,9 +410,10 @@ public:
                 vm->kernel->prepare_thread_entry(*request.cpu, dispatch.entry);
                 if (!dispatch.same_vm)
                     dispatch.slot = 0;
-                else
-                    dispatch.interrupt_callback = lane.idle_interrupt
-                        ? std::move(lane.idle_interrupt) : std::make_shared<execution::NativeInterrupt>();
+                // Independent workers need the same turn-scoped cancellation
+                // hook as concurrent siblings. VM sharing remains unchanged.
+                dispatch.interrupt_callback = lane.idle_interrupt
+                    ? std::move(lane.idle_interrupt) : std::make_shared<execution::NativeInterrupt>();
                 dispatch.entry.service = [&lane](std::uint32_t svc) {
                     return lane.parallel_svc.kernel->try_thread_dispatch(*lane.slice->execution.cpu,
                         svc, lane.parallel_svc.cached_qos());

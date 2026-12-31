@@ -3,6 +3,8 @@
 
 #include "foundation/address_space.hpp"
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <chrono>
 #include <optional>
 #include <string_view>
@@ -15,6 +17,41 @@ struct NativeResidencyPolicy {
     using Clock = std::chrono::steady_clock;
     static constexpr auto calm_period = std::chrono::seconds(15);
     static constexpr std::size_t pages_per_tick = 256;
+
+    // The control owner refreshes the current application and starts its
+    // grace period on departure, even after a long foreground session.
+    class RecentApplications {
+        struct Entry {
+            std::uint32_t pid {};
+            Clock::time_point until {};
+        };
+        std::array<Entry, 3> recent_ {};
+        std::uint32_t current_ {};
+
+    public:
+        void observe(std::uint32_t pid, Clock::time_point now)
+        {
+            if (current_ == pid)
+                return;
+            if (current_)
+                recent_.front().until = now + std::chrono::seconds { 60 };
+            current_ = pid;
+            if (!pid)
+                return;
+            auto slot = std::find_if(recent_.begin(), recent_.end(),
+                [pid](const Entry& entry) { return entry.pid == pid; });
+            if (slot == recent_.end())
+                --slot;
+            std::move_backward(recent_.begin(), slot, slot + 1);
+            recent_.front() = { pid, Clock::time_point::max() };
+        }
+
+        bool retains(std::uint32_t pid, Clock::time_point now) const
+        {
+            return pid && std::any_of(recent_.begin(), recent_.end(),
+                [=](const Entry& entry) { return entry.pid == pid && now < entry.until; });
+        }
+    };
 
     struct Process {
         std::string_view name;

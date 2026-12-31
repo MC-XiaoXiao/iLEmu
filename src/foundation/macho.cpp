@@ -9,6 +9,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-1699.22.73/EXTERNAL_HEADERS/mach-o/loader.h
 
 #include "foundation/macho.hpp"
+#include "foundation/host_process_image.hpp"
 #include "dyld_cache_local_symbols.hpp"
 
 #include <algorithm>
@@ -658,17 +659,36 @@ namespace {
                 return {};
             }
         }
+        // Probe the same pinned descriptor before allocating a whole snapshot.
+        // A script may be arbitrarily large, even when its directive is short.
+        std::array<std::byte, InterpreterScript::maximum_line> prefix {};
+        std::size_t received = 0;
+        if (parsed) {
+            const auto length = std::min<std::size_t>(prefix.size(), file_stat.st_size);
+            while (received < length) {
+                const auto count = ::pread(input.value, prefix.data() + received,
+                    length - received, static_cast<off_t>(received));
+                if (count < 0 && errno == EINTR)
+                    continue;
+                if (count <= 0)
+                    throw std::runtime_error { "failed to read Mach-O: " + path.string() };
+                received += static_cast<std::size_t>(count);
+            }
+            if (received >= 2 && prefix[0] == std::byte { '#' } && prefix[1] == std::byte { '!' }) {
+                if (file_descriptor_generation(input.value) != generation)
+                    throw std::runtime_error { "script changed while reading: " + path.string() };
+                throw InterpreterScript { std::string {
+                    reinterpret_cast<const char*>(prefix.data()), received } };
+            }
+        }
         if (known_identity && mapped_view && generation->file_size >= mapped_snapshot_threshold) {
             // A FAT identity covers the container, never the selected slice.
-            std::array<std::byte, 4> header {};
-            if (::pread(input.value, header.data(), header.size(), 0) == 4) {
-                const auto magic = read_be_u32(header, 0U);
-                if (magic != fat_magic && magic != fat_magic_64) {
-                    *mapped_view = ImmutableFileView::open(path, *generation,
-                        *known_identity, generation->file_size);
-                    if (!*mapped_view)
-                        *mapped_view = ImmutableFileView::snapshot(*generation, *known_identity);
-                }
+            const auto magic = read_be_u32(prefix, 0U);
+            if (magic != fat_magic && magic != fat_magic_64) {
+                *mapped_view = ImmutableFileView::open(path, *generation,
+                    *known_identity, generation->file_size);
+                if (!*mapped_view)
+                    *mapped_view = ImmutableFileView::snapshot(*generation, *known_identity);
             }
         }
         if (known_identity && !(mapped_view && *mapped_view)) {
@@ -679,7 +699,7 @@ namespace {
         if (!image_bytes && !(mapped_view && *mapped_view)) {
             auto loaded_bytes = std::make_shared<std::vector<std::byte>>(
                 static_cast<std::size_t>(file_stat.st_size));
-            std::size_t received = 0;
+            std::copy_n(prefix.begin(), received, loaded_bytes->begin());
             while (received < loaded_bytes->size()) {
                 const auto remaining = loaded_bytes->size() - received;
                 const auto requested =

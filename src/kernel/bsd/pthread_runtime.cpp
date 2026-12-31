@@ -880,11 +880,25 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
                 // requires a thread-state update and scheduler wake.
                 if (!pthread_runtime_.has_pending_workitems())
                     return false;
-                if ((signal_state_.pending(processor) & ~DarwinSignalState::workqueue_mask) ||
-                    (operation == thread_kevent_return && affinity) ||
-                    std::ranges::any_of(workqueue_kevent_processors_,
-                        [processor](const auto& bucket) { return bucket.second.contains(processor); }))
+                if (worker->idle || (signal_state_.pending(processor) & ~DarwinSignalState::workqueue_mask) ||
+                    (operation == thread_kevent_return && affinity))
                     return false;
+                if (std::ranges::any_of(workqueue_kevent_processors_,
+                        [processor](const auto& bucket) { return bucket.second.contains(processor); })) {
+                    // Returning the last servicer cannot expose new work if
+                    // an upcall is already queued or every source is inert.
+                    if (workqueue_kevent_processors_.size() != 1U ||
+                        workqueue_kevent_processors_.begin()->second.size() != 1U)
+                        return false;
+                    const auto queue = workqueue_entry_locked();
+                    if (!workqueue_kevent_queued_ && queue != kqueues_.end() &&
+                        std::ranges::any_of(queue->second, [](const auto& note) {
+                            return note.clear_delivered || note.deferred_delete ||
+                                (note.enabled && (note.filter != darwin::kqueue::filter_user ||
+                                    note.user_triggered));
+                        }))
+                        return false;
+                }
                 DarwinPthreadRuntime::ActiveWorkers active;
                 for (const auto peer : pthread_runtime_.active_worker_processors()) {
                     if (peer == processor)
@@ -990,9 +1004,12 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
                 else
                     ++bucket;
             }
-            if (!thread_only && returned_kevent) {
+            if (returned_kevent) {
                 note_workqueue_kevent_transition();
-                static_cast<void>(request_workqueue_kevents(&cpu));
+                if (!thread_only)
+                    static_cast<void>(request_workqueue_kevents(&cpu));
+                else if (workqueue_kevent_queued_)
+                    workqueue_kevent_deferred_redrive_ = true;
             }
             // XNU workq_kernreturn resets masks before recycling a worker.
             static_cast<void>(signal_state_.update(processor, 3,
@@ -1076,8 +1093,33 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
         if (!contract.supports_bsdthread_ctl)
             return false;
         constexpr std::uint32_t set_qos = 0x10U;
-        if (registers[0] == set_qos)
-            return (!thread_only || registers[3] != 0U) && set_bsd_pthread_qos(cpu);
+        if (registers[0] == set_qos) {
+            if (!thread_only || registers[3])
+                return set_bsd_pthread_qos(cpu);
+            // Use one resident snapshot for both scheduler and pool policy.
+            // A matching request can still change the worker's overcommit bit.
+            const auto encoded = memory_.read_resident_u32(registers[2]);
+            if (!encoded || !requested_qos || !requested_qos->valid() ||
+                requested_qos->tier == XnuQosTier::Unspecified || !thread_policy_handler_ ||
+                PthreadPriority::decode_requested_qos(contract, *encoded) != *requested_qos)
+                return false;
+            const auto processor = static_cast<std::uint32_t>(cpu.processor_id());
+            const std::lock_guard lock { shared_state_->mach_mutex };
+            const auto object = mach_support::resolve_name_with_right(
+                *shared_state_, process_.pid, registers[1], xnu::ipc::Right::Send);
+            if (!object || !shared_state_->mach_port_objects.contains(*object) ||
+                mach_support::find_thread_owner(*shared_state_, *object) != std::pair { process_.pid, processor })
+                return false;
+            if (const auto worker = pthread_runtime_.worker(processor)) {
+                const auto decoded = PthreadPriority::decode_dispatch_workqueue_priority(contract, *encoded);
+                if (!decoded || worker->idle)
+                    return false;
+                pthread_runtime_.mark_worker_running(
+                    processor, decoded->queue, decoded->overcommit, decoded->thread_class);
+            }
+            bsd_success(cpu, 0);
+            return true;
+        }
         constexpr std::uint32_t qos_override_start = 0x40U;
         constexpr std::uint32_t qos_override_end = 0x80U;
         constexpr std::uint32_t qos_override_reset = 0x200U;
@@ -1099,14 +1141,22 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
             return true;
         }
         std::optional<std::pair<std::uint32_t, std::uint32_t>> target;
+        // Pin a peer's live Mach identity through the donation commit.
+        // Serial scheduler callbacks always run outside the IPC lock.
+        std::unique_lock mach_lock { shared_state_->mach_mutex, std::defer_lock };
         if (reset) {
             target = { process_.pid, static_cast<std::uint32_t>(cpu.processor_id()) };
         } else {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
+            mach_lock.lock();
             const auto object = mach_support::resolve_name_with_right(
                 *shared_state_, process_.pid, registers[1], xnu::ipc::Right::Send);
             if (object)
                 target = mach_support::find_thread_owner(*shared_state_, *object);
+            if (!thread_only)
+                mach_lock.unlock();
+            else if (target && (!shared_state_->mach_port_objects.contains(*object) ||
+                         !thread_ports_.contains(target->second)))
+                return false;
         }
         if (!target || target->first != process_.pid) {
             bsd_error(cpu, darwin::error::no_such_process);
@@ -1134,14 +1184,12 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
             bsd_success(cpu, 0);
             return true;
         }
-        // Owner checks access guest memory. Live donations call the scheduler.
-        if (thread_only && dispatch && registers[3] &&
-            (!memory_.private_anonymous_range(registers[3], 4) ||
-                !memory_.accessible(registers[3], 4, MemoryPermission::Read)))
-            return false;
         if (dispatch && registers[3] != 0U) {
-            const auto owner = memory_.read32(registers[3]);
+            const auto owner = thread_only ? memory_.read_resident_u32(registers[3])
+                                           : memory_.read32(registers[3]);
             if (!owner) {
+                if (thread_only)
+                    return false;
                 bsd_error(cpu, bsd_support::bad_address);
                 return true;
             }
@@ -1176,10 +1224,8 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
             return true;
         }
         if (thread_only && thread_qos_override_handler_) {
-            const auto previous = std::max(pthread_runtime_.qos_override(processor).priority(),
-                pthread_runtime_.resource_qos_overrides(processor).priority());
-            if (processor != cpu.processor_id() ||
-                std::max(anonymous.priority(), resources.priority()) != previous)
+            const auto previous = pthread_runtime_.effective_qos_override_priority(processor);
+            if (std::max(anonymous.priority(), resources.priority()) != previous)
                 return false;
             // Even a balanced peak can change the number of live donations.
             pthread_runtime_.set_qos_override(processor, anonymous);

@@ -6,9 +6,27 @@
 
 #include <functional>
 #include <mutex>
+#include <stdexcept>
 #include <utility>
 
 namespace ilemu {
+
+// The loader consumes the worker's resolved path. Interpreter and dyld
+// paths are separate guest lookups, always rooted in the same volume.
+[[nodiscard]] PreparedProcessImage prepare_resolved_process_image(
+    const std::filesystem::path& rootfs, ArmArchitectureVersion architecture,
+    ExecutableCatalog* catalog, std::string guest, std::filesystem::path host,
+    std::vector<std::string> arguments);
+
+// A script is not a Mach-O. Retain its directive from the parser's first
+// descriptor read so interpreter selection cannot race a pathname reopen.
+struct InterpreterScript : std::runtime_error {
+    static constexpr std::size_t maximum_line = 256;
+    explicit InterpreterScript(std::string line)
+        : std::runtime_error { "expected a Mach-O, found an interpreter script" }
+        , prefix { std::move(line) } {}
+    std::string prefix;
+};
 
 class ProcessImagePreparation {
 public:

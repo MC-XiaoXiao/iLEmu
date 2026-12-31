@@ -177,7 +177,7 @@ namespace {
     }
 
     void refresh_queued_vsync_sample(KernelSharedState::MachMessage& message,
-        const KernelSharedState::IOKitDisplayVSync& registration,
+        KernelSharedState::IOKitDisplayVSync& registration,
         std::uint64_t frame_time, std::uint64_t period_ns)
     {
         const VsyncWireLayout wire(registration.wide_notification);
@@ -211,6 +211,8 @@ namespace {
             static_cast<std::uint32_t>(period));
         write_little_word(bytes, high_offset + 2U * wire.slot_size,
             static_cast<std::uint32_t>(period >> 32U));
+        registration.notification_pulse.edge = frame_time;
+        registration.notification_pulse.refreshed = std::chrono::steady_clock::now();
     }
 
     KernelSharedState::MachMessage make_vsync_message(

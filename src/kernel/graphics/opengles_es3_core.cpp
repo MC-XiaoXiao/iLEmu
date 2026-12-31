@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#include "../../host/graphics/vulkan_program_transfer.hpp"
 #include "../mach/support.hpp"
 #include "graphics/surface_store.hpp"
 #include "kernel/opengles_hle.hpp"
@@ -753,6 +754,73 @@ void OpenGlesHle::write_framebuffer_colors(UserlandHleCall& call,
     }
     if (destinations.empty())
         return;
+    // A single native draw buffer can use the ordinary surface writer
+    // admission. Keep resolves, aliases and mixed MRT outputs on the reference path.
+    if (!clear && !region.resolve && destinations.size() == 1 &&
+        dynamic_cast<FramebufferTransfer*>(renderer_.get()) &&
+        work->source->surface && work->targets.front().surface &&
+        work->source->key != work->targets.front().key) {
+        const auto& src = *work->source;
+        const auto& dst = work->targets.front();
+        const auto compatible = [&](const Image& image) {
+            const auto& binding = image.surface->descriptor();
+            return binding.width == image.frame.width && binding.height == image.frame.height;
+        };
+        const auto rectangle = [](const Box& box, const Image& image) -> std::optional<HostRectangle> {
+            const auto x = std::min(box[0], box[2]), y = std::min(box[1], box[3]);
+            const auto right = std::max(box[0], box[2]), top = std::max(box[1], box[3]);
+            if (x < 0 || y < 0 || right > std::int64_t(image.frame.width) ||
+                top > std::int64_t(image.frame.height) || right == x || top == y)
+                return {};
+            return HostRectangle { x, image.inverted ? y : static_cast<std::int32_t>(image.frame.height) - top,
+                static_cast<std::uint32_t>(right - x), static_cast<std::uint32_t>(top - y) };
+        };
+        const auto from = rectangle(region.src, src), to = rectangle(region.dst, dst);
+        const auto& target = destinations.front();
+        const auto* read_level = context.read_framebuffer ? framebuffer_level(context,
+            context.read_framebuffer, read.read_buffer - gl::color_attachment0) : nullptr;
+        const auto* texture = std::as_const(resources_).texture(target.framebuffer_texture);
+        const auto* draw_level = texture && texture->levels.contains(target.framebuffer_level)
+            ? &texture->levels.at(target.framebuffer_level) : nullptr;
+        if (from && to && compatible(src) && compatible(dst) &&
+            (!context.read_framebuffer || (read_level && transfer_format(read_level->internal_format))) &&
+            (!context.bound_framebuffer || (draw_level && transfer_format(draw_level->internal_format)))) {
+            ColorBlit blit { *from, *to };
+            blit.flip_x = (region.src[0] > region.src[2]) != (region.dst[0] > region.dst[2]);
+            blit.flip_y = ((region.src[1] > region.src[3]) != (region.dst[1] > region.dst[3])) !=
+                (src.inverted != dst.inverted);
+            blit.filter = region.linear ? HostFilter::Linear : HostFilter::Nearest;
+            blit.opaque = draw_level && draw_level->base_format() == gl::rgb;
+            if (region.scissor) {
+                GlesRasterState raster {};
+                raster.scissor_enabled = true;
+                raster.scissor_box = *region.scissor;
+                raster.render_target_inverted_vertical = dst.inverted;
+                blit.clip = raster_damage(raster, dst.frame.width, dst.frame.height);
+                if (!blit.clip->width || !blit.clip->height)
+                    return;
+            }
+            submit_host_work_async(call, 0,
+                [work, renderer = renderer_, blit](DisplayFrame& frame) {
+                    frame.host_surface = work->targets.front().surface;
+                    return dynamic_cast<FramebufferTransfer&>(*renderer)
+                        .copy_framebuffer_to_texture(*work->source->surface, *frame.host_surface, blit);
+                },
+                [this, target, owner = renderer_owner_](UserlandHleCall& resumed,
+                    const std::shared_ptr<GlesWorkResult>& result) {
+                    if (!result || !result->succeeded() || owner != renderer_owner_ ||
+                        !binding_live(target) || !native_target_live(target))
+                        set_gl_error(resumed, gl::invalid_operation);
+                },
+                [this, target, owner = renderer_owner_] {
+                    if (owner == renderer_owner_ && target.framebuffer_texture &&
+                        native_target_live(target) && target.host_surface->work_succeeded())
+                        resources_.update_texture_render_target_generation(
+                            target.framebuffer_texture, target.framebuffer_level);
+                }, src.surface, dst.surface);
+            return;
+        }
+    }
     if (bytes > 64U * 1024U * 1024U)
         return set_gl_error(call, gl::out_of_memory);
     submit_host_work_async(

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "foundation/host_process_image.hpp"
 #include "foundation/executable_catalog.hpp"
+#include "foundation/application_display.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
 
 #include <thread>
@@ -66,9 +67,12 @@ std::shared_ptr<ProcessImagePreparation> HostProcessImagePreparer::prepare(
                     if (std::filesystem::path { path }.is_relative())
                         path = (std::filesystem::path { "/" } /
                             host.lexically_relative(rootfs)).generic_string();
-                    request->image_ = ProcessImageLoader { rootfs, architecture,
-                        catalog ? &*catalog : nullptr }
-                        .prepare(std::move(path), std::move(arguments));
+                    auto image = prepare_resolved_process_image(rootfs, architecture,
+                        catalog ? &*catalog : nullptr, std::move(path), host, std::move(arguments));
+                    // Copies and PIE slides retain the same signature once_flag.
+                    static_cast<void>(image.executable.code_signature());
+                    static_cast<void>(application_display_metadata(rootfs, image.executable_path));
+                    request->image_ = std::move(image);
                 }
             } catch (const std::exception&) {
                 request->error_ = 8; // ENOEXEC

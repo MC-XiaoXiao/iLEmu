@@ -92,6 +92,7 @@
 #include "device_state/lockdown_state.hpp"
 #include "device_state/network_preferences.hpp"
 #include "foundation/address_space.hpp"
+#include "foundation/application_path.hpp"
 #include "foundation/cpu.hpp"
 #include "foundation/device_model.hpp"
 #include "foundation/executable_catalog.hpp"
@@ -1978,6 +1979,11 @@ void EmulatorSession::run()
     std::span<PreparedGuestSlice> pending_kernel_entries;
     AsyncExecutionLanes lanes { *guest_execution_coordinator, native_process_runtime, scheduler,
         async_execution ? execution_channel_count : 0, pending_kernel_entries, poll_dirty.get(), native_a32 };
+    // The direct slot is outside lanes' worker array. A serial policy
+    // update during a singleton turn invalidates its admission snapshot too.
+    // Only the control owner sets the identity or writes scheduler policy.
+    XnuThreadId direct_policy_thread {};
+    std::atomic_bool direct_policy_changed {};
     const auto quiesce_vm = [&](std::uint32_t pid) {
         if (lanes.outstanding())
             if (auto* vm = runtime_index.find(pid))
@@ -1991,9 +1997,8 @@ void EmulatorSession::run()
             true, true, runtime_detail::NativeResidencyPolicy::pages_per_tick,
             /*clear_idle_exclusive_tracking=*/true);
         task.note_native_trim(outcome, std::chrono::steady_clock::now());
-        const auto reclaimed = outcome.reclaimed_bytes + outcome.compressed_bytes_saved;
-        if (reclaimed)
-            runtime_reaper.request_purge(reclaimed);
+        if (outcome.reclaimed_bytes)
+            runtime_reaper.request_purge(outcome.reclaimed_bytes);
     };
     std::optional<std::pair<XnuThreadId, std::uint64_t>> active_thread_accounting;
     const XnuScheduler::PendingThreadTicksQuery pending_thread_ticks =
@@ -2043,6 +2048,46 @@ void EmulatorSession::run()
                 scheduler.resume_thread(
                     initial_thread, XnuThreadSuspension::Preparation));
         }
+    };
+
+    NativeResidencyPolicy::RecentApplications recent_apps;
+    constexpr auto launch_lease = std::chrono::milliseconds { 1500 };
+    struct NativeLaunch {
+        std::uint32_t pid;
+        std::chrono::steady_clock::time_point until;
+        bool destination;
+    };
+    // Store PIDs because a runtime may retire between control turns.
+    std::vector<NativeLaunch> native_launches;
+    bool launching_ui = false;
+    const auto app_type = [](DarwinProcessType type) {
+        return type == DarwinProcessType::App || type == DarwinProcessType::TalApp;
+    };
+    const auto begin_native_launch = [&](Runtime& vm, std::string_view path,
+                                         bool transition, bool background_launch) {
+        if (!native_a32)
+            return false;
+        const auto& task = vm.kernel->process();
+        const auto& policy = *task.execution_policy;
+        const auto now = std::chrono::steady_clock::now();
+        const bool foreground = !background_launch &&
+            KernelSharedState::foreground_spawn_policy(policy);
+        // Query the kernel's unconsumed gesture before direct spawn commits.
+        // SETEXEC may already have bound it to this exact destination.
+        const bool destination = foreground &&
+            (transition || app_type(policy.type()) ||
+                (task.parent_pid == 1 && is_application_executable_path(path) &&
+                    vm.kernel->hid_event_queue().matches_launch_gesture(task.pid)));
+        const bool extension = foreground && (path.find(".appex/") != std::string_view::npos ||
+            policy.role() == DarwinProcessRole::Ui || policy.role() == DarwinProcessRole::NonFocalUi);
+        std::erase_if(native_launches, [&](const auto& item) { return item.pid == task.pid; });
+        vm.spawn_boost_until.reset();
+        // A neutral child may acquire an IPC dependency after spawn. Its
+        // eligibility still expires relative to image installation.
+        native_launches.push_back({ task.pid, now + launch_lease, destination });
+        if (destination || extension)
+            vm.spawn_boost_until = now + launch_lease;
+        return destination || extension;
     };
 
     std::function<void(Runtime&)> configure_runtime;
@@ -2369,7 +2414,7 @@ void EmulatorSession::run()
             auto child = std::make_unique<Runtime>();
             // Both image installation paths size the replacement before translation.
             child->jit_cache_class = JitCodeCacheClass::Background;
-            if (runtime_ptr == initial_runtime && (native_a32 || interaction_throttle_active))
+            if (!native_a32 && runtime_ptr == initial_runtime && interaction_throttle_active)
                 child->spawn_boost_until = std::chrono::steady_clock::now() +
                     std::chrono::milliseconds { 400 };
             if (!native_a32) {
@@ -2589,7 +2634,9 @@ void EmulatorSession::run()
                 }
                 child_runtime->activate_image_epoch(image_epoch);
                 child_runtime->fresh_spawn_address_space = false;
-                if (interactive_activation)
+                const bool prepare_launch = begin_native_launch(*child_runtime, loaded.executable_path,
+                    transition_destination, std::ranges::find(loaded.arguments, "--suspended") != loaded.arguments.end());
+                if (interactive_activation || prepare_launch)
                     prepare_execution(child_runtime, image_epoch, 0, transition_destination, start_suspended);
                 if (start_suspended) {
                     // POSIX_SPAWN_START_SUSPENDED is a process stop (SSTOP
@@ -2740,16 +2787,18 @@ void EmulatorSession::run()
                     action == CompatibilityKernel::LegacyDaemonThreadAction::Background);
             });
         runtime.kernel->set_thread_policy_handler(
-            [runtime_ptr, &runtime_index, &scheduler, &lanes, guest_ticks_per_second,
-                timeshare_version = darwin_version](std::uint32_t pid,
+            [runtime_ptr, &runtime_index, &scheduler, &lanes, &direct_policy_thread,
+                &direct_policy_changed, guest_ticks_per_second, timeshare_version = darwin_version](std::uint32_t pid,
                 std::uint32_t processor, std::uint32_t flavor,
                 std::span<const std::uint32_t> policy) {
                 using namespace darwin::mach::thread_policy;
                 const auto* target = runtime_index.find(pid);
                 if (!target)
                     return false;
-                lanes.invalidate_policy(*target);
                 const XnuThreadId thread { pid, processor };
+                if (thread == direct_policy_thread)
+                    direct_policy_changed.store(true, std::memory_order_release);
+                lanes.invalidate_policy(*target);
                 if (flavor == qos_policy && policy.size() >= qos_policy_word_count) {
                     scheduler.set_task_qos_policy(pid,
                         target->kernel->process().execution_policy->qos_policy());
@@ -3809,7 +3858,25 @@ void EmulatorSession::run()
     boost::container::small_vector<std::uint32_t, 2> active_contacts;
     const auto enqueue_sampled_touch = [&](const TouchInput& input) {
         const auto now = std::chrono::steady_clock::now();
-        touch_deadline = input.host_sample_time.value_or(now) + std::chrono::milliseconds { 6 };
+        const auto sampled = std::min(input.host_sample_time.value_or(now), now);
+        touch_deadline = std::max(sampled + std::chrono::milliseconds { 10 },
+            now + std::chrono::milliseconds { 8 });
+        if (input.phase == TouchPhase::Down) {
+            const auto& kernel = *initial_runtime->kernel;
+            // A compositor can own the panel while an app owns input. Prefer
+            // the foreground client, then fall back to the actual scanout.
+            auto owner = kernel.active_client_process_id();
+            if (!owner)
+                owner = kernel.foreground_application_process_id();
+            if (!owner && display_scanout_owner &&
+                display_scanout_owner->kernel->owns_display_scanout())
+                owner = display_scanout_owner->kernel->process().pid;
+            if (!owner)
+                owner = kernel.display_content_owner_process_id();
+            const auto* target = runtime_index.find(*owner);
+            kernel.hid_event_queue().note_touch_target(target &&
+                !target->kernel->process().exited && target->kernel->system_ui_process());
+        }
         if (input.host_sample_time && now > *input.host_sample_time)
             frame_work.touch_delay_us += static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(
@@ -3853,7 +3920,7 @@ void EmulatorSession::run()
         input_receivers.push_back({ receiver_pid, static_cast<std::uint32_t>(processor) });
     };
     std::vector<std::uint32_t> providers;
-    // Poll active lanes using the most recent dispatch's IPC priorities.
+    // Resample donations on Mach publication before deferring an occupied VM.
     std::optional<XnuThreadId> ipc_dependency_thread;
     std::vector<std::uint32_t> ipc_boosted_pids;
     std::vector<std::size_t> pending_event_candidates;
@@ -3987,6 +4054,8 @@ void EmulatorSession::run()
                 runtime.jit_work_signal->notify_work();
         }
     };
+    std::optional<XnuThreadId> input_preferred_thread;
+    std::chrono::steady_clock::time_point input_preference_until {};
     const auto commit_slices = [&](std::span<PreparedGuestSlice> completed,
         std::size_t entered_lanes, bool display_callback_pending, bool display_callback_work_active,
         std::optional<XnuThreadId> display_inflight_callback_thread) {
@@ -4069,6 +4138,19 @@ void EmulatorSession::run()
             auto& cpu = *prepared.execution.cpu;
             auto quantum_ticks = quantum_elapsed_ticks(prepared.execution);
             auto& result = prepared.execution.result;
+            const bool entered_guest = !prepared.execution.skipped_before_entry &&
+                (result.ticks_consumed || result.svc || result.low_address_assisted_instructions ||
+                    (native_a32 && prepared.execution.native_dispatch->runs));
+            if (entered_guest && input_preferred_thread == scheduled->thread)
+                input_preferred_thread.reset();
+            if (entered_guest && native_a32 && runtime.spawn_boost_until) {
+                // A cancelled or expired reservation can complete without a
+                // single dyld instruction. Only actual entry uses rank 3.
+                const auto launch = std::ranges::find(native_launches,
+                    scheduled->thread.process, &NativeLaunch::pid);
+                if (launch != native_launches.end())
+                    launch->destination = false;
+            }
             auto host_execution_ns = result.host_execution_ns;
             if (prepared.host_tick_budget_limited &&
                 result.ticks_consumed >= prepared.execution.tick_budget)
@@ -4284,7 +4366,8 @@ void EmulatorSession::run()
                     std::fill(runtime.allocated.begin(),
                         runtime.allocated.end(), false);
                     runtime.allocated[pending.processor] = true;
-                    if (native_a32 && transition_destination)
+                    if (begin_native_launch(runtime, loaded.executable_path, transition_destination,
+                            std::ranges::find(loaded.arguments, "--suspended") != loaded.arguments.end()))
                         prepare_execution(&runtime, image_epoch, scheduled->thread.thread, transition_destination, false);
                     scheduler_completed = true;
                 } catch (const std::exception& error) {
@@ -4577,7 +4660,9 @@ void EmulatorSession::run()
             const auto shared = poll_kernel.shared_timer_deadline_snapshot();
             fast_refill = !shared.deadline || loop_guest_now_est < *shared.deadline;
         }
-        std::optional<XnuThreadId> input_preferred_thread;
+        if (input_preferred_thread && (loop_host_now >= input_preference_until ||
+                !scheduler.contains(*input_preferred_thread)))
+            input_preferred_thread.reset();
         const auto synchronize_turn = [&] {
             const auto loop_guest_now = realtime_pacer
                 ? realtime_pacer->device_time_at(loop_host_now) : initial_runtime->kernel->current_absolute_time();
@@ -5239,11 +5324,11 @@ void EmulatorSession::run()
                         // A just-delivered input event is a generic interactive
                         // wakeup, not a process-specific priority. Let its
                         // receiver run once before ordinary runnable
-                        // continuations consume another slice. The preference
-                        // is scoped to this host-loop iteration and does not
-                        // alter Guest priority, quantum, wait/wake state, or
-                        // clocks.
+                        // continuations consume another slice. A poll retry or
+                        // skipped reservation must not consume this preference.
                         input_preferred_thread = thread;
+                        input_preference_until = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds { 12 };
                         if (const auto sequence = delivered_input->physical_sequence)
                             performance_counters().record_diagnostic_input_runnable(
                                 *sequence, thread.process, thread.thread);
@@ -5282,6 +5367,8 @@ void EmulatorSession::run()
                 resolve_display_urgent_threads();
             }
             const auto polled_mach_generation = poll_kernel.mach_message_generation();
+            if (native_a32 && workers_at_poll && polled_mach_generation != previous_mach_poll)
+                poll_kernel.collect_foreground_ipc_boosts(loop_host_now, ipc_boosted_pids);
             // A completed syscall can publish a child runtime. Keep the current
             // poll batch fixed and retain heap pointers across vector growth.
             const auto polled_runtime_count = runtimes.size();
@@ -5388,6 +5475,8 @@ void EmulatorSession::run()
                     if (native_a32 || full_poll || poll_index.was_dirty(runtime_slot) || hid_changed || graphics_changed) {
                         const auto& task = runtime->kernel->process();
                         if (display_urgent_process == task.pid || input_receiver_process == task.pid ||
+                            (native_a32 && hid_queue.has_pending_events() && hid_queue.pending_processor(task.pid)) ||
+                            (input_preferred_thread && input_preferred_thread->process == task.pid) ||
                             task.execution_policy->role() == DarwinProcessRole::FocalUi || task.pid == 1 ||
                             (ipc_dependency_thread && ipc_dependency_thread->process == task.pid) ||
                             (!ipc_boosted_pids.empty() &&
@@ -5776,7 +5865,7 @@ void EmulatorSession::run()
         if (refresh_dispatch) {
             foreground = initial_runtime->kernel->foreground_activity();
             if (native_a32 || lane_policy.host_mapped)
-                initial_runtime->kernel->collect_foreground_ipc_boosts(dispatch_now, ipc_boosted_pids);
+                initial_runtime->kernel->collect_foreground_ipc_boosts(frame_now, ipc_boosted_pids);
             dispatch_context_dirty = false;
         }
         if (!native_a32) {
@@ -5804,6 +5893,8 @@ void EmulatorSession::run()
         const auto callbacks = indexed_polling
             ? poll_dirty->interactive_callbacks.load(std::memory_order_acquire)
             : hid_queue.delivery_generation_snapshot();
+        if (input_preferred_thread && frame_now >= input_preference_until)
+            input_preferred_thread.reset();
         std::optional<XnuThreadId> queued_input_thread;
         if (!input_preferred_thread && (hid_pending || callbacks)) {
             input_receivers.clear();
@@ -5833,6 +5924,8 @@ void EmulatorSession::run()
             // Reuse their scheduler FIFO age within the existing input share.
             input_preferred_thread = scheduler.oldest_runnable_thread(
                 std::span<const XnuThreadId> { input_receivers });
+            if (input_preferred_thread)
+                input_preference_until = frame_now + std::chrono::milliseconds { 12 };
             if (!input_preferred_thread && hid_pending) {
                 const auto consider = [&](std::uint32_t pid, std::size_t processor) {
                     const XnuThreadId thread { pid, static_cast<std::uint32_t>(processor) };
@@ -5856,6 +5949,40 @@ void EmulatorSession::run()
             active_process = initial_runtime->kernel->active_client_process_id();
         auto* active_runtime = active_process == display_urgent_process ? urgent_runtime
             : active_process ? runtime_index.find(*active_process) : nullptr;
+        if (native_a32 && refresh_dispatch) {
+            // An active scene identifies an application even on images that
+            // did not set an app type. Exclude shell and compositor tasks.
+            auto* app = active_runtime;
+            if (!app && foreground.process) {
+                auto* candidate = runtime_index.find(*foreground.process);
+                if (candidate && app_type(candidate->kernel->process().execution_policy->type()) &&
+                    candidate->kernel->process().execution_policy->role() == DarwinProcessRole::FocalUi)
+                    app = candidate;
+            }
+            recent_apps.observe(app && app != initial_runtime && !app->kernel->system_ui_process() &&
+                    !app->task_suspended && !app->kernel->process().exited
+                ? app->kernel->process().pid : 0U, frame_now);
+            // Keep the recent-spawn scan off the worker-only refill path.
+            launching_ui = false;
+            std::erase_if(native_launches, [&](const NativeLaunch& launch) {
+                auto* vm = runtime_index.find(launch.pid);
+                if (!vm || vm->kernel->process().exited)
+                    return true;
+                // A dyld wait or preparation hold is not an idle application.
+                const bool idle = vm->last_native_run && !vm->worker_processors &&
+                    !scheduler.process_runnable_count(launch.pid) &&
+                    frame_now >= *vm->last_native_run + std::chrono::milliseconds { 50 };
+                if (frame_now >= launch.until || idle || (vm->task_suspended && vm->last_native_run)) {
+                    vm->spawn_boost_until.reset();
+                    return true;
+                }
+                if (!vm->spawn_boost_until &&
+                    std::ranges::find(ipc_boosted_pids, launch.pid) != ipc_boosted_pids.end())
+                    vm->spawn_boost_until = launch.until;
+                launching_ui |= vm->spawn_boost_until.has_value() && !vm->task_suspended;
+                return false;
+            });
+        }
         std::optional<XnuThreadId> frame_dependency_thread;
         const auto prefer_display_dependency = [&](Runtime& runtime,
                                                     bool follow_inflight) {
@@ -6127,6 +6254,7 @@ void EmulatorSession::run()
                     const auto& policy = *daemon.execution_policy;
                     if (daemon.exited || daemon.pid == 1 || &task == initial_runtime ||
                         daemon.pid == active_process || daemon.pid == foreground.process ||
+                        recent_apps.retains(daemon.pid, frame_now) ||
                         daemon.pid == input_receiver_process || &task == panel_owner || &task == urgent_runtime ||
                         task.kernel->system_ui_process() || policy.role() == DarwinProcessRole::FocalUi ||
                         policy.visible().value_or(false) ||
@@ -6396,15 +6524,23 @@ void EmulatorSession::run()
                     return 3;
                 if (input_receiver_process == pid || foreground.process == pid)
                     return 3;
+                const bool launch = native_a32 && peer.spawn_boost_until &&
+                    frame_now < *peer.spawn_boost_until && !peer.task_suspended;
+                if (launch &&
+                    std::ranges::any_of(native_launches, [pid](const NativeLaunch& item) {
+                        return item.pid == pid && item.destination;
+                    }))
+                    return 3;
                 const auto rank = live_rank ? static_peer_rank(peer) : peer.static_peer_rank;
                 if (rank >= 2)
                     return rank;
-                if ((ipc_dependency_thread && ipc_dependency_thread->process == pid) ||
+                if (launch || (ipc_dependency_thread && ipc_dependency_thread->process == pid) ||
                     task.execution_policy->importance()->boosted() ||
                     (!ipc_boosted_pids.empty() &&
                         std::ranges::find(ipc_boosted_pids, pid) != ipc_boosted_pids.end()))
                     return 2;
-                return rank || (peer.spawn_boost_until && dispatch_now < *peer.spawn_boost_until) ? 1U : 0U;
+                return rank || (!native_a32 && peer.spawn_boost_until &&
+                    dispatch_now < *peer.spawn_boost_until) ? 1U : 0U;
             };
             if (runnable_before && (native_a32 || lanes.available())) {
                 // Count runnable siblings of shared JIT workers in the rank
@@ -6432,16 +6568,22 @@ void EmulatorSession::run()
                     return 0;
                 };
                 const auto fast_available = native_a32 ? lanes.available_fast() : lanes.available();
-                // Holding a Silver slot cannot help a critical receiver.
+                const bool split_isolated = native_a32 && background_isolated && lanes.split_clusters();
+                // A split cluster already excludes background borrowers
+                // during interaction. Keep a specific receiver's reservation,
+                // but let other UI work use the last Gold lane if none is due.
                 const bool reserve = protect_native && execution_channel_count > 1 &&
-                    fast_available == lanes.available();
+                    fast_available == lanes.available() && (!split_isolated || reserved_thread);
                 admission = native_process_runtime.admit_async(scheduler, scheduler_handoff_thread,
                     guest_dispatch_policy, dispatch_observation, runtime_index, scheduled_batch,
                     lanes.available(), [&](const Runtime& vm) {
                         return lanes.eligible(vm) && !(native_a32 && vm.event_delivery_pending &&
                             (&vm == urgent_runtime || &vm == panel_owner));
                     }, peer_rank, nullptr, reserved_runtimes, native_a32, !lanes.outstanding(),
-                    max_peer_rank(), reserve, reserved_thread, fast_available);
+                    max_peer_rank(), reserve, reserved_thread, fast_available,
+                    split_isolated,
+                    protect_native || native_interaction || display_callback_work_active ||
+                        foreground.transitioning || launching_ui || !ipc_boosted_pids.empty());
             }
             if (native_event_yielded_thread && !scheduled_batch.empty() &&
                 (scheduled_batch.size() > 1 || scheduled_batch.front().thread != native_event_yielded_thread))
@@ -6843,7 +6985,8 @@ void EmulatorSession::run()
             const bool on_control = direct && i == 0;
             const bool background = native_a32 && native_process_runtime.background(i);
             auto& prepared = !async_execution ? prepared_slices.emplace_back()
-                : on_control ? lanes.ready.emplace_back() : lanes.stage(!native_a32 || background);
+                : on_control ? lanes.ready.emplace_back()
+                             : lanes.stage(native_a32 && !background, background_isolated);
             prepare_guest_slice(prepared, scheduled_value, selected_runtime, !on_control && background);
         }
 
@@ -7137,15 +7280,22 @@ void EmulatorSession::run()
                         CompatibilityKernel* kernel;
                         Cpu* cpu;
                         AsyncExecutionLanes* lanes;
-                    } direct_service { kernel, request.cpu, &lanes };
+                        std::optional<XnuThreadQosPolicy> qos;
+                        const std::atomic_bool& policy_changed;
+                    } direct_service { kernel, request.cpu, &lanes, std::nullopt, direct_policy_changed };
                     struct ClearService {
                         execution::KernelEntry& entry;
                         ~ClearService() { entry.service = {}; }
                     } clear_service { entry };
                     if (install_service) {
+                        direct_policy_thread = first.scheduled.thread;
+                        direct_policy_changed.store(false, std::memory_order_release);
+                        if (const auto* info = scheduler.find_info(direct_policy_thread))
+                            direct_service.qos = info->requested_qos;
                         entry.service = [&direct_service](std::uint32_t svc) {
-                            const auto& [owner, cpu, active_lanes] = direct_service;
-                            const bool handled = owner->try_thread_dispatch(*cpu, svc);
+                            const auto& [owner, cpu, active_lanes, qos, changed] = direct_service;
+                            const bool handled = owner->try_thread_dispatch(*cpu, svc,
+                                changed.load(std::memory_order_acquire) ? std::nullopt : qos);
                             if (handled) {
                                 active_lanes->recheck_direct_mappings();
                                 if (active_lanes->refill_due())
@@ -7296,6 +7446,12 @@ void EmulatorSession::run()
             cancel_idle_purge();
             dispatch_context_dirty = true;
             observed_display_submissions = display_submissions;
+            if (native_a32 && !native_launches.empty()) {
+                const auto owner = initial_runtime->kernel->display_content_owner_process_id();
+                if (auto* vm = runtime_index.find(owner))
+                    vm->spawn_boost_until.reset();
+                std::erase_if(native_launches, [owner](const auto& item) { return item.pid == owner; });
+            }
             last_display_submission = std::chrono::steady_clock::now();
             last_frame_dispatch = lane_policy.host_mapped ? last_display_submission : dispatch_clock();
             display_urgent_thread.reset();

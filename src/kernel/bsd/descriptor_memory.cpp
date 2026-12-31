@@ -68,6 +68,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
         switch (number) {
         case darwin::syscall::read:
         case darwin::syscall::read_vector:
+        case 197: // mmap checks the pinned vnode and replacement mode.
         case darwin::syscall::write:
         case 41: // dup
         case 42: // pipe

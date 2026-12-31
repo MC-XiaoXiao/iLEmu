@@ -2,9 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#include "../host/graphics/vulkan_program_transfer.hpp"
 #include "foundation/android_thread_affinity.hpp"
 #include "graphics/frame_work_counters.hpp"
 #include "gles_camera_scanout.hpp"
+#include "gles_shader_scan.hpp"
 #include "graphics/program_target_cache.hpp"
 #include "graphics/gles_prepared_textures.hpp"
 #include "graphics/gles_program_renderer.hpp"
@@ -229,7 +231,8 @@ namespace {
             Scheduling scheduling = { },
             std::shared_ptr<const GlesWorkCompletion> predecessor = { },
             bool* defer_wake = nullptr, Emergency emergency = Emergency::None,
-            Backend* error_owner = nullptr)
+            Backend* error_owner = nullptr,
+            std::span<const ProgramPublication> publications = {})
         {
             const bool flush = emergency == Emergency::Flush;
             const bool deferred_readback = emergency == Emergency::DeferredReadback;
@@ -270,18 +273,41 @@ namespace {
                 throw std::overflow_error { "GLES sequence space exhausted" };
             const auto sequence = next_sequence_;
             result->assign_sequence(sequence, weak_from_this());
+            // Share the FIFO ticket, but never a sibling's terminal status.
+            // The execute closure retains the batch through Work::run.
+            auto& writers = command.work.writers;
+            writers.reserve(publications.size());
+            for (const auto& item : publications) {
+                if (!item.lifetime)
+                    continue;
+                auto writer = std::make_unique<GlesWorkResult>();
+                writer->assign_sequence(sequence, weak_from_this());
+                writers.push_back({ item, std::move(writer) });
+            }
             std::shared_ptr<const GlesWorkCompletion> previous;
-            if (write_target &&
-                !write_target->begin_write(
-                    result->completion(), previous, predecessor))
-                return { };
+            std::size_t claimed = 0;
+            const auto rollback = [&] {
+                while (claimed) {
+                    auto& writer = writers[--claimed];
+                    writer.item.surface->abandon_write(writer.result->completion(), std::move(writer.prior));
+                }
+                if (write_target)
+                    write_target->abandon_write(result->completion(), std::move(previous));
+            };
+            if (write_target && !write_target->begin_write(result->completion(), previous, predecessor))
+                return {};
             command.sequence = sequence;
             try {
+                for (; claimed < writers.size(); ++claimed) {
+                    auto& writer = writers[claimed];
+                    if (!writer.item.surface->begin_write(writer.result->completion(), writer.prior)) {
+                        rollback();
+                        return {};
+                    }
+                }
                 commands_.push_back(std::move(command));
             } catch (...) {
-                if (write_target)
-                    write_target->abandon_write(
-                        result->completion(), std::move(previous));
+                rollback();
                 throw;
             }
             ++next_sequence_;
@@ -539,6 +565,12 @@ namespace {
             Backend* error_owner {}; // Retained by the draw/clear closure.
 
             Credits* discard_credit { };
+            struct PublicationWriter {
+                const ProgramPublication& item;
+                std::unique_ptr<GlesWorkResult> result;
+                std::shared_ptr<const GlesWorkCompletion> prior {};
+            };
+            std::vector<PublicationWriter> writers {};
 
             void run()
             {
@@ -564,6 +596,11 @@ namespace {
                     discard_credit->deferred_discard = false;
                 }
                 // Snapshot before the next FIFO command can overwrite it.
+                for (const auto& writer : writers) {
+                    const auto& item = writer.item;
+                    writer.result->publish(item.succeeded,
+                        item.succeeded ? item.surface->pixel_generation() : 0);
+                }
                 result->publish(success, success && result->frame.host_surface
                     ? result->frame.host_surface->pixel_generation() : 0);
             }
@@ -912,6 +949,10 @@ namespace {
 
 class GlesProgramWorker::PreparedDraw {
 public:
+    static ProgramPublications& pending_commits(GlesProgramWorker& worker);
+    static std::shared_ptr<GlesWorkResult> publish(GlesProgramWorker& worker,
+        std::shared_ptr<GlesRenderer> renderer, std::shared_ptr<ProgramPublications> batch,
+        std::size_t bytes);
     std::weak_ptr<Backend> backend;
     // The FIFO keeps an alias to the packet subobject. Admission metadata
     // stays producer-only even if the worker starts before submit returns.
@@ -945,8 +986,13 @@ namespace {
     std::shared_ptr<GlesProgramTarget> capture_shared_program_target(
         GlesPrivateTargetReuse* reuse, GlesRenderer& fixed_renderer,
         const std::shared_ptr<HostSurface>& surface, bool inverted, GlesRenderer::ProgramTargetLoad load,
-        bool fused = false)
+        ProgramSampleCache& samples, bool fused = false)
     {
+        // Texture capture precedes destination capture. Drop only the cache's
+        // immutable reference. Actual readers (including feedback aliases)
+        // and GPU submissions still pin the allocation in the Vulkan pool.
+        if (fixed_renderer.program_target_api() == GlesProgramTarget::Api::AndroidHardwareBuffer)
+            samples.erase(surface.get());
         if (reuse) {
             auto reused = reuse->reusable_private_target(fixed_renderer, *surface, inverted);
             if (!reused && fused && surface->descriptor().kind == PerfSurfaceKind::GlesRenderTarget)
@@ -1101,25 +1147,55 @@ namespace {
 bool GlesProgramDraw::overwrites_color(const DisplayFrame& frame,
     std::uint32_t mode, const GlesRasterState& raster) const
 {
-    const bool triangles = mode == gles_abi::triangles;
-    const bool strip = mode == gles_abi::triangle_strip;
-    if (!state || !state->interface_profile.unconditional_color_write ||
-        !frame.width || !frame.height ||
-        (!triangles && !strip && mode != gles_abi::triangle_fan) ||
-        instance_count != 1 || vertex_count != (triangles ? 6U : 4U) ||
-        (!indices.empty() && !indices_u32.empty()) || primary_slot ||
-        !color_outputs.empty() || depth_test || raster.depth.test ||
-        raster.stencil_test || raster.blend_enabled || raster.cull_enabled ||
-        raster.alpha_test.function != gles_abi::always || raster.viewport_x ||
-        raster.viewport_y || raster.viewport_width != frame.width ||
-        raster.viewport_height != frame.height ||
-        std::ranges::find(raster.color_mask, false) != raster.color_mask.end())
+    if (!frame.width || !frame.height || primary_slot || !color_outputs.empty() ||
+        !feedback_samples.empty() || std::ranges::find(raster.color_mask, false) != raster.color_mask.end())
         return false;
     const auto& box = raster.scissor_box;
     if (raster.scissor_enabled && (box[0] > 0 || box[1] > 0 ||
             std::int64_t { box[0] } + box[2] < frame.width ||
             std::int64_t { box[1] } + box[3] < frame.height))
         return false;
+    if (clear_argb)
+        return true; // glClear ignores viewport and fragment tests.
+    const bool triangles = mode == gles_abi::triangles;
+    const bool strip = mode == gles_abi::triangle_strip;
+    if (!state || state->interface_profile.framebuffer_fetch ||
+        (!triangles && !strip && mode != gles_abi::triangle_fan) ||
+        instance_count != 1 || vertex_count != (triangles ? 6U : 4U) ||
+        (!indices.empty() && !indices_u32.empty()) || depth_test || raster.depth.test ||
+        stencil_test || raster.stencil_test || raster.blend_enabled || raster.cull_enabled ||
+        raster.alpha_test.function != gles_abi::always || raster.viewport_x ||
+        raster.viewport_y || raster.viewport_width != frame.width ||
+        raster.viewport_height != frame.height)
+        return false;
+    if (!state->interface_profile.unconditional_color_write) {
+        // ES2 has two spellings for the sole output. Reuse the strict shader
+        // proof (including highp position, directives and discard exclusions)
+        // for filtered gl_FragColor expressions. Never infer coverage from
+        // a sampler name, filter profile or the texture's alpha.
+        constexpr std::string_view output = "gl_FragColor";
+        const auto& source = state->fragment_source;
+        const auto pos = source.find(output);
+        if (pos == source.npos || source.find(output, pos + output.size()) != source.npos ||
+            source.find("gl_FragData") != source.npos ||
+            source.size() + state->vertex_source.size() > shader::max_source_bytes)
+            return false;
+        // Repeated passes normally share a program. Key by exact sources
+        // so a relink or recycled guest name cannot inherit an old proof.
+        struct Proof {
+            std::string vertex, fragment;
+            bool writes {};
+        };
+        static thread_local Proof last;
+        if (last.fragment != source || last.vertex != state->vertex_source) {
+            auto normalized = source;
+            normalized.replace(pos, output.size(), "gl_FragData[0]");
+            const auto profile = shader::cached_profile(state->vertex_source, normalized);
+            last = { state->vertex_source, source, profile->unconditional_color_write };
+        }
+        if (!last.writes)
+            return false;
+    }
     const auto* uniform = state->uniform_at(state->draw_uniforms.vertex_matrix);
     if (!uniform || uniform->name != "vertex_matrix" || uniform->type != 0x8b5cU ||
         uniform->values.size() != 16 || !state->draw_attributes.position ||
@@ -1131,73 +1207,67 @@ bool GlesProgramDraw::overwrites_color(const DisplayFrame& frame,
         return std::isfinite(v) && std::fpclassify(v) != FP_SUBNORMAL;
     };
     const auto& m = uniform->values;
+    // Independent axes, optionally exchanged for a quarter-turn. Permit
+    // conventional identity/orthographic Z scales only for vertices at Z=0.
+    const bool exchanged = m[0] == 0 && m[5] == 0;
     for (unsigned i = 0; i < 16; ++i) {
+        const bool scale = exchanged ? i == 1 || i == 4 : i == 0 || i == 5;
         if (!supported(m[i]) ||
-            (i != 0 && i != 5 && i != 12 && i != 13 && m[i] != (i == 15 ? 1.F : 0.F)))
+            (!scale && i != 10 && i != 12 && i != 13 && m[i] != (i == 15 ? 1.F : 0.F)))
             return false;
     }
     const auto a = std::ranges::find(attributes, *state->draw_attributes.position,
         &Attribute::location);
     if (a == attributes.end() || a->size < 2 || a->size > 4 ||
-        a->type != gles_abi::float_type || a->integer || a->divisor)
+        a->type != gles_abi::float_type || a->integer || a->divisor ||
+        std::any_of(std::next(a), attributes.end(),
+            [&](const auto& other) { return other.location == a->location; }))
         return false;
     const auto width = a->size * sizeof(float);
     const auto stride = a->stride ? a->stride : width;
     const auto bytes = bytes_for(*a);
-    const bool indexed = !indices.empty() || !indices_u32.empty();
-    const auto points = indexed ? 4U : vertex_count;
     if (stride < width || bytes.size() < width ||
-        (bytes.size() - width) / stride < points - 1)
+        (!indices.empty() && indices.size() != vertex_count) ||
+        (!indices_u32.empty() && indices_u32.size() != vertex_count))
         return false;
 
+    // Test the actual two triangles, including reordered indices and
+    // duplicated seam vertices. An index pattern alone cannot prove coverage.
     using Order = std::array<unsigned, 6>;
-    Order order =
-        strip ? Order { 0, 1, 2, 2, 1, 3 } : Order { 0, 1, 2, 0, 2, 3 };
-    if (indexed) {
-        const auto valid = [&](const auto& elements) {
-            if (!triangles)
-                return std::ranges::equal(
-                    elements, std::array { 0U, 1U, 2U, 3U });
-            if (elements.size() != order.size())
-                return false;
-            std::ranges::copy(elements, order.begin());
-            return order == Order { 0, 1, 2, 2, 3, 0 } ||
-                   order == Order { 0, 1, 2, 1, 3, 2 } ||
-                   order == Order { 0, 1, 2, 0, 2, 3 } ||
-                   order == Order { 0, 1, 2, 3, 2, 1 };
-        };
-        if (!(indices.empty() ? valid(indices_u32) : valid(indices)))
+    const Order order = triangles ? Order { 0, 1, 2, 3, 4, 5 }
+        : strip ? Order { 0, 1, 2, 2, 1, 3 } : Order { 0, 1, 2, 0, 2, 3 };
+    std::array<std::array<float, 4>, 6> p {};
+    for (unsigned i = 0; i < vertex_count; ++i) {
+        const auto index = !indices.empty() ? indices[i] : !indices_u32.empty() ? indices_u32[i] : i;
+        if (index > (bytes.size() - width) / stride)
             return false;
-    } else if (triangles) {
-        order = { 0, 1, 2, 3, 4, 5 };
-    }
-
-    std::array<std::array<float, 4>, 6> p { };
-    for (unsigned i = 0; i < points; ++i) {
         p[i][3] = 1;
-        std::memcpy(p[i].data(), bytes.data() + i * stride, width);
-        if (p[i][3] != 1 || !std::ranges::all_of(p[i], supported))
+        std::memcpy(p[i].data(), bytes.data() + index * stride, width);
+        if (p[i][3] != 1 || (m[10] != 0 && p[i][2] != 0) || !std::ranges::all_of(p[i], supported))
             return false;
     }
     for (unsigned axis = 0; axis < 2; ++axis) {
-        const auto [lo, hi] = std::ranges::minmax(std::span { p }.first(points),
-            { }, [axis](const auto& v) { return v[axis]; });
-        const double scale = m[axis * 5], offset = m[12 + axis];
+        const auto input = exchanged ? 1U - axis : axis;
+        const auto [lo, hi] = std::ranges::minmax(std::span { p }.first(vertex_count),
+            { }, [input](const auto& v) { return v[input]; });
+        const double scale = m[input * 4 + axis], offset = m[12 + axis];
         const auto [a0, a1] =
-            std::minmax({ lo[axis] * scale, hi[axis] * scale });
-        // Highp multiply/add error including cancellation. Multiplying by
-        // +/-1 with zero translation is exact, even at large viewports.
+            std::minmax({ lo[input] * scale, hi[input] * scale });
+        // Unit scale without translation is exact. For bounded pixel-space
+        // projections budget highp rounding in the multiply and add. Keep
+        // the wider error bound for arbitrary scales and cancellation.
+        const double magnitude = std::max(std::abs(a0), std::abs(a1));
+        const bool orthographic = std::abs(offset) == 1 && magnitude <= 2.01 &&
+            (a0 == 0 || a1 == 0) && std::abs(scale) <= 2 &&
+            std::max(std::abs(lo[input]), std::abs(hi[input])) <= 16384;
         const double margin = std::abs(scale) == 1 && offset == 0
-                                  ? 0
-                                  : (1 + std::max(std::abs(a0), std::abs(a1)) +
-                                        std::abs(offset)) /
-                                        4096;
+            ? 0 : (1 + magnitude + std::abs(offset)) / (orthographic ? 32768 : 4096);
         const double inset = 0.25 / (axis ? frame.height : frame.width);
         if (margin >= 1 || a0 + offset + margin > -1 + inset ||
             a1 + offset - margin < 1 - inset)
             return false;
-        for (unsigned i = 0; i < points; ++i)
-            if (p[i][axis] != lo[axis] && p[i][axis] != hi[axis])
+        for (unsigned i = 0; i < vertex_count; ++i)
+            if (p[i][input] != lo[input] && p[i][input] != hi[input])
                 return false;
     }
     // Each triangle must contain three different corners, and their
@@ -1488,6 +1558,8 @@ struct GlesProgramWorker::State {
         GlesRenderTargetKey captured_target {};
     };
     std::deque<Pending> pending;
+    // Core-only. At most one readback batch can await a store commit.
+    ProgramPublications pending_commits;
     std::set<std::size_t> errors;
     std::map<std::size_t, std::uint64_t> epochs;
 
@@ -1970,7 +2042,7 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
                         backend->renderer->program_target_identity()) {
                     packet->shared_target = capture_shared_program_target(
                         reuse_private_target ? backend->reuse : nullptr, *renderer, surface,
-                        packet->raster.render_target_inverted_vertical, packet->load);
+                        packet->raster.render_target_inverted_vertical, packet->load, backend->samples);
                     return packet->shared_target != nullptr;
                 }
                 packet->target_capture.renderer = renderer;
@@ -2295,7 +2367,7 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw_impl(
                         packet->frame.pixels.clear();
                         packet->shared_target = capture_shared_program_target(
                             backend->reuse, *fixed, surface,
-                            packet->raster.render_target_inverted_vertical, packet->load, true);
+                            packet->raster.render_target_inverted_vertical, packet->load, backend->samples, true);
                         if (!packet->shared_target)
                             return false;
                     }
@@ -2333,11 +2405,12 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw_impl(
                     // guest retires while this command is queued or running.
                     static_cast<void>(target.lifetime);
                     if (target.capture_native) {
-                        backend->samples.erase(target.surface.get());
+                        if (target.renderer->program_target_api() != GlesProgramTarget::Api::AndroidHardwareBuffer)
+                            backend->samples.erase(target.surface.get());
                         try {
                             packet->shared_target = capture_shared_program_target(
                                 backend->reuse, *target.renderer, target.surface,
-                                packet->raster.render_target_inverted_vertical, packet->load);
+                                packet->raster.render_target_inverted_vertical, packet->load, backend->samples);
                         } catch (...) {
                             // No shader draw ran. The CPU path can still run.
                         }
@@ -2368,8 +2441,8 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw_impl(
                     drawn = renderer.draw_shared_target(input, packet->target,
                         packet->draw, packet->mode, packet->raster, packet->shared_target);
                     if (drawn) {
-                        // Capture and failed draws preserve aliases. Invalidate
-                        // sampled images only after a successful color write.
+                        // A split draw may have populated the sample cache
+                        // again between destination capture and this write.
                         if (packet->draw.clear_argb || (packet->draw.vertex_count &&
                                 packet->draw.instance_count && std::ranges::any_of(
                                     packet->raster.color_mask, [](bool enabled) { return enabled; })))
@@ -2534,6 +2607,38 @@ bool GlesProgramWorker::enqueue_discard(GlesRenderTargetKey key)
     }) != nullptr;
 }
 
+static bool publish_target(const std::shared_ptr<Backend>& backend,
+    const std::shared_ptr<GlesRenderer>& renderer, GlesRenderTargetKey target,
+    const std::shared_ptr<HostSurface>& surface, DisplayFrame& frame)
+{
+    auto entry = backend->resident_targets.extract(target);
+    if (entry.empty() || entry.mapped().failed || !backend->renderer->readback(frame, target)) {
+        backend->renderer->discard_target(target);
+        if (backend->camera_target == target)
+            backend->camera.reset();
+        return false;
+    }
+    auto& published = entry.mapped().shared_target;
+    auto camera = backend->camera_target == target ? std::move(backend->camera) : nullptr;
+    if (frame.host_surface) {
+        if (frame.host_surface != surface)
+            return false;
+        if (published &&
+            published->api() == GlesProgramTarget::Api::AndroidHardwareBuffer &&
+            published->surface() == surface) {
+            const auto gens = surface->generations();
+            backend->samples.put(std::move(published), gens.cpu, gens.gpu,
+                entry.mapped().inverted_vertical);
+        }
+        if (camera && backend->camera_target == target)
+            surface->set_camera_scanout(std::move(camera));
+        return true;
+    }
+    if (renderer)
+        renderer->invalidate(target);
+    return true;
+}
+
 std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_readback(
     GlesRenderTargetKey target, std::size_t bytes,
     std::shared_ptr<GlesRenderer> invalidate_renderer,
@@ -2548,33 +2653,59 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_readback(
             renderer = std::move(invalidate_renderer)](DisplayFrame& frame) {
             // Retain the core transport/native owner through GPU publication.
             static_cast<void>(target_lifetime);
-            auto entry = backend->resident_targets.extract(target);
-            if (entry.empty() || entry.mapped().failed || !backend->renderer->readback(frame, target)) {
-                backend->renderer->discard_target(target);
-                if (backend->camera_target == target)
-                    backend->camera.reset();
-                return false;
-            }
-            auto& published = entry.mapped().shared_target;
-            auto camera = backend->camera_target == target ? std::move(backend->camera) : nullptr;
-            if (frame.host_surface) {
-                if (frame.host_surface != surface)
-                    return false;
-                if (published &&
-                    published->api() == GlesProgramTarget::Api::AndroidHardwareBuffer &&
-                    published->surface() == surface) {
-                    const auto gens = surface->generations();
-                    backend->samples.put(std::move(published), gens.cpu, gens.gpu,
-                        entry.mapped().inverted_vertical);
-                }
-                if (camera && backend->camera_target == target)
-                    surface->set_camera_scanout(std::move(camera));
-                return true;
-            }
-            if (renderer)
-                renderer->invalidate(target);
-            return true;
+            return publish_target(backend, renderer, target, surface, frame);
         },
         0, shared ? surface : nullptr);
+}
+
+ProgramPublications& GlesProgramWorker::PreparedDraw::pending_commits(GlesProgramWorker& worker)
+{
+    return worker.state_->pending_commits;
+}
+
+ProgramPublications& pending_program_commits(GlesProgramWorker& worker)
+{
+    return GlesProgramWorker::PreparedDraw::pending_commits(worker);
+}
+
+std::shared_ptr<GlesWorkResult> GlesProgramWorker::PreparedDraw::publish(
+    GlesProgramWorker& worker, std::shared_ptr<GlesRenderer> renderer,
+    std::shared_ptr<ProgramPublications> batch, std::size_t bytes)
+{
+    return worker.state_->executor->submit_host(bytes,
+        [backend = worker.state_->backend, renderer = std::move(renderer), batch, bytes](DisplayFrame& output) {
+            bool success = true;
+            auto remaining = bytes / sizeof(std::uint32_t);
+            for (auto& item : *batch) {
+                try {
+                    item.succeeded = publish_target(backend, renderer, item.key, item.surface, item.frame);
+                } catch (...) {
+                    item.succeeded = false;
+                    // Every accepted entry must leave both residency tables,
+                    // even when a sibling fails publication.
+                    backend->resident_targets.erase(item.key);
+                    if (backend->camera_target == item.key)
+                        backend->camera.reset();
+                    try { backend->renderer->discard_target(item.key); } catch (...) { }
+                }
+                // These frames live outside Work::run's single-frame budget check.
+                if (item.frame.pixels.size() > remaining) {
+                    std::vector<std::uint32_t>().swap(item.frame.pixels);
+                    item.succeeded = false;
+                }
+                remaining -= item.frame.pixels.size();
+                success &= item.succeeded;
+            }
+            if (batch->size() == 1)
+                output.host_surface = batch->front().frame.host_surface;
+            return success;
+        }, 0, {}, {}, {}, nullptr, ProgramExecutor::Emergency::None, nullptr, *batch);
+}
+
+std::shared_ptr<GlesWorkResult> enqueue_program_publications(
+    GlesProgramWorker& worker, std::shared_ptr<GlesRenderer> renderer,
+    std::shared_ptr<ProgramPublications> batch, std::size_t bytes)
+{
+    return GlesProgramWorker::PreparedDraw::publish(worker, std::move(renderer), std::move(batch), bytes);
 }
 } // namespace ilemu

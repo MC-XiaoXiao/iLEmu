@@ -8,6 +8,7 @@
 #include "support.hpp"
 #include <boost/container/small_vector.hpp>
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -94,16 +95,63 @@ bool CompatibilityKernel::try_lane_kevent(Cpu& cpu, std::uint32_t number)
         changes.push_back(*change);
     }
     if (workqueue) {
-        // request_workqueue_kevents returns before probing or assigning a
-        // worker in these states. Socket watch refresh must be inert too.
-        if (!host_sockets_.empty() || !host_socket_watches_.empty() ||
-            (pthread_runtime_.workqueue_open() &&
-                (!workqueue_kevent_queued_ || !workqueue_kevent_processors_.empty())))
+        // These filters cannot change the recursive socket watch set. A
+        // stale stamp still needs the owner's subscription refresh.
+        if ((!host_sockets_.empty() || !host_socket_watches_.empty()) &&
+            (queue == kqueues_.end() || workqueue_socket_watch_stamp_ !=
+                std::pair { socket_watch_generation(), host_sockets_generation_ }))
             return false;
         for (const auto& change : changes)
             if (change.filter != filter_user && change.filter != filter_timer &&
                 change.filter != filter_mach_port && change.filter != filter_signal)
                 return false;
+        // A queued upcall without a servicer collects live levels itself.
+        // Otherwise certify a miss without advancing any producer watermark
+        // or consuming EV_CLEAR. Match request_workqueue_kevents' checks.
+        const bool assigned = !workqueue_kevent_processors_.empty();
+        if (pthread_runtime_.workqueue_open() && (!workqueue_kevent_queued_ || assigned)) {
+            const auto inert = [](const KeventValue& change) {
+                if (change.flags & event_enable)
+                    return false; // Can activate a deferred delete.
+                if (change.flags & (event_delete | event_disable))
+                    return true;
+                return change.filter == filter_user && !(change.flags & event_trigger) &&
+                    !(change.filter_flags & user_note_trigger);
+            };
+            if (!changes.empty() && (assigned || !(*flags & 2U) || !std::ranges::all_of(changes, inert)))
+                return false;
+            const auto negative_snapshot = [&] {
+                const auto& cached = workqueue_mach_poll_cache_;
+                if (workqueue_kevent_redrive_ || !cached || !cached->reusable || cached->busy_mach ||
+                    !cached->matches(queue->second, workqueue_observation_generation_))
+                    return false;
+                const bool indexed = poll_gate_.attached();
+                if (!cached->mach_only) {
+                    if (!indexed || assigned || (cached->host_probe != std::chrono::steady_clock::time_point::max() &&
+                            std::chrono::steady_clock::now() >= cached->host_probe))
+                        return false;
+                    if (const auto due = workqueue_kevent_deadline(); due && shared_state_->clock.now() >= *due)
+                        return false;
+                    if (cached->scoped_generation !=
+                            scoped_io_generation_locked(cached->interest) - local_io_event_generation_ ||
+                        shared_state_->io_object_generation->latest(cached->io_objects) > cached->object_generation)
+                        return false;
+                }
+                const auto& queues = shared_state_->mach_queue_generation;
+                return indexed ? !queues.dirty_since(workqueue_mach_subscription_, cached->generation)
+                               : !queues.changed_since(cached->generation, cached->dependencies,
+                                     workqueue_mach_indices_.size());
+            };
+            if (queue != kqueues_.end() && !queue->second.empty()) {
+                if (!negative_snapshot())
+                    return false;
+                if (changes.empty()) {
+                    workqueue_kevent_deferred_redrive_ = workqueue_kevent_queued_;
+                    bsd_success(cpu, 0);
+                    return true;
+                }
+            }
+        }
     }
     // Receipts end the call before collection. In-place or earlier copyout
     // cannot overwrite a change the serial loop has yet to read.
@@ -261,6 +309,13 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
+        // An admitted inert batch invalidates its old observation. Publish
+        // a fresh owner probe even if a later change returns an error. Never
+        // run a live scheduler pass or retry the batch after the first edit.
+        const bool defer_probe = lane_flags && workqueue_queue && registers[2] &&
+            pthread_runtime_.workqueue_open() && !workqueue_kevent_queued_;
+        if (defer_probe)
+            note_workqueue_kevent_transition();
         if (registers[2] != 0U)
             note_kevent_changes_locked();
         std::uint32_t receipts_written = 0;
@@ -297,8 +352,7 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
                 return;
             }
         }
-        if (workqueue_queue &&
-            !request_workqueue_kevents(&cpu)) {
+        if (workqueue_queue && !defer_probe && !request_workqueue_kevents(&cpu)) {
             bsd_error(cpu, darwin::error::no_memory);
             return;
         }
