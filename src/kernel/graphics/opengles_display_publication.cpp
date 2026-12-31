@@ -58,9 +58,9 @@ namespace {
                     const auto source_x = static_cast<std::uint32_t>(
                         static_cast<std::uint64_t>(x) * crop.width /
                         viewport.width);
-                    result.pixels[static_cast<std::size_t>(viewport.y + y) *
+                    result.pixels[(static_cast<std::size_t>(viewport.y) + y) *
                                       output.width +
-                                  viewport.x + x] =
+                                  static_cast<std::size_t>(viewport.x) + x] =
                         input.pixels[static_cast<std::size_t>(source_y) *
                                          input.width +
                                      source_x];

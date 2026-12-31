@@ -48,4 +48,8 @@ enum class GlesClientBitmapProfile {
     std::vector<std::uint32_t>& result,
     std::optional<std::uint32_t> producer_row_bytes = std::nullopt);
 
+[[nodiscard]] std::optional<std::vector<std::uint32_t>> unpack_gles_pvrtc(
+    AddressSpace64&, std::uint32_t width, std::uint32_t height, std::uint32_t format,
+    std::uint32_t size, std::uint64_t address);
+
 } // namespace ilemu

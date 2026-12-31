@@ -60,9 +60,11 @@ namespace {
         using namespace gles_abi;
         if (type == unsigned_byte) {
             switch (format) {
+            case 0x1903: // GL_RED_EXT
             case alpha:
             case luminance:
                 return PixelLayout { 1 };
+            case 0x8227: // GL_RG_EXT
             case luminance_alpha:
                 return PixelLayout { 2 };
             case rgb:
@@ -361,6 +363,14 @@ namespace {
                 };
                 using namespace gles_abi;
                 switch (format) {
+                case 0x1903:
+                    decode(1, [](auto p) { return 0xff000000U | (unsigned(p[0]) << 16); });
+                    continue;
+                case 0x8227:
+                    decode(2, [](auto p) {
+                        return 0xff000000U | (unsigned(p[0]) << 16) | (unsigned(p[1]) << 8);
+                    });
+                    continue;
                 case bgra_apple:
                     decode(4, [](auto p) {
                         return (unsigned(p[3]) << 24) | (unsigned(p[2]) << 16) | (unsigned(p[1]) << 8) | p[0];
@@ -512,9 +522,10 @@ namespace {
         return value != 0 && (value & (value - 1U)) == 0;
     }
 
-    std::optional<std::vector<std::uint32_t>> decode_pvrtc(AddressSpace& memory,
+    template<class Memory, class Address>
+    std::optional<std::vector<std::uint32_t>> decode_pvrtc(Memory& memory,
         std::uint32_t width, std::uint32_t height, std::uint32_t format,
-        std::uint32_t image_size, std::uint32_t pixels,
+        std::uint32_t image_size, Address pixels,
         const GlesResourceStore::Buffer* unpack_buffer)
     {
         const auto two_bpp = format == compressed_rgb_pvrtc_2bpp ||
@@ -551,8 +562,13 @@ namespace {
         }
         if ((!pixels && !unpack_buffer) || compressed_bytes == 0)
             return std::nullopt;
-        const auto source = pixel_bytes(memory, unpack_buffer,
-            pixels, static_cast<std::size_t>(compressed_bytes));
+        std::optional<std::vector<std::byte>> source;
+        if constexpr (std::is_same_v<Memory, AddressSpace64>) {
+            if (compressed_bytes != image_size || !memory.copy_out(pixels, source.emplace(image_size)))
+                return std::nullopt;
+        } else {
+            source = pixel_bytes(memory, unpack_buffer, pixels, static_cast<std::size_t>(compressed_bytes));
+        }
         if (!source)
             return std::nullopt;
 
@@ -859,6 +875,92 @@ namespace {
 
 } // namespace
 
+std::optional<std::vector<std::uint32_t>> unpack_gles_pvrtc(AddressSpace64& memory,
+    std::uint32_t width, std::uint32_t height, std::uint32_t format,
+    std::uint32_t size, std::uint64_t address)
+{
+    return decode_pvrtc(memory, width, height, format, size, address, nullptr);
+}
+
+std::uint32_t generate_texture_mipmaps(
+    GlesResourceStore& resources, std::uint32_t name, bool cube,
+    std::optional<std::uint32_t> uploaded_level)
+try {
+    auto* texture = resources.texture(name);
+    if (!texture)
+        return gles_abi::invalid_operation;
+    const auto first = uploaded_level.value_or(0U);
+    if (uploaded_level && !texture->generate_mipmap)
+        return gles_abi::no_error;
+    if (!texture->levels.contains(first))
+        return gles_abi::invalid_operation;
+    const auto& base = texture->levels.at(first);
+    if (uploaded_level && (!base.width || !base.height))
+        return gles_abi::no_error;
+    if (!uploaded_level && (!std::has_single_bit(base.width) ||
+            !std::has_single_bit(base.height) ||
+            std::ranges::find(gles_abi::compressed_formats, base.internal_format) !=
+                gles_abi::compressed_formats.end() ||
+            (cube && base.width != base.height)))
+        return gles_abi::invalid_operation;
+    const auto faces = cube ? 6U : 1U;
+    for (auto face = 0U; face < faces; ++face) {
+        const auto it = texture->levels.find(first + face * gles_abi::cube_face_stride);
+        if (it == texture->levels.end() || it->second.width != base.width ||
+            it->second.height != base.height ||
+            it->second.internal_format != base.internal_format ||
+            it->second.pixels().size() !=
+                static_cast<std::size_t>(base.width) * base.height)
+            return gles_abi::invalid_operation;
+    }
+    // Average 2x2 footprints, including the last texel when an odd
+    // dimension would otherwise leave an unpaired row or column.
+    for (auto face = 0U; face < faces; ++face) {
+        auto level = first + face * gles_abi::cube_face_stride;
+        auto* source = &texture->levels.at(level);
+        while (source->width > 1U || source->height > 1U) {
+            if (texture->immutable_format &&
+                level % gles_abi::cube_face_stride + 1 >=
+                    texture->immutable_levels)
+                break;
+            const auto w = std::max(1U, source->width / 2U);
+            const auto h = std::max(1U, source->height / 2U);
+            const auto error = resources.allocate_texture_2d(
+                name, ++level, base.internal_format, w, h);
+            if (error != gles_abi::no_error)
+                return error;
+            auto& next = texture->levels.at(level);
+            next.pixel_type = base.pixel_type;
+            auto& output = next.writable_pixels();
+            const auto input = source->pixels();
+            for (auto y = 0U; y < h; ++y) {
+                const auto top = y * 2U;
+                const auto bottom = y + 1 == h ? source->height : top + 2U;
+                for (auto x = 0U; x < w; ++x) {
+                    const auto left = x * 2U;
+                    const auto right = x + 1 == w ? source->width : left + 2U;
+                    const auto count = (right - left) * (bottom - top);
+                    std::array<std::uint32_t, 4> sums { };
+                    for (auto row = top; row < bottom; ++row) {
+                        for (auto col = left; col < right; ++col) {
+                            const auto pixel = input[row * source->width + col];
+                            for (auto c = 0U; c < 4U; ++c)
+                                sums[c] += (pixel >> (8U * c)) & 255U;
+                        }
+                    }
+                    for (auto c = 0U; c < 4U; ++c)
+                        output[y * w + x] |=
+                            ((sums[c] + count / 2U) / count) << (8U * c);
+                }
+            }
+            source = &next;
+        }
+    }
+    return gles_abi::no_error;
+} catch (const std::bad_alloc&) {
+    return gles_abi::out_of_memory;
+}
+
 std::uint32_t unpack_gles_texture_2d(AddressSpace64& memory,
     std::uint32_t width, std::uint32_t height, std::uint32_t internal_format,
     std::uint32_t format, std::uint32_t type, std::uint64_t pixels,
@@ -869,19 +971,17 @@ std::uint32_t unpack_gles_texture_2d(AddressSpace64& memory,
     using namespace gles_abi;
     const auto base_format = [](std::uint32_t value) {
         return value == alpha || value == luminance || value == luminance_alpha ||
-            value == rgb || value == rgba;
+            value == rgb || value == rgba || value == bgra_apple || value == 0x1903 || value == 0x8227;
     };
-    if ((format != bgra_apple && !base_format(format)) ||
-        (type != unsigned_byte && type != unsigned_short_5_6_5 &&
-            type != unsigned_short_4_4_4_4 && type != unsigned_short_5_5_5_1) ||
-        internal_format == bgra_apple)
+    if (!base_format(format) || (type != unsigned_byte && type != unsigned_short_5_6_5 &&
+            type != unsigned_short_4_4_4_4 && type != unsigned_short_5_5_5_1))
         return invalid_enum;
     if (!base_format(internal_format) || width > maximum_texture_dimension ||
         height > maximum_texture_dimension ||
         std::uint64_t { width } * height * sizeof(std::uint32_t) > maximum_resource_bytes)
         return invalid_value;
     // APPLE_texture_format_BGRA8888 accepts BGRA bytes for RGBA storage.
-    if (internal_format != (format == bgra_apple ? rgba : format) ||
+    if ((internal_format == bgra_apple ? rgba : internal_format) != (format == bgra_apple ? rgba : format) ||
         !pixel_layout(format, type))
         return invalid_operation;
     auto decoded = decode_image(memory, width, height, format, type, pixels,
