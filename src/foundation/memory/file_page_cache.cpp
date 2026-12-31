@@ -195,8 +195,8 @@ namespace {
         return false;
     }
 
-    void reclaim_shared_immutable_files(const std::filesystem::path& root,
-        const std::filesystem::path& preserve_path = { })
+    void reclaim_shared_immutable_files(const std::filesystem::path& incoming_path,
+        std::uint64_t incoming_size)
     {
         struct Candidate {
             std::filesystem::path path;
@@ -204,13 +204,13 @@ namespace {
             std::filesystem::file_time_type modified { };
         };
         std::vector<Candidate> candidates;
-        std::uint64_t total_bytes { };
+        std::uint64_t total_bytes = incoming_size;
         std::error_code error;
         for (const auto& entry :
-            std::filesystem::directory_iterator(root, error)) {
+            std::filesystem::directory_iterator(incoming_path.parent_path(), error)) {
             if (error)
                 return;
-            if (entry.path().extension() != ".bin")
+            if (entry.path().extension() != ".bin" || entry.path() == incoming_path)
                 continue;
             const auto size = entry.file_size(error);
             if (error) {
@@ -234,8 +234,7 @@ namespace {
         for (const auto& candidate : candidates) {
             if (total_bytes <= shared_immutable_file_budget_bytes)
                 break;
-            if (candidate.path == preserve_path ||
-                has_live_shared_file_lease(candidate.path)) {
+            if (has_live_shared_file_lease(candidate.path)) {
                 continue;
             }
             if (std::filesystem::remove(candidate.path, error)) {
@@ -329,6 +328,9 @@ namespace {
         if (error || ::chmod(root.c_str(), 0700) != 0)
             return false;
 
+        // Make room before copying. A large dyld cache can hit the host quota
+        // before publication if eviction waits until the copy is complete.
+        reclaim_shared_immutable_files(backing_path, generation.file_size);
         auto temporary = backing_path.string() + ".tmp-XXXXXX";
         const int fd = ::mkostemp(temporary.data(), O_CLOEXEC);
         if (fd < 0)
@@ -967,8 +969,6 @@ std::shared_ptr<const ImmutableFileView> ImmutableFileView::open_impl(
     static_cast<void>(::close(lease_descriptor));
     lease_path = candidate_lease;
     ::close(descriptor);
-    if (creating)
-        reclaim_shared_immutable_files(backing_path.parent_path(), backing_path);
     auto view = std::shared_ptr<const ImmutableFileView> { new ImmutableFileView(
         backing_stat.st_dev, backing_stat.st_ino, mapping, byte_size, backing_path,
         std::move(lease_path), generated.empty() ? generation : generation_from_stat(backing_stat),
