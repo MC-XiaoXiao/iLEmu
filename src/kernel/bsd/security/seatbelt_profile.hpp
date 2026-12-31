@@ -36,7 +36,7 @@ struct Request {
 class SeatbeltProfile {
 public:
     // Decode an individual policy with the operation table for its ABI.
-    [[nodiscard]] static std::shared_ptr<const SeatbeltProfile> decode_ios7(
+    [[nodiscard]] static std::shared_ptr<const SeatbeltProfile> decode_individual(
         std::span<const std::byte> bytes, std::span<const std::string_view> operations);
 
     [[nodiscard]] Decision decide(const Request& request) const;

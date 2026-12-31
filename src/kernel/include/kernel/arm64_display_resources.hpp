@@ -75,6 +75,11 @@ public:
         DeferredSurface();
         // GPU publications and native IOSurfaceGetSeed observe the same word.
         std::atomic<std::uint32_t>& seed;
+        // A page observer can publish the finished frame and retire its GL
+        // producer before SwapEnd. Keep the fence with the allocation. The
+        // sentinel must be distinct from every guest seed (including zero).
+        static constexpr std::uint64_t unpublished = 1ULL << 32;
+        std::atomic<std::uint64_t> published_seed { unpublished };
         // A prediction only. Never changes access rights or pixel validity.
         std::atomic<bool> cpu_consumer {};
         bool scanout {};
@@ -210,6 +215,9 @@ private:
         Client client, std::span<const std::byte> input);
     kernel_iokit::display::MethodResult wrap_client_image(AddressSpace64& memory,
         Client client, std::span<const std::byte> input);
+    kernel_iokit::display::MethodResult wrap_client_pages(AddressSpace64& memory,
+        Client client, std::uint64_t address, SurfaceStore::Backing backing,
+        std::vector<std::byte> values = {});
     kernel_iokit::display::MethodResult lookup_surface(AddressSpace64& memory,
         Client client, std::uint32_t id, bool transferred = false);
     std::uint32_t change_surface_use(Client client, std::uint32_t id, bool increment);

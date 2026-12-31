@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "foundation/darwin_version.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -17,7 +19,7 @@ struct GuestVerifiedCodeFile;
 
 class Arm64SharedRegion {
 public:
-    explicit Arm64SharedRegion(AddressSpace64& memory) : memory_(memory) {}
+    explicit Arm64SharedRegion(AddressSpace64& memory, DarwinVersion version = {});
     void reset();
     void inherit_from(const Arm64SharedRegion& parent);
     [[nodiscard]] int check(std::uint64_t destination) const;
@@ -29,6 +31,7 @@ public:
 
 private:
     AddressSpace64& memory_;
+    const std::uint64_t region_end_;
     mutable std::mutex mutex_;
     std::uint64_t start_ { };
     std::uint32_t slide_ { };

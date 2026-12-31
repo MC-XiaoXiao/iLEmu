@@ -24,7 +24,8 @@ class AddressSpace64 {
 public:
     static constexpr std::uint64_t page_size = guest_memory_page_size;
     static constexpr std::uint64_t user_page_size = 0x4000;
-    static constexpr std::uint64_t user_address_end = 0x1'a000'0000;
+    static constexpr std::uint64_t shared_region_base = 0x1'8000'0000;
+    static constexpr std::uint64_t user_address_end = 0x1'c000'0000;
     using MappingRegion = VmMap64::MappingRegion;
     struct ImmutableCodeRegion {
         std::uint64_t start, end, file_offset;

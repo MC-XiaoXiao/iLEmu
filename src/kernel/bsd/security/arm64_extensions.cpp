@@ -37,6 +37,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sandbox_extension(
     SeatbeltLabel label;
     sandbox::AuditToken issuer;
     std::uint64_t incarnation;
+    // The rootfs-only provider has no label to authenticate the issuer.
+    // Keep the signed platform identity requirement for TCC file grants.
+    const bool compatibility = operation == sandbox::issue_extension_operation &&
+        sandbox::use_compatibility_provider(shared_state_->darwin_version, rootfs_);
+    constexpr std::string_view tcc_identity = "com.apple.tccd";
+    const auto authorized = [&](const KernelSharedState::ProcessRecord& process) {
+        if (label)
+            return signed_policy_issuer(*shared_state_, process, *label);
+        constexpr std::uint32_t cs_valid = 1U;
+        return compatibility && shared_state_->platform_trust_cache &&
+            (process.code_signing_flags & cs_valid) && process.code_signing_identity == tcc_identity;
+    };
     bool signed_issuer;
     {
         const std::lock_guard lock { shared_state_->mach_mutex };
@@ -49,7 +61,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sandbox_extension(
         issuer = process->second.audit_token(pid());
         incarnation = process->second.incarnation;
         signed_issuer = operation == sandbox::issue_extension_operation &&
-            label && signed_policy_issuer(*shared_state_, process->second, *label);
+            authorized(process->second);
     }
 
     // Darwin 13 release does no work for a credential without a sandbox label.
@@ -112,7 +124,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sandbox_extension(
             if (relative.empty() || *relative.begin() == "..")
                 return ReturnValue::failure(error::permission_denied);
             canonical = ("/" / relative).lexically_normal().generic_string();
-            if (label->decide({ .operation = "file-issue-extension",
+            if (label && label->decide({ .operation = "file-issue-extension",
                     .guest_path = canonical,
                     .file_mode = static_cast<std::uint16_t>(metadata->mode & 07777U),
                     .extension_class = *extension_class }) != sandbox::Decision::Allow)
@@ -120,7 +132,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sandbox_extension(
             claims = {
                 .issuer = issuer,
                 .issuer_incarnation = incarnation,
-                .issuer_signing_identifier = label->firmware_signing_identifier(),
+                .issuer_signing_identifier = label ? label->firmware_signing_identifier() : tcc_identity,
                 .extension_class = *extension_class,
                 .guest_path = canonical,
                 .mount_device = 0,
@@ -143,7 +155,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sandbox_extension(
             process->second.audit_token(pid()) != issuer)
             return ReturnValue::failure(error::no_such_process);
         if (process->second.seatbelt_profile != label ||
-            !signed_policy_issuer(*shared_state_, process->second, *label))
+            !authorized(process->second))
             return ReturnValue::failure(error::operation_not_permitted);
         auto& extensions = shared_state_->sandbox_extensions;
         if (!extensions)

@@ -769,8 +769,14 @@ void Arm64DarwinKernel::update_process_image(const Arm64ProcessRequest& request)
 
     auto& record = shared_state_->processes.at(process_->pid);
     if (request.start_suspended) {
-        ++record.task_user_stop_count;
-        ++record.task_legacy_stop_count;
+        // Darwin 15 kern_exec starts the image in SSTOP. SIGCONT releases
+        // this internal hold independently of any user task_suspend rights.
+        if (shared_state_->darwin_version >= DarwinGeneration::Ios9) {
+            record.signal_stopped = true;
+        } else {
+            ++record.task_user_stop_count;
+            ++record.task_legacy_stop_count;
+        }
     }
     record.command =
         std::filesystem::path(request.image.path).filename().string();

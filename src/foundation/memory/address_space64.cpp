@@ -25,9 +25,9 @@ namespace {
     constexpr auto page_size = AddressSpace64::page_size;
     constexpr auto page_mask = page_size - 1;
     constexpr auto address_limit = std::numeric_limits<std::uint64_t>::max();
-    // N51's 64-bit task maps end at 0x1a0000000. Start above the usual
-    // Mach-O __PAGEZERO and keep dyld's images representable in libobjc's
-    // compact isa pointer. Fixed system mappings include the high commpage.
+    // Start above the usual Mach-O __PAGEZERO and keep dyld's images
+    // representable in libobjc's compact isa pointer. Fixed system mappings
+    // include the high commpage.
     constexpr std::uint64_t allocation_base = 0x1'0000'0000;
     constexpr auto all_permissions = MemoryPermission::Read |
                                      MemoryPermission::Write |
@@ -460,8 +460,10 @@ std::optional<std::uint64_t> AddressSpace64::find_free_range_locked(
     std::uint64_t size, std::uint64_t hint, std::uint64_t alignment) const
 {
     auto candidate = round_up(hint == 0 ? allocation_base : hint, alignment);
-    while (candidate && *candidate < user_address_end &&
-           size <= user_address_end - *candidate) {
+    // Leave the entire dyld window free, including gaps between segments
+    // and addresses reserved for a cache that has not been mapped yet.
+    while (candidate && *candidate < shared_region_base &&
+           size <= shared_region_base - *candidate) {
         const auto region = mappings_->map.region_at_or_after(*candidate);
         if (!region || region->address >= *candidate + size)
             return candidate;

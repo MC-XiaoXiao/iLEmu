@@ -5,10 +5,8 @@
 #include "foundation/macho.hpp"
 #include "kernel/graphics_services_input_abi.hpp"
 
-#include <codecvt>
+#include <bit>
 #include <cstdint>
-#include <locale>
-#include <stdexcept>
 
 namespace ilemu {
 std::optional<std::vector<GraphicsServicesKeyboard::Payload>>
@@ -20,25 +18,34 @@ GraphicsServicesKeyboard::encode(
     if (profile == KeyboardWireProfile::Unavailable || utf8.empty() ||
         utf8.size() > 64U * 1024U)
         return std::nullopt;
-    std::u16string text;
-    try {
-        std::wstring_convert<std::codecvt_utf8_utf16<char16_t>, char16_t>
-            converter;
-        text = converter.from_bytes(utf8.data(), utf8.data() + utf8.size());
-        if (converter.converted() != utf8.size())
-            return std::nullopt;
-    } catch (const std::range_error&) {
-        return std::nullopt;
-    }
     std::vector<Payload> result;
-    for (std::size_t offset = 0; offset < text.size();) {
-        const auto first = text[offset];
-        const auto count = first >= 0xd800 && first <= 0xdbff ? 2U : 1U;
-        if ((count == 2U &&
-                (offset + 1U >= text.size() || text[offset + 1U] < 0xdc00 ||
-                    text[offset + 1U] > 0xdfff)) ||
-            (first >= 0xdc00 && first <= 0xdfff) || first == 0)
+    while (!utf8.empty()) {
+        const auto first = static_cast<unsigned char>(utf8.front());
+        const auto width = std::countl_one(first);
+        if (width == 1 || width > 4 || static_cast<std::size_t>(width) > utf8.size())
             return std::nullopt;
+        std::uint32_t scalar = first & (0x7fU >> width);
+        for (int i = 1; i < width; ++i) {
+            const auto next = static_cast<unsigned char>(utf8[static_cast<std::size_t>(i)]);
+            if ((next & 0xc0U) != 0x80U)
+                return std::nullopt;
+            scalar = (scalar << 6) | (next & 0x3fU);
+        }
+        utf8.remove_prefix(width ? static_cast<std::size_t>(width) : 1U);
+        // Reject NUL, overlong encodings and non-scalar values before
+        // constructing a surrogate pair for the two-unit wire profiles.
+        constexpr std::uint32_t minimum[] { 1, 0, 0x80, 0x800, 0x10000 };
+        if (scalar < minimum[width] || scalar > 0x10ffff ||
+            (scalar >= 0xd800 && scalar <= 0xdfff))
+            return std::nullopt;
+        std::uint16_t text[2] { static_cast<std::uint16_t>(scalar), 0 };
+        std::uint16_t count = 1;
+        if (scalar >= 0x10000) {
+            scalar -= 0x10000;
+            text[0] = static_cast<std::uint16_t>(0xd800U + (scalar >> 10));
+            text[1] = static_cast<std::uint16_t>(0xdc00U + (scalar & 0x3ffU));
+            count = 2;
+        }
         const auto flags_at_158 =
             profile == KeyboardWireProfile::Utf16ExtendedFlagsAt158;
         const auto extended = flags_at_158 ||
@@ -52,24 +59,22 @@ GraphicsServicesKeyboard::encode(
             // Scalar key records carry one UTF16 unit per event. Keep a
             // surrogate pair adjacent; firmware owns decoding/editing.
             for (std::size_t i = 0; i < count; ++i) {
-                half(0U, text[offset + i]);
-                half(2U, text[offset + i]);
-                half(4U, text[offset + i]);
+                half(0U, text[i]);
+                half(2U, text[i]);
+                half(4U, text[i]);
                 result.push_back(info);
             }
-            offset += count;
             continue;
         }
         half(8U, count);
         half(58U, count);
         for (std::size_t i = 0; i < count; ++i) {
-            half(10U + i * 2U, text[offset + i]);
-            half(60U + i * 2U, text[offset + i]);
+            half(10U + i * 2U, text[i]);
+            half(60U + i * 2U, text[i]);
         }
         // The host has already committed its IME composition.
         half(flags_at_158 ? 158U : 154U, 4U);
         result.push_back(std::move(info));
-        offset += count;
     }
     return result;
 }

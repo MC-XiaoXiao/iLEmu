@@ -193,20 +193,22 @@ bool Arm64HostGles::install(AddressSpace64& memory, const Functions& functions,
     if (!functions.host || functions.host->slots.size() != fixed_gl_count)
         return false;
     const auto& host = *functions.host;
-    const std::array addresses { host.choose_pixel_format, host.destroy_pixel_format,
+    const std::array native_entries { host.choose_pixel_format, host.destroy_pixel_format,
         host.create_context, functions.create_context_with_shared,
         functions.destroy_context, functions.get_integer, functions.set_integer,
         host.create_shared, host.retain_shared, host.release_shared,
-        host.bind_view, host.present_view };
+        host.bind_view, host.present_view, host.get_version };
+    const auto addresses = std::span { native_entries }.first(
+        native_entries.size() - (host.get_version ? 0U : 1U));
     if (!host.surface_id || host.surface_id > UINT64_MAX - slide ||
         !memory.read32(host.surface_id + slide, MemoryPermission::Execute))
         return false;
     surface_id_ = host.surface_id + slide;
     std::array<std::uint32_t, entry_count> originals;
     for (std::size_t i = 0; i < addresses.size(); ++i) {
+        const auto previous = addresses.first(i);
         if (!addresses[i] || addresses[i] > UINT64_MAX - slide ||
-            std::find(addresses.begin(), addresses.begin() + i, addresses[i]) !=
-                addresses.begin() + i)
+            std::ranges::find(previous, addresses[i]) != previous.end())
             return false;
         const auto value = memory.read32(addresses[i] + slide, MemoryPermission::Execute);
         if (!value || *value == trap)
@@ -262,13 +264,13 @@ bool Arm64HostGles::install(AddressSpace64& memory, const Functions& functions,
     for (std::size_t i = 0; i < addresses.size(); ++i)
         entries_[i] = addresses[i] + slide;
     if (cpu) {
-        if (!install_gles_overrides(*cpu, entries_, trap)) {
+        if (!install_gles_overrides(*cpu, std::span { entries_ }.first(addresses.size()), trap)) {
             static_cast<void>(memory.unmap(*page, AddressSpace64::user_page_size));
             return false;
         }
     } else {
         // Standalone users without an instruction-fetch interface.
-        for (std::size_t i = 0; i < entries_.size(); ++i) {
+        for (std::size_t i = 0; i < addresses.size(); ++i) {
             if (!memory.copy_in(entries_[i], std::as_bytes(std::span { &trap, 1 }))) {
                 for (std::size_t previous = 0; previous < i; ++previous)
                     static_cast<void>(memory.copy_in(entries_[previous],
@@ -307,7 +309,8 @@ std::shared_ptr<Arm64HostGles> Arm64HostGles::fork_without_contexts(Cpu64* cpu) 
     child->surface_id_ = surface_id_;
     child->string_addresses_ = string_addresses_;
     child->output_ = output_;
-    if (cpu && gateway_ && !install_gles_overrides(*cpu, entries_, trap))
+    const auto installed = std::span { entries_ }.first(entries_.size() - (entries_.back() ? 0U : 1U));
+    if (cpu && gateway_ && !install_gles_overrides(*cpu, installed, trap))
         return {};
     return child;
 }
@@ -315,8 +318,10 @@ std::shared_ptr<Arm64HostGles> Arm64HostGles::fork_without_contexts(Cpu64* cpu) 
 void Arm64HostGles::remove_overrides(Cpu64& cpu) const
 {
     if (gateway_) {
-        for (const auto entry : entries_)
-            cpu.remove_instruction_fetch_override(entry);
+        for (const auto entry : entries_) {
+            if (entry)
+                cpu.remove_instruction_fetch_override(entry);
+        }
     }
 }
 
@@ -333,7 +338,7 @@ Arm64PerfDetail::Gl& Arm64HostGles::perf_gl(std::size_t operation)
         constexpr std::array<std::string_view, entry_count> native {
             "ChoosePixelFormat", "DestroyPixelFormat", "CreateContext", "CreateContextWithShared",
             "DestroyContext", "GetInteger", "SetInteger", "CreateShared", "RetainShared", "ReleaseShared",
-            "BindViewES", "PresentViewES"
+            "BindViewES", "PresentViewES", "GetVersion"
         };
         std::ranges::copy(native, out);
         return result;
@@ -714,7 +719,7 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
         }
         return true;
     }
-    const auto entry = std::ranges::find(entries_, pc);
+    const auto entry = pc == 0 ? entries_.end() : std::ranges::find(entries_, pc);
     const auto in_table = pc >= gateway_ && pc < gateway_ + table_length * 4U &&
                           (pc - gateway_) % 4U == 0;
     if (entry == entries_.end() && !in_table)
@@ -1074,6 +1079,15 @@ std::uint64_t Arm64HostGles::native(AddressSpace64& memory, Arm64State& cpu,
 {
     const auto& x = cpu.x;
     switch (entry) {
+    case Entry::GetVersion:
+        // GLEngine normally probes the native graphics driver here. The
+        // host GLI provider implements its own contexts and dispatch tables.
+        // GLI major, minor and interface revision are independent of
+        // the GLES client API selected at context creation.
+        if (!x[0] || !x[1] || !x[2])
+            return 0;
+        return memory.write32(x[0], 2) && memory.write32(x[1], 3) &&
+            memory.write32(x[2], 0x20000);
     case Entry::Choose:
         return choose_pixel_format(memory, x[0], x[1], pid);
     case Entry::DestroyFormat:

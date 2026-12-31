@@ -138,7 +138,7 @@ namespace {
     {
         constexpr std::size_t width = sizeof(std::uint64_t);
         for (const auto& segment : daemon.segments()) {
-            if (segment.name != "__DATA")
+            if (segment.name != "__DATA" && segment.name != "__DATA_CONST")
                 continue;
             for (const auto& section : segment.sections) {
                 if (section.name != "__const")
@@ -211,6 +211,55 @@ namespace {
         names[106] = "system-socket";
         return names;
     }();
+
+    // Darwin 15 libsandbox emits the same six-byte individual header and
+    // eight-byte nodes, but has 119 operation roots. The indices are from
+    // its operation table, independent of the order of named profiles.
+    constexpr auto darwin15_operations = [] {
+        std::array<std::string_view, 119> names {};
+        names[0] = "default";
+        names[9] = "file-ioctl";
+        names[10] = "file-issue-extension";
+        names[11] = "file-map-executable";
+        names[15] = "file-read-data";
+        names[16] = "file-read-metadata";
+        names[17] = "file-read-xattr";
+        names[22] = "file-write-create";
+        names[23] = "file-write-data";
+        names[24] = "file-write-flags";
+        names[25] = "file-write-mode";
+        names[26] = "file-write-owner";
+        names[27] = "file-write-setugid";
+        names[28] = "file-write-times";
+        names[29] = "file-write-unlink";
+        names[30] = "file-write-xattr";
+        names[38] = "iokit-open";
+        names[40] = "iokit-get-properties";
+        names[47] = "ipc-posix-shm-read-data";
+        names[48] = "ipc-posix-shm-read-metadata";
+        names[50] = "ipc-posix-shm-write-create";
+        names[51] = "ipc-posix-shm-write-data";
+        names[52] = "ipc-posix-shm-write-unlink";
+        names[57] = "job-creation";
+        names[58] = "load-unsigned-code";
+        names[61] = "mach-bootstrap";
+        names[63] = "mach-lookup";
+        names[68] = "mach-register";
+        names[73] = "network-outbound";
+        names[79] = "user-preference-read";
+        names[80] = "user-preference-write";
+        names[86] = "process-info-listpids";
+        names[87] = "process-info-pidinfo";
+        names[92] = "process-info-rusage";
+        names[94] = "signal";
+        names[96] = "sysctl-read";
+        names[97] = "sysctl-write";
+        names[104] = "system-info";
+        names[112] = "system-reboot";
+        names[115] = "system-socket";
+        names[116] = "system-suspend-resume";
+        return names;
+    }();
 } // namespace
 
 const FirmwareProfileIdentity* named_profile_identity(std::string_view name)
@@ -236,7 +285,7 @@ std::shared_ptr<const SeatbeltProfile> load_firmware_profile(
     const auto* expected = firmware_profile(name);
     if (!expected)
         return { };
-    if (version == DarwinGeneration::Ios8) {
+    if (version == DarwinGeneration::Ios8 || version == DarwinGeneration::Ios9) {
         if (expected->compiled_only != !declaration.empty())
             return {};
         const auto path = RootfsPathResolver { rootfs }.resolve("/usr/libexec/sandboxd");
@@ -250,7 +299,10 @@ std::shared_ptr<const SeatbeltProfile> load_firmware_profile(
         // trusted image that supplied the operation's policy.
         if (expected->compiled_only && !std::ranges::equal(declaration, policy))
             return {};
-        const auto decoded = SeatbeltProfile::decode_ios7(policy, darwin14_operations);
+        using Operations = std::span<const std::string_view>;
+        const auto operations = version == DarwinGeneration::Ios9
+            ? Operations { darwin15_operations } : Operations { darwin14_operations };
+        const auto decoded = SeatbeltProfile::decode_individual(policy, operations);
         return decoded ? std::shared_ptr<const SeatbeltProfile>(new SeatbeltProfile(
                              decoded->policy_, expected->identity.signing_identifier))
                        : nullptr;
@@ -289,7 +341,7 @@ std::shared_ptr<const SeatbeltProfile> load_firmware_profile(
     const auto profile = named_policy(daemon, *expected);
     if (profile.empty() || sha256(profile).hex() != expected->digest)
         return { };
-    const auto decoded = SeatbeltProfile::decode_ios7(profile, operations);
+    const auto decoded = SeatbeltProfile::decode_individual(profile, operations);
     return decoded ? std::shared_ptr<const SeatbeltProfile>(new SeatbeltProfile(
                          decoded->policy_, expected->identity.signing_identifier))
                    : nullptr;

@@ -1517,6 +1517,7 @@ struct KernelSharedState {
     }
 
     std::uint32_t desired_vnodes { 65'536 };
+    std::atomic<std::uint32_t> memorystatus_early_boot_level { };
     std::atomic<std::int32_t> security_level { };
     std::string hostname { "localhost" };
     std::array<std::uint32_t, 2> task_for_pid_groups { };

@@ -477,6 +477,10 @@ namespace {
             return task_mig::Semaphore::dispatch_locked(
                 state, request.destination, request);
         using ThreadRoutine = xnu::mig::thread_act::Routine;
+        if (id == xnu::mig::thread_act::id(ThreadRoutine::thread_get_exception_ports))
+            return mach_exception_ports::get_locked(state, request);
+        if (id == xnu::mig::thread_act::id(ThreadRoutine::thread_set_exception_ports))
+            return mach_exception_ports::thread_set_locked(state, request);
         const bool suspends = id == xnu::mig::thread_act::id(ThreadRoutine::thread_suspend);
         if (suspends || id == xnu::mig::thread_act::id(ThreadRoutine::thread_resume)) {
             const auto reply = [&](std::uint32_t result) {
@@ -570,6 +574,16 @@ namespace {
             is_task)
             return mach_exception_ports::task_set_locked(state, request);
         if (request.destination == mach_task_identity::initial_host_self_name) {
+            // mach_host.defs: mach_zone_force_gc(host_t) takes no body.
+            // There is no separate zone cache here. Unused IPC allocations
+            // are already released when their final references disappear.
+            constexpr std::uint32_t mach_zone_force_gc = 221;
+            if (id == mach_zone_force_gc && state.darwin_version >= DarwinGeneration::Ios9) {
+                const auto valid = request.bytes.size() == message_header_size &&
+                    !(read_little_word(request.bytes, 0) & message_complex_bit);
+                return mach_ipc::enqueue_kernel_reply_locked(state, request, id,
+                    std::array { 0U, 1U, valid ? 0U : darwin::mig::bad_arguments });
+            }
             namespace host_priv = xnu::mig::host_priv;
             const auto set_special = id ==
                 host_priv::id(host_priv::Routine::host_set_special_port);

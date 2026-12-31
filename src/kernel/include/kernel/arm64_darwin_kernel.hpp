@@ -221,6 +221,9 @@ private:
         std::string guest_path;
         OpenFileStatusFlags status_flags;
         bool close_on_exec;
+        // Confinement can only be set on an unshared description. Subsequent
+        // dup operations copy it, and no descriptor transfer may export it.
+        bool confined { };
 
         [[nodiscard]] int descriptor() const
         {
@@ -469,7 +472,7 @@ private:
     void collect_ready_socket_reads(std::vector<Arm64ThreadWake>& ready);
     void collect_ready_socket_connects(std::vector<Arm64ThreadWake>& ready);
     ReturnValue kqueue();
-    ReturnValue kevent(Cpu64& cpu, const Arguments& args, bool extended);
+    ReturnValue kevent(Cpu64& cpu, const Arguments& args, std::uint32_t number);
     using SandboxAuditSenders = std::vector<std::array<std::uint32_t, 8>>;
     std::optional<std::uint32_t> receive_kevent_mach_message_locked(
         std::uint32_t receive_name, std::uint64_t address, std::uint64_t capacity,
@@ -784,6 +787,7 @@ private:
     struct RecordLockWait {
         std::shared_ptr<bsd::RegularFileOpenDescription> description;
         bsd::RecordLockRange range;
+        bsd::RecordLockOwner owner;
         std::optional<std::uint64_t> deadline;
     };
     std::map<std::uint32_t, RecordLockWait> record_lock_waits_;

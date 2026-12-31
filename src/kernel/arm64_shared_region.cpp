@@ -30,8 +30,7 @@ void Arm64SharedRegion::inherit_from(const Arm64SharedRegion& parent)
 
 namespace {
 
-constexpr std::uint64_t region_base = 0x1'8000'0000ULL;
-constexpr std::uint64_t region_end = 0x1'a000'0000ULL;
+constexpr auto region_base = AddressSpace64::shared_region_base;
 constexpr std::uint64_t slide_page_size = 4096;
 constexpr std::uint64_t slide_alignment = 16 * 1024;
 constexpr std::uint64_t maximum_slide_info_size = 4 * 1024 * 1024;
@@ -68,7 +67,7 @@ bool map_aligned(std::uint64_t value)
     return value % AddressSpace64::page_size == 0;
 }
 
-bool valid_mapping(const Mapping& mapping)
+bool valid_mapping(const Mapping& mapping, std::uint64_t region_end)
 {
     const auto maximum = mapping.max_protection & permission_bits;
     const auto initial = mapping.protection & permission_bits;
@@ -106,7 +105,7 @@ std::shared_ptr<const RebasePlan> decode_plan(std::vector<std::byte> metadata,
     const auto entries_end = header.entries_offset + bitmap_size *
         static_cast<std::uint64_t>(header.entries_count);
     if (header.version != 1 || header.entry_size != bitmap_size ||
-        header.toc_count == 0 || header.toc_count > (region_end - region_base) / slide_page_size ||
+        header.toc_count == 0 || header.toc_count > (AddressSpace64::user_address_end - region_base) / slide_page_size ||
         header.toc_offset < sizeof(header) || header.entries_offset < toc_end ||
         entries_end > metadata.size()) {
         return {};
@@ -212,6 +211,13 @@ int rebase(AddressSpace64& memory, const Mapping& data, std::uint32_t slide,
 
 } // namespace
 
+Arm64SharedRegion::Arm64SharedRegion(AddressSpace64& memory, DarwinVersion version)
+    : memory_ { memory }
+    , region_end_ { version >= DarwinGeneration::Ios9
+          ? AddressSpace64::user_address_end : region_base + 512U * 1024U * 1024U }
+{
+}
+
 void Arm64SharedRegion::reset()
 {
     const std::scoped_lock lock { mutex_ };
@@ -244,7 +250,7 @@ int Arm64SharedRegion::map(const std::filesystem::path& file, std::uint32_t coun
     if (count == 0)
         return 0;
     if (count > maximum_mapping_count || slide % slide_alignment != 0 ||
-        slide >= region_end - region_base) {
+        slide >= region_end_ - region_base) {
         return invalid_argument;
     }
 
@@ -259,7 +265,7 @@ int Arm64SharedRegion::map(const std::filesystem::path& file, std::uint32_t coun
 
     const Mapping* slide_mapping = nullptr;
     for (const auto& mapping : mappings) {
-        if (!valid_mapping(mapping))
+        if (!valid_mapping(mapping, region_end_))
             return invalid_argument;
         if ((mapping.protection & slide_pointers) != 0) {
             if (slide_mapping || (mapping.protection & zero_fill) != 0)

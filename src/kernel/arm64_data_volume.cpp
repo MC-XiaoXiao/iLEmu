@@ -1263,6 +1263,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::install_open_file(
         publish_file_fsevent_locked(bsd::FseventType::ContentModified,
             opened.path, true, opened.descriptor());
     }
+    constexpr std::uint32_t close_on_fork = 0x0800'0000U;
+    const bool fork_close = shared_state_->darwin_version >= DarwinGeneration::Ios9 &&
+        (opened.status_flags & close_on_fork) != 0;
+    if (fork_close)
+        opened.status_flags.replace(close_on_fork, 0);
     files_.insert_or_assign(fd, std::move(opened));
     if (retire_kevents)
         forget_kevent_descriptor(fd);
@@ -1270,7 +1275,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::install_open_file(
     sockets_.erase(fd);
     kqueues_.erase(fd);
     descriptor_guards_.erase(fd);
-    extra_descriptor_flags_.erase(fd);
+    if (fork_close)
+        extra_descriptor_flags_.insert_or_assign(fd, DarwinFileGuard::descriptor_close_on_fork);
+    else
+        extra_descriptor_flags_.erase(fd);
     return { .first = static_cast<std::uint64_t>(fd) };
 }
 
@@ -1346,7 +1354,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
         std::int64_t nanoseconds;
     };
     static_assert(sizeof(UserFlockTimeout) == wire::size + 16);
-    const bool timed = operation == darwin::fcntl_command::set_record_lock_timeout;
+    namespace command = darwin::fcntl_command;
+    const bool ofd = operation >= command::set_ofd_lock && operation <= command::set_ofd_lock_timeout;
+    const bool timed = operation == command::set_record_lock_timeout ||
+        operation == command::set_ofd_lock_timeout;
     UserFlockTimeout argument { };
     const auto bytes = std::as_writable_bytes(std::span { &argument, 1 });
     if (!memory_.copy_out(address, bytes.first(timed ? sizeof(argument) : wire::size)))
@@ -1355,7 +1366,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
     if (argument.seconds < 0 || argument.nanoseconds < 0 ||
         argument.nanoseconds >= 1'000'000'000)
         return ReturnValue::failure(error::invalid_argument);
-    const bool query = operation == darwin::fcntl_command::get_record_lock;
+    const bool query = operation == command::get_record_lock || operation == command::get_ofd_lock;
     if (request.type != wire::read && request.type != wire::write &&
         (query || request.type != wire::unlock))
         return ReturnValue::failure(error::invalid_argument);
@@ -1399,7 +1410,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
                       static_cast<std::uint64_t>(std::max<std::int64_t>(span, 0));
     const bsd::RecordLockRange range { mode, low,
         span == 0 ? std::nullopt : std::optional { high } };
-    const auto owner = bsd::RecordLockOwner::process(pid());
+    const auto owner = ofd ? bsd::RecordLockOwner::open_description(description->identifier())
+                           : bsd::RecordLockOwner::process(pid());
     const auto& registry = shared_state_->advisory_file_locks;
     if (query) {
         const auto conflict = registry->record_conflict(vnode, owner, range);
@@ -1430,7 +1442,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
         shared_state_->note_io_event_transition();
         return { };
     }
-    if (operation == darwin::fcntl_command::set_record_lock)
+    if (operation == command::set_record_lock || operation == command::set_ofd_lock)
         return ReturnValue::failure(error::would_block);
     // A zero timespec, like F_SETLKW, waits indefinitely in XNU msleep.
     std::optional<std::uint64_t> deadline;
@@ -1439,7 +1451,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
             static_cast<std::uint32_t>(argument.nanoseconds));
     invalidate_wait_summary();
     record_lock_waits_.emplace(current_thread_slot_,
-        RecordLockWait { description, range, deadline });
+        RecordLockWait { description, range, owner, deadline });
     thread_blocked_ = true;
     return { };
 }
@@ -1476,11 +1488,10 @@ void Arm64DarwinKernel::collect_ready_file_locks(
         invalidate_wait_sources();
         entry = file_lock_waits_.erase(entry);
     }
-    const auto owner = bsd::RecordLockOwner::process(pid());
     for (auto entry = record_lock_waits_.begin(); entry != record_lock_waits_.end();) {
         const auto& [slot, wait] = *entry;
         if (!shared_state_->advisory_file_locks->try_set_record_lock(
-                wait.description->permanent_file_id(), owner, wait.range)) {
+                wait.description->permanent_file_id(), wait.owner, wait.range)) {
             ++entry;
             continue;
         }

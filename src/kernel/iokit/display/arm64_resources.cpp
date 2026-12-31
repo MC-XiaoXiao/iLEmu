@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#include "arm64_swap_packet.hpp"
 #include "foundation/surface_publication_gate.hpp"
 
 #include "kernel/arm64_display_resources.hpp"
@@ -114,6 +115,7 @@ namespace {
 
     struct SurfaceSpecification {
         SurfaceStore::Backing backing;
+        std::optional<std::uint64_t> client_address;
         std::uint32_t data_offset;
         bool globally_visible;
         bool tiled;
@@ -252,8 +254,7 @@ namespace {
         const auto plist = parse_iocf(input);
         const auto parsed = plist.get();
         if (!parsed || plist_get_node_type(parsed) != PLIST_DICT ||
-            plist_dict_get_item(parsed, "IOSurfacePlaneInfo") ||
-            plist_dict_get_item(parsed, "IOSurfaceClientAddress"))
+            plist_dict_get_item(parsed, "IOSurfacePlaneInfo"))
             return std::nullopt;
 
         const auto number = [parsed](const char* key,
@@ -288,12 +289,24 @@ namespace {
                 ~std::uint64_t { native_pitch_alignment - 1U });
         if (pitch < row_bytes || pitch > maximum_surface_dimension * 4U)
             return std::nullopt;
-        const auto minimum_bytes = data_offset + height * pitch;
+        // kIOSurfaceClientAddress serializes as IOSurfaceAddress. A client
+        // bitmap need not include padding after its final row.
+        SurfaceSpecification spec { };
+        for (const auto* key : { "IOSurfaceAddress", "IOSurfaceClientAddress" }) {
+            if (!plist_dict_get_item(parsed, key))
+                continue;
+            const auto address = number(key);
+            if (spec.client_address || !address ||
+                address >= AddressSpace64::user_address_end - data_offset)
+                return std::nullopt;
+            spec.client_address = address + data_offset;
+        }
+        const auto padded_size = data_offset + height * pitch;
+        const auto minimum_bytes = spec.client_address ? padded_size - pitch + row_bytes : padded_size;
         const auto size = number("IOSurfaceAllocSize", minimum_bytes);
         if (size < minimum_bytes || size > maximum_surface_bytes)
             return std::nullopt;
 
-        SurfaceSpecification spec { };
         spec.backing.allocation_size =
             static_cast<std::uint32_t>(size - data_offset);
         spec.backing.width = static_cast<std::uint32_t>(width);
@@ -578,7 +591,7 @@ bool Arm64DisplayResources::write_surface_argb(AddressSpace64& memory,
                     address + std::uint64_t { y } * info.bytes_per_row, row))
                 return false;
         }
-        ++found->second.state->seed;
+        found->second.state->published_seed = ++found->second.state->seed;
         return true;
     }
     return false;
@@ -654,7 +667,7 @@ bool Arm64DisplayResources::publish_surface_argb(
                           : SurfaceStore::write_shared_argb(
                                 pages, pixels, area, expected_generations, source)))
         return false;
-    ++state->seed;
+    state->published_seed = ++state->seed;
     if (before && tracker->generation() == *before + 1)
         *published_generation = *before + 1;
     return true;
@@ -677,6 +690,12 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::create_surface(
     if (!spec)
         return status(error);
     auto& surface = spec->backing;
+    if (spec->client_address) {
+        if (spec->globally_visible || spec->tiled)
+            return status(abi::unsupported);
+        return wrap_client_pages(memory, client, *spec->client_address,
+            surface, std::move(spec->values));
+    }
     constexpr auto page_mask = AddressSpace64::user_page_size - 1U;
     const auto mapped_size = static_cast<std::uint32_t>(
         (surface.allocation_size + spec->data_offset + page_mask) & ~page_mask);
@@ -725,8 +744,16 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::wrap_client_image(
     const auto row_bytes = std::uint64_t { backing.width } * element_bytes;
     const auto image_bytes = std::uint64_t { backing.height - 1U } *
         backing.bytes_per_row + row_bytes;
-    if (row_bytes > backing.bytes_per_row || image_bytes > backing.allocation_size ||
-        base == 0 || base >= AddressSpace64::user_address_end ||
+    if (row_bytes > backing.bytes_per_row || image_bytes > backing.allocation_size)
+        return status(abi::bad_argument);
+    return wrap_client_pages(memory, client, base, backing);
+}
+
+kernel_iokit::display::MethodResult Arm64DisplayResources::wrap_client_pages(
+    AddressSpace64& memory, Client client, std::uint64_t base,
+    SurfaceStore::Backing backing, std::vector<std::byte> values)
+{
+    if (base == 0 || base >= AddressSpace64::user_address_end ||
         backing.allocation_size > AddressSpace64::user_address_end - base)
         return status(abi::bad_argument);
 
@@ -762,6 +789,8 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::wrap_client_image(
             const bool whole_pages = data_offset == 0 && backing.allocation_size == mapping_size;
             auto state = std::make_shared<SurfaceState>(false,
                 whole_pages ? SurfaceStorage::WrappedPages : SurfaceStorage::WrappedPartialPages);
+            state->values = std::move(values);
+            state->info.values_size = static_cast<std::uint32_t>(state->values.size());
             return install_mapping(memory, client, backing, data_offset, { *alias, mapping_size, 1,
                 std::move(lease), std::move(state) });
         }
@@ -957,11 +986,13 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
         auto& seed = mapping->second.state->seed;
         if (selector == 3) {
             if ((read_word(input, 4) & native_read_only) == 0)
-                ++seed;
+                mapping->second.state->published_seed = ++seed;
             std::vector<std::byte> reply(4);
             write_integer(reply, 0, seed.load());
             return { abi::success, { }, std::move(reply) };
         }
+        if ((read_word(input, 4) & native_read_only) == 0)
+            mapping->second.state->published_seed = DeferredSurface::unpublished;
         return mapping->second.metadata(surface->mapping.metadata, surface->data_offset);
     }
     case 10: { // IOSurfaceClientGetYCbCrMatrix
@@ -1057,10 +1088,17 @@ std::uint32_t Arm64DisplayResources::submit_swap(
     std::uint32_t signaled_layers)
 try
 {
-    // N51 SwapBegin clears the working packet. SwapSetLayer marks only the
+    namespace display = kernel_iokit::display;
+    const bool three_plane = packet.size() == display::three_plane_size;
+    display::ScanoutPacket expanded;
+    if (three_plane) {
+        expanded = display::expand_three_plane_swap(packet.first<display::three_plane_size>());
+        packet = expanded;
+    }
+    // SwapBegin clears the working packet. SwapSetLayer marks only the
     // planes supplied by this transaction, so keep previously submitted planes
     // and their IOSurface leases until a later change replaces them.
-    if (packet.size() != 0x138)
+    if (packet.size() != display::scanout_size)
         return abi::bad_argument;
     constexpr std::size_t surface_ids = 0x1c;
     constexpr std::size_t source_rectangles = 0x2c;
@@ -1109,6 +1147,17 @@ try
             return abi::not_found;
         if (!surface_is_32bit(pages->mapping.metadata.pixel_format))
             return abi::unsupported;
+        // Three-plane SwapEnd can be the only fence for a host GLI
+        // producer. Settle this allocation's submitted work before scanout.
+        // After retirement, require a completed write of this exact seed.
+        if (three_plane && !(swap.completed & bit)) {
+            if (const auto state = surface_states_.at(id).lock()) {
+                const auto producer = state->producer.lock();
+                if (producer ? producer->settle_seed()
+                             : state->published_seed.load() == state->seed.load())
+                    swap.completed |= bit;
+            }
+        }
         swap.layers[index] = {
             std::make_shared<SurfaceStore::SharedPages>(std::move(*pages)),
             source, destination

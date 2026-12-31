@@ -153,7 +153,7 @@ private:
     friend class Arm64GlesBridge;
 
     enum class Entry : std::size_t { Choose, DestroyFormat, Create, CreateWithShared,
-        Destroy, GetInteger, SetInteger, CreateShared, RetainShared, ReleaseShared, BindView, PresentView, Count };
+        Destroy, GetInteger, SetInteger, CreateShared, RetainShared, ReleaseShared, BindView, PresentView, GetVersion, Count };
     enum class Gl : std::size_t { Clear, ClearColor, BindFramebuffer, BindRenderbuffer,
         FramebufferRenderbuffer, FramebufferTexture, FramebufferStatus, RenderbufferStorage,
         RenderbufferStorageMultisample, DeleteFramebuffers, DeleteRenderbuffers, Enable,

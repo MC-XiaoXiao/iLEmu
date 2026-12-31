@@ -48,9 +48,12 @@ std::uint32_t Arm64DarwinKernel::descriptor_flags(int fd) const
     auto flags = extra != extra_descriptor_flags_.end() ? extra->second
                  : kqueues_.contains(fd)                ? descriptor_flag_mask
                                                         : 0U;
-    if (const auto file = files_.find(fd);
-        file != files_.end() && file->second.close_on_exec)
-        flags |= Guard::descriptor_close_on_exec;
+    if (const auto file = files_.find(fd); file != files_.end()) {
+        if (file->second.close_on_exec)
+            flags |= Guard::descriptor_close_on_exec;
+        if (file->second.confined)
+            flags |= Guard::descriptor_close_on_fork;
+    }
     if (const auto socket = sockets_.find(fd);
         socket != sockets_.end() && socket->second.close_on_exec)
         flags |= Guard::descriptor_close_on_exec;

@@ -7,6 +7,7 @@
 #include "arm64_memory_map.hpp"
 #include "connect_method.hpp"
 #include "device_tree.hpp"
+#include "display/arm64_swap_packet.hpp"
 #include "display/arm64_swap_wait.hpp"
 #include "display/backlight.hpp"
 #include "environment.hpp"
@@ -25,6 +26,7 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <utility>
 
 namespace ilemu::kernel_iokit {
@@ -239,6 +241,57 @@ namespace {
             xnu::mig::device::io_object_get_class_arguments[1];
         string_reply<argument.reply_offset, argument.wire_size>(
             state, request, id, name.substr(0, argument.wire_size - 1U));
+    }
+
+    void registry_create_iterator(KernelSharedState& state, Message& request,
+        std::uint32_t id)
+    {
+        constexpr auto plane_arg =
+            xnu::mig::device::io_registry_create_iterator_arguments[1];
+        const auto bytes = std::span<const std::byte> { request.bytes };
+        const auto plane = notification_argument(
+            bytes, plane_arg.request_count_offset, plane_arg.wire_size);
+        const auto offset = plane_arg.request_offset +
+            ((plane.size() + 3U) & ~std::size_t { 3 });
+        if (is_complex(request) || plane.empty() || bytes.size() != offset + word_size)
+            return status_reply(state, request, id, darwin::mig::bad_arguments);
+        const auto name = argument_string(plane);
+        const auto options = read_little_word(bytes, offset);
+        constexpr std::uint32_t recursive = 1, parents = 2;
+        if ((name != "IOService" && name != "IODeviceTree") ||
+            (options & ~(recursive | parents)))
+            return status_reply(state, request, id, iokit_abi::bad_argument);
+
+        // Snapshot the published tree in depth-first order. The registry
+        // root itself has no parents. Issuing entry ports grants neither
+        // property access nor permission to open the corresponding clients.
+        std::deque<std::uint32_t> entries;
+        if (!(options & parents)) {
+            std::map<std::uint32_t, std::vector<std::uint32_t>> children;
+            const auto root = state.iokit_registry_root_object;
+            for (const auto& [object, service] : state.iokit_services) {
+                const auto path = std::string_view { service.registry_path };
+                const auto separator = path.find(':');
+                const auto entry_plane = separator == path.npos
+                    ? std::string_view { "IOService" } : path.substr(0, separator);
+                if (entry_plane == name && object != root)
+                    children[service.parent_object ? service.parent_object : root].push_back(object);
+            }
+            std::vector<std::uint32_t> pending { root };
+            while (!pending.empty()) {
+                const auto next = pending.back();
+                pending.pop_back();
+                if (next != root) {
+                    entries.push_back(next);
+                    if (!(options & recursive))
+                        continue;
+                }
+                if (const auto it = children.find(next); it != children.end())
+                    pending.insert(pending.end(), it->second.rbegin(), it->second.rend());
+            }
+        }
+        reply_matching_iterator(state, request, id, std::move(entries),
+            std::nullopt, Iterator::Kind::Collection);
     }
 
     void registry_parent_iterator(
@@ -907,7 +960,7 @@ namespace {
             return display::MethodResult { iokit_abi::success, { token }, { } };
         }
         case Selector::SwapEnd: {
-            constexpr std::size_t packed_swap_size = 0x138;
+            constexpr auto packed_swap_size = display::scanout_size;
             constexpr std::size_t swap_token_offset = 0x18;
             // The extended LP64 layout adds timestamp data before the
             // token and layers. The scanout fields retain their offsets
@@ -915,10 +968,12 @@ namespace {
             auto packet = std::span<const std::byte> { request.inband_input };
             if (state.darwin_version >= DarwinGeneration::Ios8 && packet.size() == 0x1c0)
                 packet = packet.last(packed_swap_size);
+            const bool three_plane = state.darwin_version >= DarwinGeneration::Ios9 &&
+                packet.size() == display::three_plane_size;
             const auto current =
                 state.iokit_display_connections.find(connection);
             if (request.scalar_input_count != 0 ||
-                packet.size() != packed_swap_size ||
+                (!three_plane && packet.size() != packed_swap_size) ||
                 current == state.iokit_display_connections.end() ||
                 current->second.pending_swap_token == 0 ||
                 read_little_word(packet, swap_token_offset) !=
@@ -1228,6 +1283,9 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     }
     if (object == mach_task_identity::initial_io_master_name) {
         switch (id) {
+        case device_mig::id(device_mig::Routine::io_registry_create_iterator):
+            registry_create_iterator(state, request, id);
+            return true;
         case io_server_version: {
             if (state.darwin_version < DarwinGeneration::Ios8)
                 return false;

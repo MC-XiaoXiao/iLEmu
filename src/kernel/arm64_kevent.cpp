@@ -21,7 +21,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cstring>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -30,7 +29,6 @@
 #include <ranges>
 #include <set>
 #include <span>
-#include <type_traits>
 #include <unordered_map>
 #include <poll.h>
 #include <sys/ioctl.h>
@@ -459,9 +457,25 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kqueue()
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
-    Cpu64& cpu, const Arguments& args, bool extended)
+    Cpu64& cpu, const Arguments& args, std::uint32_t number)
 {
-    const auto format = extended ? WireFormat::Extended64 : WireFormat::Legacy64;
+    const bool qos = number == 374U;
+    const bool extended = number != 363U;
+    const auto format = qos ? WireFormat::QualityOfService
+        : extended ? WireFormat::Extended64 : WireFormat::Legacy64;
+    constexpr std::uint32_t immediate = 1U;
+    constexpr std::uint32_t error_events = 2U;
+    const auto flags_word = qos ? static_cast<std::uint32_t>(args[7]) : 0U;
+    // The descriptor API does not implement workqueue or stack copyout.
+    if (flags_word & ~(immediate | error_events))
+        return ReturnValue::failure(error::operation_not_supported);
+    if (qos && args[6]) {
+        const auto available = memory_.read64(args[6]);
+        if (!available)
+            return ReturnValue::failure(error::bad_address);
+        if (*available)
+            return ReturnValue::failure(error::operation_not_supported);
+    }
     const KeventWireFormat wire { format };
     const auto fd =
         std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(args[0]));
@@ -472,6 +486,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
     const auto capacity = static_cast<std::uint32_t>(args[4]);
     if (nchanges > maximum_events || capacity > maximum_events)
         return ReturnValue::failure(error::invalid_argument);
+    if (nchanges && args[1] > UINT64_MAX - nchanges * wire.size())
+        return ReturnValue::failure(error::bad_address);
     // Preflight the output before applying changes or consuming messages.
     // copy_out checks the entire input range when taking each snapshot.
     if (capacity != 0 && !memory_.accessible(args[3], capacity * wire.size(),
@@ -483,7 +499,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
     std::optional<std::uint64_t> deadline;
     // Darwin 13 ignores the kevent64 flags word. A zero timeval after
     // truncation to microseconds is its immediate-poll convention.
-    const auto timeout_address = args[extended ? 6 : 5];
+    if (flags_word & immediate)
+        deadline = now;
+    const auto timeout_address = qos ? 0 : args[extended ? 6 : 5];
     if (timeout_address != 0 && (extended || capacity != 0)) {
         std::array<std::uint64_t, 2> timespec;
         if (!memory_.copy_out(timeout_address, std::as_writable_bytes(std::span { timespec })))
@@ -516,37 +534,23 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
         }
     }
 
-    // Both LP64 layouts are prefixes of KeventValue. Snapshot all changes
-    // before taking mach_mutex or writing any potentially aliased receipts.
-    static_assert(std::is_trivially_copyable_v<KeventValue> &&
-        offsetof(KeventValue, ident) == 0 && offsetof(KeventValue, filter) == 8 &&
-        offsetof(KeventValue, flags) == 10 && offsetof(KeventValue, filter_flags) == 12 &&
-        offsetof(KeventValue, data) == 16 && offsetof(KeventValue, user_data) == 24 &&
-        offsetof(KeventValue, extension) == 32 && offsetof(KeventValue, qos) == 48);
-    constexpr auto record_size = KeventWireFormat { WireFormat::Extended64 }.size();
-    std::array<std::byte, KqueueProbe::capacity * record_size> local_changes;
-    std::vector<std::byte> overflow;
-    const auto length = nchanges * wire.size();
-    if (length > local_changes.size()) {
-        // Reject an unmapped large request before allocating its snapshot.
-        if (!memory_.accessible(args[1], length, MemoryPermission::Read))
+    // Snapshot before taking mach_mutex or writing aliased receipts. QoS
+    // changes reorder udata, fflags and data relative to kevent64_s.
+    std::array<KeventValue, KqueueProbe::capacity> local_changes;
+    std::vector<KeventValue> overflow;
+    if (nchanges > local_changes.size()) {
+        if (!memory_.accessible(args[1], nchanges * wire.size(), MemoryPermission::Read))
             return ReturnValue::failure(error::bad_address);
-        overflow.resize(length);
+        overflow.resize(nchanges);
     }
-    const auto packed = overflow.empty() ? std::span { local_changes }.first(length)
-                                         : std::span { overflow };
-    if (length && !memory_.copy_out(args[1], packed))
-        return ReturnValue::failure(error::bad_address);
-    const auto changes = std::views::iota(0U, nchanges) |
-        std::views::transform([&](std::uint32_t index) {
-            KeventValue change;
-            const auto* record = packed.data() + index * wire.size();
-            if (extended)
-                std::memcpy(&change, record, record_size);
-            else
-                std::memcpy(&change, record, KeventWireFormat { WireFormat::Legacy64 }.size());
-            return change;
-        });
+    const auto changes = overflow.empty() ? std::span { local_changes }.first(nchanges)
+                                          : std::span { overflow };
+    for (std::uint32_t index = 0; index < nchanges; ++index) {
+        const auto change = wire.read(memory_, args[1] + index * wire.size());
+        if (!change)
+            return ReturnValue::failure(error::bad_address);
+        changes[index] = *change;
+    }
 
     // A single user change with no scan or waiter touches only this task's
     // queue. EV_RECEIPT guarantees an output even for a successful change.
@@ -621,6 +625,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             update.data = event.data;
             update.user_data = event.user_data;
             update.extension = event.extension;
+            update.qos = event.qos;
             switch (event.filter) {
             case filter_mach_port: {
                 if ((!extended && event.filter_flags != 0) ||
@@ -784,10 +789,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
         } else if (extended && event.filter == filter_mach_port) {
             note->user_data = event.user_data;
             note->filter_flags = event.filter_flags;
+            note->qos = event.qos;
             note->extension = event.extension;
         } else if (event.filter == filter_user) {
             note->user_data = event.user_data;
             note->data = event.data;
+            if (extended)
+                note->qos = event.qos;
             if ((event.filter_flags & user_note_trigger) != 0) {
                 note->user_triggered = true;
                 note->activation.reset();
@@ -848,7 +856,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             return ReturnValue::failure(error::bad_address);
         ++receipts;
     }
-    if (receipts != 0 || capacity == 0)
+    if (receipts != 0 || capacity == 0 || (flags_word & error_events))
         return { .first = receipts };
     const auto result = [&] {
         if (incremental && incremental->changed_count) {
@@ -907,7 +915,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
     const auto task = process_->pid;
     auto* senders = peek ? nullptr : audit_senders(slot, true);
     const KeventWireFormat wire { queue.wire_format.value_or(WireFormat::Legacy64) };
-    const bool extended = queue.wire_format == WireFormat::Extended64;
+    const bool extended = queue.wire_format == WireFormat::Extended64 ||
+        queue.wire_format == WireFormat::QualityOfService;
     const auto timer_now = [&] {
         if (!scan.now_ns)
             scan.now_ns = convert_time(now, frequency, nanoseconds_per_second);
@@ -1338,7 +1347,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             continue;
         }
         KeventValue event { note->ident, note->filter, flags, filter_flags,
-            data, note->user_data, note->extension };
+            data, note->user_data, note->extension, note->qos };
         if (extended && note->filter == filter_mach_port &&
             (event.flags & event_end_of_file) == 0 &&
             (note->filter_flags & mach_message::option_receive) != 0) {

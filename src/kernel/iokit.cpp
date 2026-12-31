@@ -154,8 +154,6 @@ namespace {
         device_mig::io_registry_entry_get_property_recursively_arguments;
     constexpr const auto& notification_type =
         device_mig::io_service_add_notification_arguments[1];
-    constexpr const auto& notification_matching =
-        device_mig::io_service_add_notification_arguments[2];
     constexpr const auto& notification_wake_port =
         device_mig::io_service_add_notification_arguments[3];
     constexpr const auto& notification_reference =
@@ -2914,6 +2912,11 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         switch (*kind) {
         case Kind::None:
         case Kind::CoreSurface:
+        case Kind::AmbientLightHid:
+        case Kind::PowerRoot:
+        case Kind::Baseband:
+        case Kind::NetworkStack:
+            // These client kinds have no method handler on the 32-bit path.
             break;
         case Kind::Display:
             dispatch(kernel_iokit::display::dispatch_connect_method,

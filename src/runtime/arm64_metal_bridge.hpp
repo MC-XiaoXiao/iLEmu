@@ -22,6 +22,7 @@ public:
             create_instance { }, send { }, send_super { }, retain { },
             release { }, object_class { }, method_description { },
             surface_id { }, data_size { }, data_map { };
+        uint64_t private_renderer_start {}, private_renderer_size {};
     };
     static std::optional<Functions> resolve(const DyldSharedCache&);
     Arm64MetalBridge();

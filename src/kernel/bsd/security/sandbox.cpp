@@ -9,6 +9,7 @@
 #include "foundation/address_space.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/darwin_errno.hpp"
+#include "foundation/rootfs_path_resolver.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
 #include <algorithm>
@@ -237,7 +238,52 @@ void configure_arm64_enforcement_locked(KernelSharedState& state)
         state.seatbelt_enforcement = required_enforcement;
 }
 
+// Darwin 15 can carry the built-in policies exclusively in the kernel.
+// Only a missing directory entry selects the rootfs-only provider. Never
+// downgrade a present (even dangling), unreadable or untrusted carrier.
+bool use_compatibility_provider(DarwinVersion version, const std::filesystem::path& rootfs)
+{
+    if (version < DarwinGeneration::Ios9 || rootfs.empty())
+        return false;
+    const auto path = RootfsPathResolver { rootfs }.resolve("/usr/libexec/sandboxd", "/", false);
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(path, error);
+    return status.type() == std::filesystem::file_type::not_found &&
+        error == std::errc::no_such_file_or_directory;
+}
+
 namespace {
+std::uint32_t accept_compatibility_profile(KernelSharedState& state, std::uint32_t caller)
+{
+    const std::lock_guard lock { state.mach_mutex };
+    const auto subject = state.processes.find(caller);
+    if (subject == state.processes.end() || subject->second.exited)
+        return darwin::error::no_such_process;
+    // Like dispatch(), validate declarations without installing a label.
+    return subject->second.seatbelt_profile ? darwin::error::operation_not_permitted : 0U;
+}
+
+std::uint32_t validate_parameters(AddressSpace64& memory, std::uint64_t address)
+{
+    namespace error = darwin::error;
+    // A NULL key terminates the array of alternating key/value pointers.
+    constexpr std::size_t maximum_pairs = 256;
+    for (std::size_t i = 0; i <= 2 * maximum_pairs; ++i) {
+        const auto item = memory.read64(address);
+        if (!item)
+            return error::bad_address;
+        if (!*item)
+            return i % 2 == 0 ? 0U : error::invalid_argument;
+        const auto text = memory.read_c_string(*item, maximum_path_size);
+        if (!text || address > UINT64_MAX - sizeof(*item))
+            return error::bad_address;
+        if (i % 2 == 0 && text->empty())
+            return error::invalid_argument;
+        address += sizeof(*item);
+    }
+    return error::invalid_argument;
+}
+
 std::uint32_t install_firmware_profile(AddressSpace64& memory, KernelSharedState& state,
     std::uint32_t caller, const std::filesystem::path& rootfs,
     const FirmwareProfileIdentity& identity, std::string_view* installed_name,
@@ -254,8 +300,7 @@ std::uint32_t install_firmware_profile(AddressSpace64& memory, KernelSharedState
                 return error::no_such_process;
             if ((state.seatbelt_enforcement & required_enforcement) !=
                     required_enforcement ||
-                (state.darwin_version != DarwinGeneration::Ios7 &&
-                    state.darwin_version != DarwinGeneration::Ios8) ||
+                state.darwin_version < DarwinGeneration::Ios7 ||
                 !state.platform_trust_cache)
                 return error::no_syscall;
             if (found->second.seatbelt_profile ||
@@ -303,7 +348,16 @@ std::uint32_t install_compiled_arm64(AddressSpace64& memory, KernelSharedState& 
     // The original service supplies its own compiled policy. Accept only a
     // declaration identical to the supported profile in the trusted firmware.
     const auto size = read_slot(raw, 1);
-    const bool embedded = state.darwin_version == DarwinGeneration::Ios8;
+    if (use_compatibility_provider(state.darwin_version, rootfs)) {
+        const auto address = read_slot(raw, 0);
+        if (!size)
+            return error::invalid_argument;
+        if (!address || size > UINT64_MAX - address ||
+            !memory.accessible(address, size, MemoryPermission::Read))
+            return error::bad_address;
+        return accept_compatibility_profile(state, caller);
+    }
+    const bool embedded = state.darwin_version >= DarwinGeneration::Ios8;
     if (!size || size > 64 * 1024 || (!embedded && size != ios7_daemon_profile_size))
         return error::no_syscall;
     try {
@@ -335,10 +389,24 @@ std::uint32_t install_named_arm64(AddressSpace64& memory, KernelSharedState& sta
     if (argument == 0 || !memory.copy_out(argument, raw))
         return error::bad_address;
     const auto name_address = read_slot(raw, 0);
+    if (!name_address)
+        return error::bad_address;
     const auto name = memory.read_c_string(name_address, name_limit);
     if (!name)
         return error::bad_address;
-    if (name->empty() || read_slot(raw, 1) != 0 || read_slot(raw, 2) != 0)
+    if (name->empty() || read_slot(raw, 2) != 0)
+        return error::invalid_argument;
+    const auto parameters = read_slot(raw, 1);
+    if (use_compatibility_provider(state.darwin_version, rootfs)) {
+        if (parameters) {
+            if (const auto status = validate_parameters(memory, parameters))
+                return status;
+        }
+        if (installed_name)
+            *installed_name = {};
+        return accept_compatibility_profile(state, caller);
+    }
+    if (parameters)
         return error::invalid_argument;
     const auto* identity = named_profile_identity(*name);
     if (!identity)
@@ -385,7 +453,7 @@ std::uint32_t container_path_arm64(AddressSpace64& memory,
 std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
     std::uint32_t caller, std::uint64_t argument,
     std::span<const AuditToken> authenticated_senders,
-    const FilePathQuery& check_file_path)
+    const FilePathQuery& check_file_path, const std::filesystem::path& rootfs)
 {
     namespace error = darwin::error;
     constexpr std::size_t darwin_path_max = 1024;
@@ -393,7 +461,9 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
     constexpr std::uint64_t local_name_filter = 7;
     constexpr std::uint64_t preference_domain_filter = 0x1c;
     constexpr std::uint64_t information_type_filter = 0x22;
-    constexpr std::uint64_t check_flags_mask = 3;
+    constexpr std::uint64_t by_pid_version = 1ULL << 30U;
+    constexpr std::uint64_t by_unique_id = 1ULL << 31U;
+    constexpr auto identity_mask = by_pid_version | by_unique_id;
     // The guest submits a verdict pointer, PID, operation, filter,
     // filter argument and flags in six 64-bit slots.
     std::array<std::byte, request_word_count * sizeof(std::uint64_t)> raw;
@@ -404,9 +474,39 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
     const auto operation_address = read_slot(raw, 2);
     const auto filter = read_slot(raw, 3);
     const auto filter_argument_address = read_slot(raw, 4);
+    const auto flags = read_slot(raw, 5);
+    const auto identity_kind = flags & identity_mask;
     if (raw_pid == 0 || raw_pid > std::numeric_limits<std::int32_t>::max() ||
-        (read_slot(raw, 5) & ~check_flags_mask) != 0)
+        (flags & ~(identity_mask | 3U)) != 0 || identity_kind == identity_mask ||
+        (identity_kind && state.darwin_version < DarwinGeneration::Ios9))
         return error::invalid_argument;
+    // sandbox_check_by_audit_token and sandbox_check_by_uniqueid append a
+    // seventh slot. It constrains the subject, never authenticates the sender.
+    std::uint64_t identity_value = 0;
+    if (identity_kind) {
+        if (argument > UINT64_MAX - raw.size())
+            return error::bad_address;
+        const auto value = memory.read64(argument + raw.size());
+        if (!value)
+            return error::bad_address;
+        identity_value = *value;
+    }
+    const auto matches_identity = [&](const KernelSharedState::ProcessRecord& subject) {
+        if (identity_kind == by_pid_version)
+            return subject.audit_identity_version == identity_value;
+        return identity_kind != by_unique_id || subject.incarnation == identity_value;
+    };
+    const auto pid = static_cast<std::uint32_t>(raw_pid);
+    // A null operation asks whether the subject has a sandbox label.
+    if (!filter && !operation_address && use_compatibility_provider(state.darwin_version, rootfs)) {
+        const std::lock_guard lock { state.mach_mutex };
+        const auto subject = state.processes.find(pid);
+        if (subject == state.processes.end() || subject->second.exited ||
+            !matches_identity(subject->second))
+            return error::no_such_process;
+        return memory.write64(verdict_address, subject->second.seatbelt_profile ? 1 : 0)
+            ? 0U : error::bad_address;
+    }
     const auto operation =
         memory.read_c_string(operation_address, maximum_operation_size);
     if (!operation)
@@ -416,7 +516,6 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
     if (operation->empty())
         return error::invalid_argument;
 
-    const auto pid = static_cast<std::uint32_t>(raw_pid);
     if (filter == path_filter && *operation == "file-write-data") {
         if (pid != caller)
             return error::operation_not_permitted;
@@ -425,7 +524,8 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
         {
             const std::lock_guard lock { state.mach_mutex };
             const auto subject = state.processes.find(pid);
-            if (subject == state.processes.end() || subject->second.exited)
+            if (subject == state.processes.end() || subject->second.exited ||
+                !matches_identity(subject->second))
                 return error::no_such_process;
             profile = subject->second.seatbelt_profile;
             if (profile) {
@@ -462,7 +562,13 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
         (*operation == "user-preference-read" || *operation == "user-preference-write");
     const bool information_query = filter == information_type_filter &&
                                    *operation == "system-info" && pid == caller;
-    if (!launchd_operation && !file_query && !information_query && !preference_query)
+    // distnoted queries the sender without a filter. Like file-read-data,
+    // an unlabelled subject has no denial in the rootfs-only provider.
+    const bool notification_query = !filter && *operation == "distributed-notification-post";
+    const bool compatibility_query = (notification_query || file_query) &&
+        use_compatibility_provider(state.darwin_version, rootfs);
+    if (!launchd_operation && !file_query && !information_query && !preference_query &&
+        !compatibility_query)
         return error::not_supported;
 
     std::optional<std::string> argument_text;
@@ -484,9 +590,12 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
     {
         const std::lock_guard lock { state.mach_mutex };
         const auto subject = state.processes.find(pid);
-        if (subject == state.processes.end() || subject->second.exited)
+        if (subject == state.processes.end() || subject->second.exited ||
+            !matches_identity(subject->second))
             return error::no_such_process;
         profile = subject->second.seatbelt_profile;
+        if (compatibility_query && !profile)
+            return memory.write64(verdict_address, 0) ? 0U : error::bad_address;
         if (file_query && source_proved && profile) {
             const auto identity = profile->firmware_signing_identifier();
             verified_file_subject = !identity.empty() &&

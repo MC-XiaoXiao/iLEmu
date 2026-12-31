@@ -1096,12 +1096,69 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::descriptor_ioctl(
     const auto& description = *socket->second.socket;
     const auto command = static_cast<std::uint32_t>(args[1]);
     if (description.pipe || (description.family != net::address_family_inet &&
-            description.family != net::address_family_inet6) ||
-        (command != get_media64 && command != get_apple80211_64 &&
-            command != set_apple80211_64))
+            description.family != net::address_family_inet6))
         return ReturnValue::failure(error::inappropriate_ioctl);
 
     const auto address = args[2];
+    constexpr std::uint32_t get_flags = 0xc0206911U; // SIOCGIFFLAGS
+    constexpr std::uint32_t set_flags = 0x80206910U; // SIOCSIFFLAGS
+    constexpr std::uint32_t add_ipv4 = 0x8040691aU; // SIOCAIFADDR
+    constexpr std::uint32_t add_ipv6 = 0x8080691aU; // SIOCAIFADDR_IN6_64
+    if (command == get_flags || command == set_flags || command == add_ipv4 || command == add_ipv6) {
+        // Only mutate the virtual loopback interface. Radio state belongs
+        // to the link backend, including when networking is isolated.
+        if (command != get_flags && (process_->effective_uid != 0 ||
+                check_socket_endpoint(description, "file-ioctl", false) != 0))
+            return ReturnValue::failure(error::operation_not_permitted);
+        std::array<std::byte, 128> request {};
+        const auto length = (command >> 16U) & 0x1fffU;
+        if (!memory_.copy_out(address, std::span { request }.first(length)))
+            return ReturnValue::failure(error::bad_address);
+        const auto* text = reinterpret_cast<const char*>(request.data());
+        const std::string name { text, strnlen(text, interface_name_capacity) };
+        std::unique_lock lock { shared_state_->network_mutex };
+        const auto entry = shared_state_->network_interfaces.find(name);
+        if (entry == shared_state_->network_interfaces.end())
+            return ReturnValue::failure(error::no_such_device_or_address);
+        auto& interface = entry->second;
+        if (command == get_flags) {
+            const auto flags = interface.flags;
+            lock.unlock();
+            return memory_.write16(address + 16, flags)
+                ? ReturnValue {} : ReturnValue::failure(error::bad_address);
+        }
+        if (interface.type != net::interface_type_loopback)
+            return ReturnValue::failure(error::not_supported);
+        if (command == set_flags) {
+            std::uint16_t requested;
+            std::memcpy(&requested, request.data() + 16, sizeof(requested));
+            constexpr auto immutable = net::interface_flags_kernel_managed | net::interface_flag_loopback;
+            interface.flags = static_cast<std::uint16_t>(
+                (interface.flags & immutable) | (requested & ~immutable));
+            return {};
+        }
+        const bool ipv6 = command == add_ipv6;
+        const auto family = ipv6 ? net::address_family_inet6 : net::address_family_inet;
+        if (description.family != family || std::to_integer<unsigned>(request[17]) != family ||
+            std::to_integer<unsigned>(request[16]) != (ipv6 ? 28U : 16U))
+            return ReturnValue::failure(error::invalid_argument);
+        const auto copy_field = [&](auto& destination, std::size_t offset) {
+            std::copy_n(request.data() + offset, destination.size(), destination.begin());
+        };
+        if (ipv6) {
+            copy_field(interface.ipv6_address, 16);
+            copy_field(interface.ipv6_netmask, 72);
+            interface.has_ipv6 = true;
+        } else {
+            copy_field(interface.ipv4_address, 16);
+            copy_field(interface.ipv4_broadcast, 32);
+            copy_field(interface.ipv4_netmask, 48);
+            interface.has_ipv4 = true;
+        }
+        return {};
+    }
+    if (command != get_media64 && command != get_apple80211_64 && command != set_apple80211_64)
+        return ReturnValue::failure(error::inappropriate_ioctl);
     const auto size = command == get_media64 ? media_request_size : apple80211_request_size;
     const auto access = command == set_apple80211_64
         ? MemoryPermission::Read : MemoryPermission::Read | MemoryPermission::Write;

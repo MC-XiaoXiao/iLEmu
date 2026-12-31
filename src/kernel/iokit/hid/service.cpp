@@ -51,7 +51,6 @@ namespace {
     constexpr std::uint32_t maximum_mapping_size = 16U * 1024U * 1024U;
     constexpr std::string_view provider_class_property { "IOProviderClass" };
     constexpr std::string_view hid_support_property { "HIDServiceSupport" };
-    constexpr std::string_view plugin_types_property { "IOCFPlugInTypes" };
     constexpr std::string_view plugin_type_uuid {
         "0516B563-B15B-11DA-96EB-0014519758EF"
     };

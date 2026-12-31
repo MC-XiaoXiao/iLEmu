@@ -250,7 +250,7 @@ SeatbeltProfile::SeatbeltProfile(std::shared_ptr<const Policy> policy,
 {
 }
 
-std::shared_ptr<const SeatbeltProfile> SeatbeltProfile::decode_ios7(
+std::shared_ptr<const SeatbeltProfile> SeatbeltProfile::decode_individual(
     std::span<const std::byte> bytes, std::span<const std::string_view> operations)
 {
     if (operations.empty() || operations.size() > 512 ||
@@ -297,7 +297,7 @@ std::shared_ptr<const SeatbeltProfile> SeatbeltProfile::decode_ios7(
             .literal = { },
         };
         if (rule.terminal) {
-            // 11A470a uses a plain allow, a plain deny and a deny with
+            // Accept only a plain allow, a plain deny and a deny with
             // reporting flag 4. Authorization uses the low decision bit.
             if (rule.operand != 0 && rule.operand != 1 && rule.operand != 5)
                 return { };

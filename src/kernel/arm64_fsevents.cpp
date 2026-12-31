@@ -123,7 +123,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fsevents_ioctl(
         const auto output = *memory_.read64(address + 16);
         if (count < 0 || count > 4096)
             return ReturnValue::failure(error::invalid_argument);
-        if (!memory_.accessible(mask, count, MemoryPermission::Read) ||
+        if (!memory_.accessible(mask, static_cast<std::size_t>(count), MemoryPermission::Read) ||
             !memory_.accessible(output, 4, MemoryPermission::Write))
             return ReturnValue::failure(error::bad_address);
 

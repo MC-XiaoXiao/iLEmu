@@ -218,8 +218,12 @@ namespace {
         if (auto& signature = image.trusted_signature) {
             // XNU retains this subset of CodeDirectory policy bits at exec.
             constexpr auto executable_policy_flags = 0x00701300U;
-            record.code_signing_flags =
-                1U | (signature->flags & executable_policy_flags);
+            // CS_PLATFORM_BINARY is a result of platform trust evaluation,
+            // never a status bit supplied by the executable itself.
+            constexpr auto platform_binary = 0x0400'0000U;
+            record.code_signing_flags = 1U | (signature->flags & executable_policy_flags);
+            if (state.darwin_version >= DarwinGeneration::Ios9)
+                record.code_signing_flags |= platform_binary;
             record.code_signing_identity = std::move(signature->identifier);
             record.code_signature_entitlements = std::move(signature->entitlements);
         }
@@ -671,6 +675,9 @@ namespace {
                 gles_functions_ = Arm64GlesBridge::resolve(*cache, true);
             use_host_gles_ = options_.gles_backend != GlesBackend::Auto;
             if (gles_functions_ && gles_functions_->host) {
+                // Earlier clients negotiate GLI through the stock driver.
+                if (shared_->darwin_version < DarwinGeneration::Ios9)
+                    gles_functions_->host->get_version = 0;
                 if (!use_host_gles_) {
                     try {
                         use_host_gles_ = shared_gles_renderer()->hardware_accelerated();

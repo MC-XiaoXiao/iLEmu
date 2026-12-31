@@ -65,6 +65,11 @@ namespace {
 
     constexpr EventLayout event_layout(DarwinVersion version)
     {
+        // IOHIDEventCreateWithBytes enforces a minimum size per event
+        // type. iOS 9 extends the digitizer payload by three words, even
+        // for contacts that leave the extra fields at zero.
+        if (version >= DarwinGeneration::Ios9)
+            return { 28, 104 };
         return version >= DarwinGeneration::Ios8 ? EventLayout { 28, 92 }
                                                  : EventLayout { 36, 88 };
     }

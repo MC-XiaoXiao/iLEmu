@@ -1733,6 +1733,8 @@ struct Arm64HostGles::LazySharedBatch : Arm64DisplayResources::ScanoutSource,
             if (auto errors = error.lock())
                 errors->record_gpu_failure(publication_order);
         }
+        if (ok)
+            storage->deferred->published_seed = storage->deferred->seed.load();
         publication_failed.store(!ok, std::memory_order_release);
         published.store(ok, std::memory_order_release);
         return ok;
@@ -1999,6 +2001,8 @@ struct Arm64HostGles::LazySharedStream {
                         if (auto error = active->error.lock())
                             error->record_gpu_failure(active->publication_order);
                     }
+                    if (ok && !active->rollback_image && active->healthy())
+                        active->storage->deferred->published_seed = active->storage->deferred->seed.load();
                     active->cleanup_failed.store(cleanup_failed, std::memory_order_release);
                     active->publication_failed.store(!ok, std::memory_order_release);
                     active->published.store(ok, std::memory_order_release);

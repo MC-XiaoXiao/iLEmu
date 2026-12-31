@@ -76,6 +76,7 @@ namespace {
             };
             std::uint64_t vtable = 0;
             std::size_t loop = 0, single = 0;
+            std::size_t reverse_loop = 0, reverse_single = 0;
             for (std::size_t i = 16; i + 4 <= code.size(); i += 4) {
                 const auto instruction = word(i);
                 if (instruction == 0xa903e6baU && // STP X26,X25,[X21,#0x38]
@@ -91,15 +92,32 @@ namespace {
                     const auto pc = (text->vm_address + i - 16) & ~0xfffULL;
                     const auto address = pc + static_cast<std::uint64_t>(delta * 4096) +
                         ((add >> 10) & 0xfffU) + 16U;
-                    if (address < data->vm_address || address - data->vm_address > data->file_size - 8U)
+                    // Split caches may place immutable C++ tables in __DATA_CONST.
+                    if (!std::ranges::any_of(image->segments(), [&](const auto& segment) {
+                            return (segment.name == "__DATA" || segment.name == "__DATA_CONST") &&
+                                segment.file_size >= 8 && address >= segment.vm_address &&
+                                address - segment.vm_address <= segment.file_size - 8;
+                        }))
                         continue;
                     if (vtable)
                         return std::nullopt;
                     vtable = address;
                 }
+                // The single-level path can precede the mip loop. Here
+                // X0 is hoisted above the TexSubImage/TexImage branch,
+                // and the loop indexes a spilled row-pitch array.
+                if (instruction == load_x8 && i >= 72 && matches(i - 72, 0xf9403e89U) &&
+                    matches(i - 52, 0xf9400360U) && matches(i + 4, 0x79407aa1U) &&
+                    matches(i + 12, 0x52800002U) && matches(i + 20, 0xf90007fcU) &&
+                    matches(i + 40, loop_branch))
+                    reverse_single = i;
                 if (instruction != load_x8 || !matches(i + 4, 0xf9400360U) ||
                     !matches(i + 8, 0x79407aa1U))
                     continue;
+                if (matches(i + 16, 0xf90007fcU) && matches(i + 28, 0xaa1903e2U) &&
+                    matches(i + 48, loop_branch) && matches(i + 60, 0xf9400fe9U) &&
+                    matches(i + 64, 0xf8797929U) && matches(i + 68, 0x9b08713cU))
+                    reverse_loop = i;
                 if (matches(i + 12, 0xf90007fcU) && matches(i + 24, 0xaa1903e2U) &&
                     matches(i + 48, loop_branch) && matches(i + 60, 0x8b394e89U) &&
                     matches(i + 64, 0xf9403d29U) && matches(i + 68, 0x9b08713cU))
@@ -108,13 +126,22 @@ namespace {
                     matches(i + 44, loop_branch) && i >= 76 && matches(i - 76, 0xf9403e89U))
                     single = i;
             }
-            if (!vtable || !loop || !single || single <= loop || single - loop > 512)
+            std::size_t single_return = 48;
+            if (reverse_loop && reverse_single && reverse_loop > reverse_single &&
+                reverse_loop - reverse_single <= 512) {
+                loop = reverse_loop;
+                single = reverse_single;
+                single_return = 44;
+            } else if (!loop || !single || single <= loop || single - loop > 512) {
+                return std::nullopt;
+            }
+            if (!vtable)
                 return std::nullopt;
             const auto address = text->vm_address;
             return Profile::QuartzCoreBitmap {
                 .uploads = { {
                     { address + loop, address + loop + 52, load_x8, loop_branch, true },
-                    { address + single, address + single + 48, load_x8, loop_branch, false },
+                    { address + single, address + single + single_return, load_x8, loop_branch, false },
                 } },
                 .vtable = vtable,
             };
@@ -478,6 +505,7 @@ EaglContextFirstArm64Profile::resolve_functions(const DyldSharedCache& cache,
         entry(*shared, "_gfxCreateSharedState"),
         entry(*shared, "_gfxRetainSharedStateAndHash"),
         entry(*shared, "_gfxReleaseSharedStateAndHash"), functions.slots };
+    host.get_version = entry(*gli, "_gliGetVersion");
     host.bind_view = entry(*gli, "_gliBindViewES");
     host.present_view = entry(*gli, "_gliPresentViewES");
     if (const auto surface = cache.find_image("/System/Library/PrivateFrameworks/IOSurface.framework/IOSurface")) {
