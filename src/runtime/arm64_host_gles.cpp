@@ -51,7 +51,12 @@ namespace {
 
     bool queries_program_limits(std::uint32_t query)
     {
-        return query == shader_compiler || query == gles_abi::maximum_texture_image_units ||
+        return query == gles_abi::maximum_vertex_attributes_query ||
+            query == gles_abi::maximum_vertex_uniform_vectors ||
+            query == gles_abi::maximum_fragment_uniform_vectors ||
+            query == gles_abi::maximum_varying_vectors ||
+            query == gles_abi::maximum_texture_anisotropy ||
+            query == shader_compiler || query == gles_abi::maximum_texture_image_units ||
             query == gles_abi::maximum_combined_texture_image_units;
     }
 
@@ -191,7 +196,12 @@ bool Arm64HostGles::install(AddressSpace64& memory, const Functions& functions,
     const std::array addresses { host.choose_pixel_format, host.destroy_pixel_format,
         host.create_context, functions.create_context_with_shared,
         functions.destroy_context, functions.get_integer, functions.set_integer,
-        host.create_shared, host.retain_shared, host.release_shared };
+        host.create_shared, host.retain_shared, host.release_shared,
+        host.bind_view, host.present_view };
+    if (!host.surface_id || host.surface_id > UINT64_MAX - slide ||
+        !memory.read32(host.surface_id + slide, MemoryPermission::Execute))
+        return false;
+    surface_id_ = host.surface_id + slide;
     std::array<std::uint32_t, entry_count> originals;
     for (std::size_t i = 0; i < addresses.size(); ++i) {
         if (!addresses[i] || addresses[i] > UINT64_MAX - slide ||
@@ -242,8 +252,8 @@ bool Arm64HostGles::install(AddressSpace64& memory, const Functions& functions,
         read_execute, 0, AddressSpace64::user_page_size);
     if (!page)
         return false;
-    static_assert(table_length * sizeof(trap) <= AddressSpace64::user_page_size);
-    std::array<std::uint32_t, table_length> gates;
+    static_assert((table_length + 1) * sizeof(trap) <= AddressSpace64::user_page_size);
+    std::array<std::uint32_t, table_length + 1> gates;
     gates.fill(trap);
     if (!memory.copy_in(*page, std::as_bytes(std::span { gates }))) {
         static_cast<void>(memory.unmap(*page, AddressSpace64::user_page_size));
@@ -294,6 +304,7 @@ std::shared_ptr<Arm64HostGles> Arm64HostGles::fork_without_contexts(Cpu64* cpu) 
     child->quartzcore_bitmap_ = quartzcore_bitmap_;
     child->programmable_slots_ = programmable_slots_;
     child->gateway_ = gateway_;
+    child->surface_id_ = surface_id_;
     child->string_addresses_ = string_addresses_;
     child->output_ = output_;
     if (cpu && gateway_ && !install_gles_overrides(*cpu, entries_, trap))
@@ -321,7 +332,8 @@ Arm64PerfDetail::Gl& Arm64HostGles::perf_gl(std::size_t operation)
         *out++ = "unknown";
         constexpr std::array<std::string_view, entry_count> native {
             "ChoosePixelFormat", "DestroyPixelFormat", "CreateContext", "CreateContextWithShared",
-            "DestroyContext", "GetInteger", "SetInteger", "CreateShared", "RetainShared", "ReleaseShared"
+            "DestroyContext", "GetInteger", "SetInteger", "CreateShared", "RetainShared", "ReleaseShared",
+            "BindViewES", "PresentViewES"
         };
         std::ranges::copy(native, out);
         return result;
@@ -335,7 +347,9 @@ Arm64PerfDetail::Gl& Arm64HostGles::perf_gl(std::size_t operation)
 bool Arm64HostGles::needs_gpu(Gl operation)
 {
     return operation == Gl::Clear ||
-        operation == Gl::RenderbufferStorage || operation == Gl::Flush ||
+        operation == Gl::RenderbufferStorage || operation == Gl::RenderbufferStorageMultisample ||
+        operation == Gl::ResolveMultisampleFramebufferAPPLE || operation == Gl::CompressedTexImage2D ||
+        operation == Gl::GenerateMipmap || operation == Gl::Flush ||
         operation == Gl::Finish || operation == Gl::ReadPixels ||
         operation == Gl::DrawArrays || operation == Gl::DrawElements ||
         operation == Gl::TexImage2D || operation == Gl::TexSubImage2D ||
@@ -370,7 +384,9 @@ bool Arm64HostGles::dispatch_gl(AddressSpace64& memory, Arm64State& cpu,
         if (current.server_wait && (operation == Gl::TexImage2D ||
                 operation == Gl::TexSubImage2D || operation == Gl::ReadPixels ||
                 operation == Gl::DeleteTextures || operation == Gl::DeleteRenderbuffers ||
-                operation == Gl::RenderbufferStorage || operation == Gl::FinishObjectApple ||
+                operation == Gl::RenderbufferStorage || operation == Gl::RenderbufferStorageMultisample ||
+                operation == Gl::GenerateMipmap || operation == Gl::CompressedTexImage2D ||
+                operation == Gl::ResolveMultisampleFramebufferAPPLE || operation == Gl::FinishObjectApple ||
                 operation == Gl::Finish) &&
             wait_before_cpu_access(current, thread)) {
             return true;
@@ -382,9 +398,9 @@ bool Arm64HostGles::dispatch_gl(AddressSpace64& memory, Arm64State& cpu,
                 wait_for_image(current, thread, texture->second->storage))
                 return true;
         }
-        if (operation == Gl::TexSubImage2D && static_cast<std::uint32_t>(cpu.x[1]) == gles_abi::texture_2d &&
+        if (operation == Gl::TexSubImage2D && texture_binding(static_cast<std::uint32_t>(cpu.x[1])) &&
             static_cast<std::uint32_t>(cpu.x[2]) == 0) {
-            const auto& texture = current.bindings()[0];
+            const auto& texture = current.bindings()[*texture_binding(static_cast<std::uint32_t>(cpu.x[1]))];
             if (texture && texture->storage) {
                 const auto reader = texture->storage->last_sample.lock();
                 if (reader && !reader->ready()) {
@@ -417,7 +433,7 @@ bool Arm64HostGles::dispatch_gl(AddressSpace64& memory, Arm64State& cpu,
         }
         const auto query = static_cast<std::uint32_t>(cpu.x[1]);
         const bool queries_program_support =
-            (operation == Gl::GetString && query == shading_language_version) ||
+            (operation == Gl::GetString && (query == shading_language_version || query == 0x1f03)) ||
             (operation == Gl::GetIntegerv && queries_program_limits(query));
         if (!group.probed_programs && ((operation >= Gl::ActiveTexture && operation != Gl::BlendFunc &&
                 operation != Gl::BlendColor && operation != Gl::PixelStore) || queries_program_support) &&
@@ -560,7 +576,7 @@ Arm64HostGles::SliceLocalResult Arm64HostGles::dispatch_slice_local(AddressSpace
         const auto name = static_cast<std::uint32_t>(cpu.x[2]);
         if (static_cast<std::uint32_t>(cpu.x[1]) == gles_abi::framebuffer &&
             (!name || local.framebuffers.contains(name)))
-            local.framebuffer = name;
+            local.read_framebuffer = local.framebuffer = name;
         else
             invoke();
         break;
@@ -614,11 +630,12 @@ Arm64HostGles::SliceLocalResult Arm64HostGles::dispatch_slice_local(AddressSpace
         break;
     }
     case Gl::GetString: {
-        const bool shading = static_cast<std::uint32_t>(cpu.x[1]) == shading_language_version;
-        if (shading && !group.probed_programs)
+        const auto name = static_cast<std::uint32_t>(cpu.x[1]);
+        const bool shader_strings = name == shading_language_version || name == 0x1f03;
+        if (shader_strings && !group.probed_programs)
             return SliceLocalResult::Declined;
         // First use builds and maps a page of strings outside the slice.
-        if (!string_addresses_[shading && group.programmable()][0])
+        if (!string_addresses_[shader_strings && group.programmable()][0])
             return SliceLocalResult::Declined;
         invoke();
         break;
@@ -686,6 +703,17 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
     if (svc != host_svc)
         return false;
     const auto pc = cpu.pc - 4U;
+    if (gateway_ && pc == gateway_ + table_length * 4U) {
+        if (!windows_.contains(thread) || windows_.at(thread).empty())
+            return false;
+        if (host_call_) {
+            host_waiters_.insert(thread);
+            cpu.pc = pc;
+        } else {
+            resume_window(memory, cpu, pid, thread, display);
+        }
+        return true;
+    }
     const auto entry = std::ranges::find(entries_, pc);
     const auto in_table = pc >= gateway_ && pc < gateway_ + table_length * 4U &&
                           (pc - gateway_) % 4U == 0;
@@ -741,21 +769,22 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
         try {
             // Native GLI calls also retry at the SVC boundary. Do not block
             // the session thread on an outstanding private writer.
-            if (operation == Entry::Destroy || operation == Entry::SetInteger) {
+            const bool view = operation == Entry::BindView || operation == Entry::PresentView;
+            if (operation == Entry::Destroy || operation == Entry::SetInteger || view) {
                 if (auto it = contexts_.find(cpu.x[0]); it != contexts_.end()) {
                     auto& current = it->second;
                     if (wait_before_cpu_access(current, thread)) {
                         cpu.pc = pc;
                         return true;
                     }
-                    if (operation == Entry::Destroy && wait_for_context_images(current, thread)) {
+                    if ((operation == Entry::Destroy || view) && wait_for_context_images(current, thread)) {
                         cpu.pc = pc;
                         return true;
                     }
                     auto& group = sharegroups_.at(current.sharegroup);
                     if (!group.pending_private_draws.empty()) {
                         const auto parameter = static_cast<std::uint32_t>(cpu.x[1]);
-                        bool wait = operation == Entry::Destroy;
+                        bool wait = operation == Entry::Destroy || view;
                         if (!wait && parameter == eagl_gli::iosurface_orientation) {
                             const auto target = memory.read32(cpu.x[2]);
                             const auto* image = target ? bound_image(current, *target) : nullptr;
@@ -768,21 +797,29 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                     }
                 }
             }
+            if (view && gpu_denied && (operation == Entry::PresentView || cpu.x[1])) {
+                cpu.x[0] = 0;
+                cpu.pc = cpu.x[30];
+                return true;
+            }
             const auto result = (gpu_denied && needs_gpu) ? bad_renderer
                 : native(memory, cpu, operation, pid, display, kernel, thread);
             if (host_call_) {
                 cpu.pc = pc;
                 return true;
             }
+            if (cpu.pc != pc + 4U)
+                return true; // Guest native-window callback, resumed through the extra gate.
             cpu.x[0] = result;
         } catch (const std::bad_alloc&) {
-            cpu.x[0] = operation == Entry::CreateShared ? 0 : bad_renderer;
+            cpu.x[0] = operation == Entry::CreateShared || operation == Entry::BindView ||
+                operation == Entry::PresentView ? 0 : bad_renderer;
         }
         report_entry(pid, operation, cpu.x[0], static_cast<std::uint32_t>(cpu.x[1]));
     } else if (in_table) {
         const auto slot = (pc - gateway_) / 4U;
         const auto operation = operations_[slot];
-        if (operation == Gl::Count || operation == Gl::RenderbufferStorageMultisample)
+        if (operation == Gl::Count)
             report_slot(pid, slot);
         const auto context = contexts_.find(cpu.x[0]);
         if (context != contexts_.end()) {
@@ -796,6 +833,8 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                     cpu.pc = pc;
                     return true;
                 }
+                if (cpu.pc != pc + 4U)
+                    return true;
             }
         } else {
             cpu.x[0] = operation == Gl::GetError ? gles_abi::invalid_operation : 0U;
@@ -810,6 +849,7 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
 
 void Arm64HostGles::forget_thread(std::uint32_t thread)
 {
+    windows_.erase(thread);
     host_waiters_.erase(thread);
     sync_waits_.erase(thread);
     std::erase_if(swap_results_, [thread](const auto& item) { return item.invocation.thread == thread; });
@@ -1028,7 +1068,7 @@ std::uint32_t Arm64HostGles::create_context(AddressSpace64& memory,
     return 0;
 }
 
-std::uint64_t Arm64HostGles::native(AddressSpace64& memory, const Arm64State& cpu,
+std::uint64_t Arm64HostGles::native(AddressSpace64& memory, Arm64State& cpu,
     Entry entry, std::uint32_t pid, Arm64DisplayResources& display,
     KernelSharedState* kernel, std::uint32_t thread)
 {
@@ -1086,7 +1126,64 @@ std::uint64_t Arm64HostGles::native(AddressSpace64& memory, const Arm64State& cp
                 static_cast<std::uint32_t>(x[1]), x[2], pid, display, kernel);
         }
         return bad_context;
+    case Entry::BindView:
+    case Entry::PresentView: {
+        const auto it = contexts_.find(x[0]);
+        if (it == contexts_.end())
+            return 0;
+        auto& ctx = it->second;
+        auto& buffers = sharegroups_.at(ctx.sharegroup).renderbuffers;
+        const auto rb = buffers.find(ctx.renderbuffer);
+        const bool present = entry == Entry::PresentView;
+        if (rb == buffers.end() || (present && !rb->second->window)) {
+            set_error(ctx, gles_abi::invalid_operation);
+            return 0;
+        }
+        auto& buffer = *rb->second;
+        if (!present && buffer.window && release_window(memory, cpu, thread, rb->second))
+            return 0;
+        if (!present && !x[1])
+            return 1;
+        if (!buffer.storage && (present || buffer.transposed_surface)) {
+            set_error(ctx, gles_abi::invalid_operation);
+            return 0;
+        }
+        if (buffer.storage && !publish_window(buffer, display)) {
+            record_gpu_failure(ctx);
+            return 0;
+        }
+        std::optional<std::vector<std::uint32_t>> retained;
+        if (present && buffer.retained) {
+            const auto& physical = buffer.transposed_surface ? buffer.transposed_surface : buffer.storage;
+            if (!physical || !physical->iosurface ||
+                !(retained = SurfaceStore::read_shared_argb(*physical->iosurface))) {
+                record_gpu_failure(ctx);
+                return 0;
+            }
+        }
+        using Step = WindowCall::Step;
+        auto& calls = windows_[thread];
+        calls.push_back({ present ? Step::Swap : Step::Attach, x[0], x[30],
+            present ? buffer.window : x[1], rb->second, present ? buffer.retained : bool(x[2] & 1),
+            present ? buffer.storage->internal_format : static_cast<std::uint32_t>(x[3]) });
+        auto& call = calls.back();
+        call.generation = ++buffer.window_generation;
+        call.retained_pixels = std::move(retained);
+        if (!window_call(memory, cpu, call, call.step)) {
+            calls.pop_back();
+            if (calls.empty())
+                windows_.erase(thread);
+            set_error(ctx, gles_abi::invalid_operation);
+        }
+        return 0;
+    }
     case Entry::Destroy:
+        if (const auto it = contexts_.find(x[0]); it != contexts_.end()) {
+            auto& buffers = sharegroups_.at(it->second.sharegroup).renderbuffers;
+            for (auto& [_, buffer] : buffers)
+                if (buffer->window_context == x[0] && release_window(memory, cpu, thread, buffer))
+                    return 0;
+        }
         if (const auto it = contexts_.find(x[0]); it != contexts_.end() && !publish_context(it->second)) {
             record_gpu_failure(it->second);
             return bad_renderer;
@@ -1297,8 +1394,8 @@ std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& contex
         if (!target)
             return bad_address;
         // The native selector resolves the bound image before reading the
-        // flag. This context implements the 2D texture and renderbuffer images.
-        if (*target != gles_abi::texture_2d && *target != gles_abi::renderbuffer)
+        // flag. Texture views can use either the 2D or rectangle binding.
+        if (!texture_binding(*target) && *target != gles_abi::renderbuffer)
             return 0;
         auto* image = bound_image(context, *target);
         if (!image || !*image)
@@ -1319,6 +1416,12 @@ std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& contex
     std::array<std::uint32_t, 9> words;
     if (!memory.copy_out(values, std::as_writable_bytes(std::span { words })))
         return bad_address;
+    return attach_surface(context, pid, display, words);
+}
+
+std::uint32_t Arm64HostGles::attach_surface(Context& context, std::uint32_t pid,
+    Arm64DisplayResources& display, const std::array<std::uint32_t, 9>& words)
+{
     if (words[7] != 0 || words[8] != 0)
         return bad_value;
     auto* image = bound_image(context, words[1]);
@@ -1338,8 +1441,15 @@ std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& contex
     auto storage = make_storage(words[3], words[4], format, {}, std::move(pages));
     if (!storage)
         return bad_renderer;
+    if (*image && !retire_image_view(*image))
+        return bad_renderer;
     storage->deferred = display.deferred_surface(*storage->iosurface);
-    *image = std::move(storage);
+    if (words[1] == gles_abi::renderbuffer) {
+        auto& buffers = sharegroups_.at(context.sharegroup).renderbuffers;
+        buffers.at(context.renderbuffer)->replace_storage(std::move(storage));
+    } else {
+        *image = std::move(storage);
+    }
     return 0;
 }
 
@@ -1354,8 +1464,8 @@ std::uint64_t Arm64HostGles::get_string(
         return 0;
     }
     const auto index = static_cast<std::size_t>(found - names.begin());
-    const bool shader_language = name == shading_language_version &&
-        sharegroups_.at(context.sharegroup).programmable();
+    const auto& limits = sharegroups_.at(context.sharegroup).limits;
+    const bool shader_language = (name == shading_language_version || name == 0x1f03) && limits.has_value();
     auto& addresses = string_addresses_[shader_language];
     if (addresses[index] != 0)
         return addresses[index];
@@ -1369,6 +1479,37 @@ std::uint64_t Arm64HostGles::get_string(
             extensions += ' ';
         extensions += "GL_OES_packed_depth_stencil";
     }
+    const auto supports = [&](Gl first, Gl last) {
+        for (auto slot = static_cast<unsigned>(first); slot <= static_cast<unsigned>(last); ++slot)
+            if (std::ranges::find(operations_, static_cast<Gl>(slot)) == operations_.end())
+                return false;
+        return true;
+    };
+    extensions += " GL_APPLE_texture_format_BGRA8888 GL_EXT_texture_rg";
+    if (supports(Gl::BindVertexArrayOES, Gl::IsVertexArrayOES))
+        extensions += " GL_OES_vertex_array_object";
+    if (supports(Gl::DiscardFramebufferEXT, Gl::DiscardFramebufferEXT))
+        extensions += " GL_EXT_discard_framebuffer";
+    if (supports(Gl::ResolveMultisampleFramebufferAPPLE, Gl::ResolveMultisampleFramebufferAPPLE))
+        extensions += " GL_APPLE_framebuffer_multisample";
+    if (supports(Gl::PushGroupMarkerEXT, Gl::InsertEventMarkerEXT))
+        extensions += " GL_EXT_debug_marker";
+    if (supports(Gl::LabelObjectEXT, Gl::GetObjectLabelEXT))
+        extensions += " GL_EXT_debug_label";
+    if (limits) {
+        if (supports(Gl::ProgramUniform1iEXT, Gl::ProgramUniformMatrix4fvEXT))
+            extensions += " GL_EXT_separate_shader_objects";
+        if (supports(Gl::CompressedTexImage2D, Gl::CompressedTexImage2D))
+            extensions += " GL_IMG_texture_compression_pvrtc";
+        if (limits->framebuffer_fetch)
+            extensions += " GL_EXT_shader_framebuffer_fetch";
+        if (limits->occlusion_query && supports(Gl::GenQueriesEXT, Gl::GetQueryivEXT))
+            extensions += " GL_EXT_occlusion_query_boolean";
+        if (limits->max_anisotropy > 1 && supports(Gl::TexParameterf, Gl::TexParameterf))
+            extensions += " GL_EXT_texture_filter_anisotropic";
+    }
+    if (extensions.starts_with(' '))
+        extensions.erase(0, 1);
     const std::array<std::string_view, names.size()> values {
         guest.vendor, guest.renderer, "OpenGL ES 2.0 iLEmu", extensions,
         shader_language ? "OpenGL ES GLSL ES 1.00 iLEmu" : ""
@@ -1448,7 +1589,7 @@ void Arm64HostGles::set_texture_parameter(Context& context, Texture& texture,
 }
 
 void Arm64HostGles::get_integerv(AddressSpace64& memory, Context& context,
-    std::uint32_t name, std::uint64_t output)
+    std::uint32_t name, std::uint64_t output, Gl kind)
 {
     using namespace gles_abi;
     constexpr std::uint32_t blend_destination_rgb = 0x80c8;
@@ -1460,7 +1601,66 @@ void Arm64HostGles::get_integerv(AddressSpace64& memory, Context& context,
     constexpr std::uint32_t implementation_color_read_format = 0x8b9b;
     std::array<std::uint32_t, 4> values { };
     std::size_t count = 1;
+    const auto& state = context.raster;
+    const auto& limits = sharegroups_.at(context.sharegroup).limits;
+    const auto fb = context.framebuffers.find(context.framebuffer);
+    const auto* frame = fb == context.framebuffers.end() ? nullptr : &fb->second;
+    std::array<float, 4> floats {};
+    bool real = false;
     switch (name) {
+    case 0x0d56:
+        if (frame && frame->depth && frame->depth->storage)
+            values[0] = frame->depth->storage->internal_format == depth_component16 ? 16 : 24;
+        break;
+    case 0x0d57: values[0] = frame && frame->stencil && frame->stencil->storage ? 8 : 0; break;
+    case max_samples_apple: values[0] = 4; break;
+    case samples:
+    case sample_buffers:
+        if (frame && frame->color)
+            values[0] = name == samples ? frame->color->samples : unsigned(frame->color->samples != 0);
+        break;
+    case maximum_vertex_attributes_query:
+        values[0] = limits ? std::min<std::uint32_t>(limits->vertex_attributes, maximum_vertex_attributes) : 0;
+        break;
+    case maximum_varying_vectors: values[0] = limits ? limits->varying_vectors : 0; break;
+    case maximum_fragment_uniform_vectors: values[0] = limits ? limits->fragment_uniform_vectors : 0; break;
+    case maximum_vertex_uniform_vectors: values[0] = limits ? limits->vertex_uniform_vectors : 0; break;
+    case maximum_cube_map_texture_size: values[0] = maximum_target_dimension; break;
+    case maximum_texture_anisotropy: real = true; floats[0] = limits ? limits->max_anisotropy : 1; break;
+    case array_buffer_binding: values[0] = context.array ? context.array->name : 0; break;
+    case element_array_buffer_binding: values[0] = context.vao().elements ? context.vao().elements->name : 0; break;
+    case vertex_array_binding_oes: values[0] = context.vao_name; break;
+    case read_framebuffer_binding_apple: values[0] = context.read_framebuffer; break;
+    case blend_equation_rgb: values[0] = state.blend_equation_rgb; break;
+    case blend_equation_alpha: values[0] = state.blend_equation_alpha; break;
+    case 0x8005: real = true; floats = context.blend_constant; count = 4; break;
+    case 0x0c22:
+        real = true;
+        count = 4;
+        for (unsigned j = 0; j < 4; ++j)
+            floats[j] = float((context.color >> ((2U - j) % 4 * 8)) & 255) / 255;
+        break;
+    case line_width_query: real = true; floats[0] = state.line_width; break;
+    case 0x8038: real = true; floats[0] = state.polygon_factor; break;
+    case 0x2a00: real = true; floats[0] = state.polygon_units; break;
+    case cull_face_mode: values[0] = state.cull_mode; break;
+    case front_face_query: values[0] = state.front_face; break;
+    case depth_range: real = true; count = 2; floats[1] = state.depth.range_far; break;
+    case 0xb73: real = true; floats[0] = context.clear_depth; break;
+    case 0xb74: values[0] = state.depth.function; break;
+    case 0xb91: values[0] = context.clear_stencil; break;
+    case 0xb92: values[0] = state.stencil_func_front; break;
+    case 0xb93: values[0] = state.stencil_value_mask_front; break;
+    case 0xb94: values[0] = state.stencil_fail_front; break;
+    case 0xb95: values[0] = state.stencil_zfail_front; break;
+    case 0xb96: values[0] = state.stencil_zpass_front; break;
+    case 0xb97: values[0] = static_cast<std::uint32_t>(state.stencil_ref_front); break;
+    case 0x8800: values[0] = state.stencil_func_back; break;
+    case 0x8801: values[0] = state.stencil_fail_back; break;
+    case 0x8802: values[0] = state.stencil_zfail_back; break;
+    case 0x8803: values[0] = state.stencil_zpass_back; break;
+    case 0x8ca3: values[0] = static_cast<std::uint32_t>(state.stencil_ref_back); break;
+    case 0x8ca4: values[0] = state.stencil_value_mask_back; break;
     case pack_alignment: values[0] = context.pack_alignment; break;
     case unpack_alignment: values[0] = context.unpack.alignment; break;
     case unpack_row_length: values[0] = context.unpack.row_length; break;
@@ -1516,11 +1716,11 @@ void Arm64HostGles::get_integerv(AddressSpace64& memory, Context& context,
         break;
     case blend_source_rgb:
     case blend_source_alpha:
-        values[0] = context.blend_source;
+        values[0] = name == blend_source_alpha && state.blend_alpha ? (*state.blend_alpha)[0] : context.blend_source;
         break;
     case blend_destination_rgb:
     case blend_destination_alpha:
-        values[0] = context.blend_destination;
+        values[0] = name == blend_destination_alpha && state.blend_alpha ? (*state.blend_alpha)[1] : context.blend_destination;
         break;
     case depth_write_mask:
         values[0] = context.depth_mask;
@@ -1553,7 +1753,28 @@ void Arm64HostGles::get_integerv(AddressSpace64& memory, Context& context,
         values[0] = sharegroups_.at(context.sharegroup).programmable();
         break;
     default:
-        return set_error(context, invalid_enum);
+        if (const auto enabled = context.enabled(name))
+            values[0] = *enabled;
+        else
+            return set_error(context, invalid_enum);
+    }
+    if (kind == Gl::GetBooleanv) {
+        std::array<std::uint8_t, 4> flags {};
+        for (std::size_t j = 0; j < count; ++j)
+            flags[j] = real ? floats[j] != 0 : values[j] != 0;
+        if (!memory.write(output, std::as_bytes(std::span { flags }.first(count))))
+            set_error(context, invalid_value);
+        return;
+    }
+    for (std::size_t j = 0; j < count; ++j) {
+        if (kind == Gl::GetFloatv)
+            values[j] = std::bit_cast<std::uint32_t>(real ? floats[j] : float(std::bit_cast<std::int32_t>(values[j])));
+        else if (real) {
+            const double scale = name == 0x8005 || name == 0xc22 || name == 0xb73 || name == depth_range ? INT32_MAX : 1;
+            const auto value = std::isnan(floats[j]) ? 0.0 : std::round(floats[j] * scale);
+            values[j] = static_cast<std::uint32_t>(static_cast<std::int32_t>(
+                std::clamp(value, double(INT32_MIN), double(INT32_MAX))));
+        }
     }
     // GLint remains a 32-bit user value in the LP64 ABI.
     if (output == 0 || !memory.write(output, std::as_bytes(std::span { values }.first(count))))
@@ -1659,7 +1880,9 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     const auto arg = [&](std::size_t index) { return static_cast<std::uint32_t>(cpu.x[index]); };
     const auto integer = [&](std::size_t index) { return std::bit_cast<std::int32_t>(arg(index)); };
     auto& group = sharegroups_.at(context.sharegroup);
-    if (operation >= Gl::ActiveTexture && operation < Gl::Count &&
+    if (operation >= Gl::BindBuffer && operation < Gl::GenerateMipmap && operation != Gl::BlendFuncSeparate)
+        return state_gl(memory, cpu, context, operation, thread, display);
+    if (operation >= Gl::ActiveTexture && operation < Gl::Count && operation != Gl::BlendFuncSeparate &&
         operation != Gl::DrawArrays && operation != Gl::DrawElements &&
         operation != Gl::BlendFunc && operation != Gl::BlendColor &&
         operation != Gl::PixelStore)
@@ -1764,11 +1987,14 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         return set_texture_parameter(context, *texture, arg(2), arg(3));
     }
     case Gl::BindFramebuffer:
-        if (arg(1) != framebuffer)
+        if (arg(1) != framebuffer && arg(1) != read_framebuffer_apple && arg(1) != draw_framebuffer_apple)
             return set_error(context, invalid_enum);
         if (arg(2))
             context.framebuffers.try_emplace(arg(2));
-        context.framebuffer = arg(2);
+        if (arg(1) != read_framebuffer_apple)
+            context.framebuffer = arg(2);
+        if (arg(1) != draw_framebuffer_apple)
+            context.read_framebuffer = arg(2);
         return;
     case Gl::BindRenderbuffer:
         if (arg(1) != renderbuffer)
@@ -1821,10 +2047,15 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                 // Pending draws retain their storage independently of FBO
                 // membership, including after detach or framebuffer deletion.
                 context.framebuffers.erase(*name);
+                if (context.read_framebuffer == *name)
+                    context.read_framebuffer = 0;
                 if (context.framebuffer == *name)
                     context.framebuffer = 0;
             } else if (const auto found = group.renderbuffers.find(*name);
                        found != group.renderbuffers.end()) {
+                if (found->second->window && (wait_for_image(context, thread, found->second->storage) ||
+                        release_window(memory, cpu, thread, found->second)))
+                    return;
                 if (!retire_image_view(found->second->storage))
                     return record_gpu_failure(context);
                 if (context.renderbuffer == *name)
@@ -1844,12 +2075,12 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         return;
     }
     case Gl::FramebufferRenderbuffer: {
-        if (arg(1) != framebuffer ||
+        if ((arg(1) != framebuffer && arg(1) != read_framebuffer_apple && arg(1) != draw_framebuffer_apple) ||
             (arg(2) != color_attachment0 && arg(2) != depth_attachment &&
                 arg(2) != stencil_attachment) ||
             arg(3) != renderbuffer)
             return set_error(context, invalid_enum);
-        const auto fb = context.framebuffers.find(context.framebuffer);
+        const auto fb = context.framebuffers.find(arg(1) == read_framebuffer_apple ? context.read_framebuffer : context.framebuffer);
         if (fb == context.framebuffers.end())
             return set_error(context, invalid_operation);
         auto& attachment = arg(2) == depth_attachment ? fb->second.depth
@@ -1865,9 +2096,9 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         return;
     }
     case Gl::FramebufferTexture: {
-        if (arg(1) != framebuffer || arg(2) != color_attachment0)
+        if ((arg(1) != framebuffer && arg(1) != read_framebuffer_apple && arg(1) != draw_framebuffer_apple) || arg(2) != color_attachment0)
             return set_error(context, invalid_enum);
-        const auto fb = context.framebuffers.find(context.framebuffer);
+        const auto fb = context.framebuffers.find(arg(1) == read_framebuffer_apple ? context.read_framebuffer : context.framebuffer);
         if (fb == context.framebuffers.end())
             return set_error(context, invalid_operation);
         std::shared_ptr<Texture> texture;
@@ -1885,49 +2116,62 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         fb->second.color_texture = std::move(texture);
         return;
     }
-    case Gl::RenderbufferStorage: {
-        const auto format = arg(2);
-        if (arg(1) != renderbuffer || (format != rgba8 && format != depth_component24 &&
+    case Gl::RenderbufferStorage:
+    case Gl::RenderbufferStorageMultisample: {
+        const bool multi = operation == Gl::RenderbufferStorageMultisample;
+        const auto count = multi ? arg(2) : 0U;
+        if (count > 4)
+            return set_error(context, invalid_value);
+        const auto format = arg(multi ? 3 : 2);
+        const auto width = arg(multi ? 4 : 3), height = arg(multi ? 5 : 4);
+        const bool color = format == rgba8 || format == 0x8d62 || format == 0x8056 || format == 0x8057;
+        const bool depth_only = format == depth_component24 || format == depth_component16;
+        if (arg(1) != renderbuffer || (!color && !depth_only &&
                 format != stencil_index8 && format != depth24_stencil8))
             return set_error(context, invalid_enum);
         const auto rb = group.renderbuffers.find(context.renderbuffer);
         if (rb == group.renderbuffers.end())
             return set_error(context, invalid_operation);
-        if (integer(3) < 0 || integer(4) < 0 || arg(3) > maximum_target_dimension ||
-            arg(4) > maximum_target_dimension)
+        if (width > maximum_target_dimension ||
+            height > maximum_target_dimension)
             return set_error(context, invalid_value);
-        if ((format == depth_component24 && !renderer_->supports_depth24()) ||
+        if ((depth_only && !renderer_->supports_depth24()) ||
             (format == stencil_index8 && !renderer_->supports_stencil8()) ||
             (format == depth24_stencil8 && !renderer_->supports_depth24_stencil8()))
             return set_error(context, invalid_enum);
+        if (rb->second->window && (wait_for_image(context, thread, rb->second->storage) ||
+                release_window(memory, cpu, thread, rb->second)))
+            return;
         if (!retire_image_view(rb->second->storage))
             return record_gpu_failure(context);
-        if (!arg(3) || !arg(4)) {
-            rb->second->storage.reset();
-        } else if (format != rgba8) {
-            auto storage = std::make_shared<Storage>();
-            if (format == depth_component24) {
-                storage->depth = renderer_->create_depth24(arg(3), arg(4));
+        std::shared_ptr<Storage> storage;
+        if (width && height && !color) {
+            storage = std::make_shared<Storage>();
+            if (depth_only) {
+                storage->depth = renderer_->create_depth24(width, height);
             } else if (format == stencil_index8) {
-                storage->stencil = renderer_->create_stencil8(arg(3), arg(4));
+                storage->stencil = renderer_->create_stencil8(width, height);
             } else {
-                auto packed = renderer_->create_depth24_stencil8(arg(3), arg(4));
+                auto packed = renderer_->create_depth24_stencil8(width, height);
                 storage->depth = std::move(packed.depth);
                 storage->stencil = std::move(packed.stencil);
             }
             if ((format != stencil_index8 && !storage->depth) ||
-                (format != depth_component24 && !storage->stencil))
+                (!depth_only && !storage->stencil))
                 return set_error(context, out_of_memory);
-            storage->width = arg(3);
-            storage->height = arg(4);
-            storage->internal_format = format;
-            rb->second->storage = std::move(storage);
-        } else {
-            auto storage = make_storage(arg(3), arg(4), surface_pixel_format_bgra);
+            storage->width = width;
+            storage->height = height;
+        } else if (width && height) {
+            storage = make_storage(width, height, surface_pixel_format_bgra);
             if (!storage)
                 return set_error(context, out_of_memory);
-            rb->second->storage = std::move(storage);
         }
+        if (storage)
+            storage->internal_format = format;
+        rb->second->replace_storage(std::move(storage));
+        rb->second->samples = count;
+        rb->second->depth_clears.reset();
+        rb->second->stencil_clears.reset();
         return;
     }
     case Gl::RenderbufferParameter: {
@@ -1939,10 +2183,11 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         const auto& storage = rb->second->storage;
         std::uint32_t value;
         switch (arg(2)) {
+        case renderbuffer_samples_apple: value = rb->second->samples; break;
         case 0x8d42: value = storage ? storage->width : 0; break;
         case 0x8d43: value = storage ? storage->height : 0; break;
         case 0x8d44: value = storage ? storage->internal_format : rgba8; break;
-        case 0x8d50: value = storage && storage->depth ? 24 : 0; break;
+        case 0x8d50: value = storage && storage->depth ? (storage->internal_format == depth_component16 ? 16 : 24) : 0; break;
         case 0x8d51: value = storage && storage->stencil ? 8 : 0; break;
         default: return set_error(context, invalid_enum);
         }
@@ -1984,6 +2229,10 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     case Gl::Enable:
     case Gl::Disable:
         switch (arg(1)) {
+        case 0xb71: context.raster.depth.test = operation == Gl::Enable; return;
+        case 0xb90: context.raster.stencil_test = operation == Gl::Enable; return;
+        case cull_face: context.raster.cull_enabled = operation == Gl::Enable; return;
+        case polygon_offset_fill: context.polygon_offset = operation == Gl::Enable; return;
         case dither:
             context.dither_enabled = operation == Gl::Enable;
             return;
@@ -2000,11 +2249,23 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         for (std::size_t i = 0; i < context.blend_constant.size(); ++i)
             context.blend_constant[i] = clamped_channel(cpu.v[i][0]);
         return;
+    case Gl::BlendFuncSeparate:
     case Gl::BlendFunc: {
         const auto source = arg(1);
         const auto destination = arg(2);
         if (!valid_blend_factor(source, true) || !valid_blend_factor(destination, false))
             return set_error(context, invalid_enum);
+        const auto color = [](auto v) { return v == 0x8001 || v == 0x8002; };
+        const auto alpha_factor = [](auto v) { return v == 0x8003 || v == 0x8004; };
+        if ((color(source) && alpha_factor(destination)) || (color(destination) && alpha_factor(source)))
+            return set_error(context, invalid_operation);
+        if (operation == Gl::BlendFuncSeparate) {
+            if (!valid_blend_factor(arg(3), true) || !valid_blend_factor(arg(4), false))
+                return set_error(context, invalid_enum);
+            context.raster.blend_alpha = std::array { arg(3), arg(4) };
+        } else {
+            context.raster.blend_alpha.reset();
+        }
         context.blend_source = source;
         context.blend_destination = destination;
         return;
@@ -2040,7 +2301,6 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             std::min(integer(3), static_cast<std::int32_t>(maximum_target_dimension)),
             std::min(integer(4), static_cast<std::int32_t>(maximum_target_dimension)) };
         return;
-    case Gl::RenderbufferStorageMultisample:
     case Gl::Count:
         return set_error(context, invalid_operation);
     default:
@@ -2069,7 +2329,9 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             record_gpu_failure(context);
         return;
     }
-    const auto buffer = context.framebuffers.find(context.framebuffer);
+    const bool use_read_framebuffer = operation == Gl::ReadPixels ||
+        (operation == Gl::FramebufferStatus && arg(1) == read_framebuffer_apple);
+    const auto buffer = context.framebuffers.find(use_read_framebuffer ? context.read_framebuffer : context.framebuffer);
     const auto* attachments = buffer == context.framebuffers.end() ? nullptr : &buffer->second;
     const bool has_color = attachments && (attachments->color || attachments->color_texture);
     const auto target = attachments ? attachments->color_storage() : nullptr;
@@ -2092,11 +2354,17 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         const auto mismatched = [&](const auto& storage) {
             return storage && (base->width != storage->width || base->height != storage->height);
         };
+        const auto count = attachments->color ? attachments->color->samples
+            : attachments->color_texture ? 0U
+            : attachments->depth ? attachments->depth->samples : attachments->stencil->samples;
         if (mismatched(depth) || mismatched(stencil))
             status = incomplete_dimensions;
+        else if ((depth && attachments->depth->samples != count) ||
+                 (stencil && attachments->stencil->samples != count))
+            status = 0x8d56; // GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE_APPLE
     }
     if (operation == Gl::FramebufferStatus) {
-        if (arg(1) != framebuffer) {
+        if (arg(1) != framebuffer && arg(1) != draw_framebuffer_apple && arg(1) != read_framebuffer_apple) {
             cpu.x[0] = 0;
             return set_error(context, invalid_enum);
         }
@@ -2151,6 +2419,29 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                     : full;
             if (!area.width || !area.height)
                 return;
+            if (clear_color && target->iosurface && wait_before_surface_write(context, thread, target))
+                return;
+            // EGL replays only clears newer than the target's attachment generation.
+            // Keep snapshots immutable for packets already admitted to the FIFO.
+            std::optional<std::array<std::int32_t, 4>> clear_box;
+            if (context.scissor)
+                clear_box = context.scissor_rectangle;
+            const auto remember = [&](auto& history, auto clear, bool full_mask) {
+                using List = typename std::remove_reference_t<decltype(history)>::element_type;
+                clear.generation = history && !history->empty() ? history->back().generation + 1 : 1;
+                if (!history)
+                    history = std::make_shared<List>();
+                else if (!history.unique())
+                    history = std::make_shared<List>(*history);
+                if (!clear_box && full_mask)
+                    history->clear();
+                history->push_back(clear);
+            };
+            if (clear_depth)
+                remember(attachments->depth->depth_clears, GlesDepthClear { 0, context.clear_depth, clear_box }, true);
+            if (clear_stencil)
+                remember(attachments->stencil->stencil_clears,
+                    GlesStencilClear { 0, context.clear_stencil, stencil_mask, clear_box }, stencil_mask == 255);
             GlesAttachmentClear planes;
             if (clear_depth) {
                 planes.depth = depth->depth;
@@ -2165,8 +2456,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                 planes.region = area;
             if (!clear_color || !target->iosurface)
                 return clear_private(context, thread, clear_color ? target : nullptr, area, planes);
-            if (wait_before_surface_write(context, thread, target) ||
-                defer_clear(context, thread, display, target, area, planes))
+            if (defer_clear(context, thread, display, target, area, planes))
                 return;
             if (wait_before_cpu_access(context, thread) || wait_for_image(context, thread, target))
                 return;

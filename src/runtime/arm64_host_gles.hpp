@@ -5,6 +5,7 @@
 #pragma once
 
 #include "arm64_perf.hpp"
+#include "graphics/gles_rasterizer.hpp"
 #include "graphics/gles_pixel_unpack.hpp"
 #include "graphics/gles_program_renderer.hpp"
 #include "graphics/gles_resources.hpp"
@@ -27,6 +28,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ilemu {
@@ -76,13 +78,39 @@ public:
         "_glUniform1i", "_glVertexAttribPointer", "_glEnableVertexAttribArray",
         "_glDrawArrays"
     };
-    static constexpr std::array<std::string_view, 20> extension_gl_symbols {
+    static constexpr std::array<std::string_view, 96> extension_gl_symbols {
         "_glDisableVertexAttribArray", "_glDrawElements", "_glBlendFunc",
         "_glUniform4fv", "_glUniformMatrix4fv", "_glBindAttribLocation",
         "_glFinishObjectAPPLE", "_glFenceSync", "_glIsSync", "_glDeleteSync",
         "_glClientWaitSync", "_glGetSynciv", "_glPixelStorei", "_glUniform2fv",
         "_glUniform3fv", "_glBlendColor", "_glUniformMatrix3fv", "_glUniform4f",
-        "_glTexSubImage2D", "_glWaitSync"
+        "_glTexSubImage2D", "_glWaitSync",
+        "_glBindBuffer", "_glDeleteBuffers", "_glGenBuffers",
+        "_glBufferData", "_glBufferSubData", "_glIsBuffer",
+        "_glGetBufferParameteriv", "_glBindVertexArrayOES", "_glDeleteVertexArraysOES",
+        "_glGenVertexArraysOES", "_glIsVertexArrayOES", "_glEnableClientState",
+        "_glBlendFuncSeparate", "_glBlendEquation", "_glBlendEquationSeparate",
+        "_glDepthFunc", "_glLineWidth", "_glPolygonOffset",
+        "_glStencilFunc", "_glStencilOp", "_glStencilFuncSeparate",
+        "_glStencilOpSeparate", "_glCullFace", "_glFrontFace",
+        "_glGetBooleanv", "_glGetFloatv", "_glIsEnabled",
+        "_glGetVertexAttribiv", "_glGetVertexAttribPointerv", "_glGetFramebufferAttachmentParameteriv",
+        "_glResolveMultisampleFramebufferAPPLE", "_glDiscardFramebufferEXT", "_glGenQueriesEXT",
+        "_glDeleteQueriesEXT", "_glBeginQueryEXT", "_glEndQueryEXT",
+        "_glGetQueryObjectuivEXT", "_glIsQueryEXT", "_glGetQueryivEXT",
+        "_glLabelObjectEXT", "_glGetObjectLabelEXT", "_glPushGroupMarkerEXT",
+        "_glPopGroupMarkerEXT", "_glInsertEventMarkerEXT", "_glTexParameterf",
+        "_glGenerateMipmap", "_glCompressedTexImage2D", "_glValidateProgram",
+        "_glDetachShader", "_glVertexAttrib1f", "_glVertexAttrib2f",
+        "_glVertexAttrib3f", "_glVertexAttrib4f", "_glVertexAttrib1fv",
+        "_glVertexAttrib2fv", "_glVertexAttrib3fv", "_glVertexAttrib4fv",
+        "_glUniform1f", "_glUniform2f", "_glUniform3f",
+        "_glUniform1fv", "_glUniform1iv", "_glUniform2iv",
+        "_glUniform3iv", "_glUniform4iv", "_glUniformMatrix2fv",
+        "_glProgramUniform1iEXT", "_glProgramUniform1fEXT", "_glProgramUniform1ivEXT",
+        "_glProgramUniform1fvEXT", "_glProgramUniform2fvEXT", "_glProgramUniform3fvEXT",
+        "_glProgramUniform4fvEXT", "_glProgramUniformMatrix2fvEXT", "_glProgramUniformMatrix3fvEXT",
+        "_glProgramUniformMatrix4fvEXT"
     };
 
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
@@ -125,7 +153,7 @@ private:
     friend class Arm64GlesBridge;
 
     enum class Entry : std::size_t { Choose, DestroyFormat, Create, CreateWithShared,
-        Destroy, GetInteger, SetInteger, CreateShared, RetainShared, ReleaseShared, Count };
+        Destroy, GetInteger, SetInteger, CreateShared, RetainShared, ReleaseShared, BindView, PresentView, Count };
     enum class Gl : std::size_t { Clear, ClearColor, BindFramebuffer, BindRenderbuffer,
         FramebufferRenderbuffer, FramebufferTexture, FramebufferStatus, RenderbufferStorage,
         RenderbufferStorageMultisample, DeleteFramebuffers, DeleteRenderbuffers, Enable,
@@ -142,7 +170,26 @@ private:
         Uniform4fv, UniformMatrix4fv, BindAttribLocation,
         FinishObjectApple, FenceSync, IsSync, DeleteSync, ClientWaitSync, GetSyncIv,
         PixelStore, Uniform2fv, Uniform3fv, BlendColor, UniformMatrix3fv, Uniform4f, TexSubImage2D,
-        WaitSync, Count };
+        WaitSync,
+        BindBuffer, DeleteBuffers, GenBuffers, BufferData,
+        BufferSubData, IsBuffer, GetBufferParameteriv, BindVertexArrayOES,
+        DeleteVertexArraysOES, GenVertexArraysOES, IsVertexArrayOES, EnableClientState,
+        BlendFuncSeparate, BlendEquation, BlendEquationSeparate, DepthFunc,
+        LineWidth, PolygonOffset, StencilFunc, StencilOp,
+        StencilFuncSeparate, StencilOpSeparate, CullFace, FrontFace,
+        GetBooleanv, GetFloatv, IsEnabled, GetVertexAttribiv,
+        GetVertexAttribPointerv, GetFramebufferAttachmentParameteriv, ResolveMultisampleFramebufferAPPLE, DiscardFramebufferEXT,
+        GenQueriesEXT, DeleteQueriesEXT, BeginQueryEXT, EndQueryEXT,
+        GetQueryObjectuivEXT, IsQueryEXT, GetQueryivEXT, LabelObjectEXT,
+        GetObjectLabelEXT, PushGroupMarkerEXT, PopGroupMarkerEXT, InsertEventMarkerEXT,
+        TexParameterf, GenerateMipmap, CompressedTexImage2D, ValidateProgram,
+        DetachShader, VertexAttrib1f, VertexAttrib2f, VertexAttrib3f,
+        VertexAttrib4f, VertexAttrib1fv, VertexAttrib2fv, VertexAttrib3fv,
+        VertexAttrib4fv, Uniform1f, Uniform2f, Uniform3f,
+        Uniform1fv, Uniform1iv, Uniform2iv, Uniform3iv,
+        Uniform4iv, UniformMatrix2fv, ProgramUniform1iEXT, ProgramUniform1fEXT,
+        ProgramUniform1ivEXT, ProgramUniform1fvEXT, ProgramUniform2fvEXT, ProgramUniform3fvEXT,
+        ProgramUniform4fvEXT, ProgramUniformMatrix2fvEXT, ProgramUniformMatrix3fvEXT, ProgramUniformMatrix4fvEXT, Count };
     static constexpr auto entry_count = static_cast<std::size_t>(Entry::Count);
     static constexpr auto gl_count = static_cast<std::size_t>(Gl::Count);
     static constexpr auto fixed_gl_count = static_cast<std::size_t>(Gl::ActiveTexture);
@@ -186,7 +233,36 @@ private:
         [[nodiscard]] bool ensure_publication_target();
         ~Storage();
     };
-    struct Renderbuffer { std::shared_ptr<Storage> storage; };
+    struct Renderbuffer {
+        std::shared_ptr<Storage> storage;
+        // A window with exchanged axes needs a logical render target.
+        // Ordinary windows render straight into their IOSurface view.
+        std::shared_ptr<Storage> transposed_surface;
+        std::uint64_t window {}, window_context {}, window_generation {};
+        bool retained {};
+        std::uint32_t samples {};
+        std::shared_ptr<std::vector<GlesDepthClear>> depth_clears;
+        std::shared_ptr<std::vector<GlesStencilClear>> stencil_clears;
+
+        // The physical view belongs to exactly one logical target. A rebind
+        // also supersedes any acquire still running in a guest callback.
+        void replace_storage(std::shared_ptr<Storage> image,
+            std::shared_ptr<Storage> physical = {})
+        {
+            ++window_generation;
+            transposed_surface = std::move(physical);
+            storage = std::move(image);
+        }
+    };
+    struct Buffer {
+        std::uint32_t name, usage { 0x88e4 };
+        std::vector<std::byte> bytes;
+    };
+    struct Query {
+        std::uint32_t target {};
+        std::shared_ptr<std::atomic<bool>> passed;
+        std::shared_ptr<const GlesWorkCompletion> completion;
+    };
     struct Texture {
         std::uint32_t name;
         std::uint32_t target;
@@ -227,6 +303,8 @@ private:
         bool failed {};
     };
     struct Sharegroup {
+        std::map<std::uint32_t, std::shared_ptr<Buffer>> buffers;
+        std::uint32_t next_buffer { 1 };
         std::map<std::uint32_t, std::shared_ptr<Renderbuffer>> renderbuffers;
         std::map<std::uint32_t, std::shared_ptr<Texture>> textures;
         std::map<std::uint64_t, std::shared_ptr<const GlesWorkCompletion>> syncs;
@@ -278,7 +356,8 @@ private:
     struct Context {
         struct VertexArray {
             std::uint64_t address { };
-            std::uint32_t size { }, stride { }, type { };
+            std::shared_ptr<Buffer> buffer;
+            std::uint32_t size { 4 }, stride {}, type { gles_abi::float_type };
             bool enabled { }, normalized { };
         };
         std::uint64_t id {}, sharegroup { };
@@ -286,7 +365,28 @@ private:
         std::array<std::array<std::shared_ptr<Texture>, 2>,
             gles_abi::programmable_texture_unit_count> texture_units;
         std::size_t active_unit { };
-        std::array<VertexArray, gles_abi::maximum_vertex_attributes> vertices;
+        struct Vao {
+            std::array<VertexArray, gles_abi::maximum_vertex_attributes> vertices;
+            std::shared_ptr<Buffer> elements;
+            bool bound {};
+        };
+        Vao default_vao;
+        std::map<std::uint32_t, Vao> vaos;
+        std::uint32_t vao_name {}, next_vao { 1 };
+        Vao& vao() { return vao_name ? vaos.at(vao_name) : default_vao; }
+        std::shared_ptr<Buffer> array;
+        std::array<std::array<float, 4>, gles_abi::maximum_vertex_attributes> constants = [] {
+            std::array<std::array<float, 4>, gles_abi::maximum_vertex_attributes> result {};
+            for (auto& v : result) v[3] = 1;
+            return result;
+        }();
+        std::uint32_t read_framebuffer {}, next_query { 1 }, active_query {};
+        std::map<std::uint32_t, Query> queries;
+        std::map<std::pair<std::uint32_t, std::uint32_t>, std::string> labels;
+        std::vector<std::string> debug_groups;
+        GlesRasterState raster;
+        bool polygon_offset {};
+        std::optional<bool> enabled(std::uint32_t cap) const;
         std::uint32_t program { };
         GlesPixelUnpack unpack;
         bool unpack_layout_explicit { };
@@ -327,7 +427,7 @@ private:
         // timed waits and multi-source waits must remain independently pollable.
         std::shared_ptr<const GlesWorkCompletion> blocked_on {};
     };
-    [[nodiscard]] std::uint64_t native(AddressSpace64&, const Arm64State&, Entry,
+    [[nodiscard]] std::uint64_t native(AddressSpace64&, Arm64State&, Entry,
         std::uint32_t pid, Arm64DisplayResources&, KernelSharedState*, std::uint32_t thread);
     [[nodiscard]] std::uint32_t choose_pixel_format(AddressSpace64&,
         std::uint64_t output, std::uint64_t attributes, std::uint32_t pid);
@@ -438,7 +538,7 @@ private:
     void cancel_pending_swap();
     [[nodiscard]] bool refresh_sampled_texture(Sharegroup&, const Texture&);
     [[nodiscard]] std::uint64_t get_string(AddressSpace64&, Context&, std::uint32_t name);
-    void get_integerv(AddressSpace64&, Context&, std::uint32_t name, std::uint64_t output);
+    void get_integerv(AddressSpace64&, Context&, std::uint32_t name, std::uint64_t output, Gl kind = Gl::GetIntegerv);
     static void set_error(Context&, std::uint32_t);
     static void record_gpu_failure(Context&, std::uint32_t error = gles_abi::invalid_operation);
     bool wait_before_cpu_access(Context&, std::uint32_t thread);
@@ -451,7 +551,26 @@ private:
     std::array<Gl, table_length> operations_ { };
     std::optional<EaglContextFirstArm64Profile::QuartzCoreBitmap> quartzcore_bitmap_;
     std::array<std::array<std::uint64_t, 5>, 2> string_addresses_ { };
-    std::uint64_t gateway_ { }, pixel_format_ { };
+    std::uint64_t gateway_ { }, pixel_format_ { }, surface_id_ {};
+    struct WindowCall {
+        enum class Step { Attach, Properties, Acquire, Identify, Swap, Fail, Release };
+        Step step;
+        std::uint64_t context, link, window;
+        std::shared_ptr<Renderbuffer> buffer;
+        bool retained;
+        std::uint32_t format, properties {};
+        std::uint64_t retry_pc {}, generation {};
+        std::array<std::uint64_t, 8> arguments {};
+        std::optional<std::vector<std::uint32_t>> retained_pixels {};
+    };
+    std::map<std::uint32_t, std::vector<WindowCall>> windows_;
+    bool window_call(AddressSpace64&, Arm64State&, WindowCall&, WindowCall::Step);
+    bool publish_window(Renderbuffer&, Arm64DisplayResources&);
+    void resume_window(AddressSpace64&, Arm64State&, std::uint32_t, std::uint32_t, Arm64DisplayResources&);
+    bool release_window(AddressSpace64&, Arm64State&, std::uint32_t, const std::shared_ptr<Renderbuffer>&);
+    std::uint32_t attach_surface(Context&, std::uint32_t, Arm64DisplayResources&,
+        const std::array<std::uint32_t, 9>&);
+    void state_gl(AddressSpace64&, Arm64State&, Context&, Gl, std::uint32_t, Arm64DisplayResources&);
     Output* output_ { };
     std::bitset<table_length> reported_slots_;
     std::set<std::pair<Entry, std::uint32_t>> reported_parameters_;

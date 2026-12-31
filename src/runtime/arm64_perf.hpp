@@ -59,7 +59,7 @@ struct Arm64PerfDetail {
         std::string_view name;
         Arm64PerfStats::Sample local, declined, dispatch, continuation;
     };
-    std::array<Gl, 96> gl {};
+    std::array<Gl, 192> gl {};
     std::array<Calls, 512> bsd {};
     std::array<Calls, 128> mach {};
     std::array<Calls, 4> platform {};

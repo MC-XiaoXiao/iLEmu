@@ -89,14 +89,13 @@ namespace {
     constexpr std::uint32_t int_type = 0x1404;
     constexpr std::uint32_t bool_type = 0x8b56;
     constexpr std::uint32_t float_vec2 = 0x8b50;
-    constexpr std::uint32_t float_vec3 = 0x8b51;
     constexpr std::uint32_t float_vec4 = 0x8b52;
     constexpr std::uint32_t bool_vec2 = 0x8b57;
-    constexpr std::uint32_t bool_vec3 = 0x8b58;
     constexpr std::uint32_t bool_vec4 = 0x8b59;
     constexpr std::uint32_t float_mat3 = 0x8b5b;
     constexpr std::uint32_t float_mat4 = 0x8b5c;
     constexpr std::uint32_t sampler_2d = 0x8b5e;
+    constexpr std::uint32_t sampler_rect = 0x8b63;
     constexpr std::uint32_t sampler_cube = 0x8b60;
 
     // Staging never crosses the FIFO. Recycle small packed buffers after
@@ -285,7 +284,7 @@ const Arm64HostGles::Sharegroup::DrawLayout& Arm64HostGles::Sharegroup::draw_lay
     layout.name = name;
     layout.locations = program.uniform_locations.size();
     for (const auto& uniform : program.active_uniforms) {
-        if (uniform.type != sampler_2d && uniform.type != sampler_cube)
+        if (uniform.type != sampler_2d && uniform.type != sampler_rect && uniform.type != sampler_cube)
             continue;
         auto base = std::string_view { uniform.name };
         if (base.ends_with("[0]"))
@@ -501,136 +500,172 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
         const auto component_size = vertex_component_size(type);
         if (!component_size)
             return error(invalid_enum);
-        if (u(1) >= context.vertices.size() || u(2) < 1 || u(2) > 4 || i(5) < 0)
+        if (u(1) >= context.vao().vertices.size() || u(2) < 1 || u(2) > 4 || i(5) < 0)
             return error(invalid_value);
-        auto& vertex = context.vertices[u(1)];
+        auto& vertex = context.vao().vertices[u(1)];
+        vertex.buffer = context.array;
         vertex.address = cpu.x[6];
         vertex.size = u(2);
         vertex.type = type;
         vertex.normalized = static_cast<std::uint8_t>(u(4)) != 0;
-        vertex.stride = u(5) ? u(5) : u(2) * component_size;
+        vertex.stride = u(5);
         return;
     }
     case Gl::EnableVertexAttribArray:
     case Gl::DisableVertexAttribArray:
-        if (u(1) >= context.vertices.size())
+        if (u(1) >= context.vao().vertices.size())
             return error(invalid_value);
-        context.vertices[u(1)].enabled = operation == Gl::EnableVertexAttribArray;
+        context.vao().vertices[u(1)].enabled = operation == Gl::EnableVertexAttribArray;
         return;
-    case Gl::Uniform1i: {
-        if (i(1) == -1)
-            return;
-        auto* current = objects.program(context.program);
-        const auto* reflected = current && current->linked ? current->reflection(i(1)) : nullptr;
-        if (!reflected || (reflected->array && (reflected->element != 0 ||
-                reflected->size != 1 || reflected->type != sampler_2d)))
-            return error(invalid_operation);
-        const auto type = reflected->type;
-        if (type != sampler_2d && type != sampler_cube && type != int_type && type != bool_type)
-            return error(invalid_operation);
-        if ((type == sampler_2d || type == sampler_cube) &&
-            (i(2) < 0 || u(2) >= programmable_texture_unit_count))
+    case Gl::VertexAttrib1f:
+    case Gl::VertexAttrib2f:
+    case Gl::VertexAttrib3f:
+    case Gl::VertexAttrib4f:
+    case Gl::VertexAttrib1fv:
+    case Gl::VertexAttrib2fv:
+    case Gl::VertexAttrib3fv:
+    case Gl::VertexAttrib4fv: {
+        if (u(1) >= context.constants.size())
             return error(invalid_value);
-        // Uniforms::at detaches the queued snapshot and advances revisions.
-        // Compare through the immutable view before requesting a write.
-        if (const auto* previous = current->uniform_at(i(1)); previous && previous->integer == i(2))
-            return;
-        auto& value = current->uniforms.at(i(1));
-        value.integers.resize(1);
-        if (group.worker)
-            group.worker->invalidate_uniforms(context.program);
-        value.integers.front() = i(2);
-        value.integer = i(2);
-        value.count = 1;
-        return;
-    }
-    case Gl::Uniform2fv:
-    case Gl::Uniform3fv:
-    case Gl::Uniform4fv:
-    case Gl::Uniform4f:
-    case Gl::UniformMatrix3fv:
-    case Gl::UniformMatrix4fv: {
-        const bool inline_vector = operation == Gl::Uniform4f;
-        const auto matrix = operation == Gl::UniformMatrix3fv ? float_mat3
-            : operation == Gl::UniformMatrix4fv ? float_mat4 : 0U;
-        const auto requested = inline_vector ? 1U : u(2);
-        if ((!inline_vector && i(2) < 0) ||
-            (matrix && static_cast<std::uint8_t>(u(3)) != 0))
-            return error(invalid_value);
-        auto* current = objects.program(context.program);
-        if (!current || !current->linked)
-            return error(invalid_operation);
-        if (i(1) == -1)
-            return;
-        auto* uniform = current->reflection(i(1));
-        const std::size_t vectors = operation == Gl::Uniform2fv ? 2U :
-            operation == Gl::Uniform3fv ? 3U : 4U;
-        const auto matches_type = [matrix, vectors](std::uint32_t reflected) {
-            if (matrix)
-                return reflected == matrix;
-            constexpr std::array float_types { float_vec2, float_vec3, float_vec4 };
-            constexpr std::array bool_types { bool_vec2, bool_vec3, bool_vec4 };
-            return reflected == float_types[vectors - 2U] ||
-                reflected == bool_types[vectors - 2U];
-        };
-        if (!uniform || (!uniform->array && requested > 1) ||
-            !matches_type(uniform->type))
-            return error(invalid_operation);
-        const auto count = std::min(requested, uniform->size - uniform->element);
-        if (!count)
-            return;
-        const auto components = matrix == float_mat3 ? 9U
-            : matrix == float_mat4 ? 16U : vectors;
-        std::array<float, 16> local_values;
-        std::span<const float> values;
-        if (inline_vector) {
-            // The context is inserted in X0. The four GLfloat arguments
-            // still occupy S0 through S3, independent of integer registers.
-            for (std::size_t component = 0; component < 4; ++component) {
-                local_values[component] = std::bit_cast<float>(
-                    static_cast<std::uint32_t>(cpu.v[component][0]));
-            }
-            values = std::span { local_values }.first<4>();
-        } else {
-            const auto length = std::size_t { count } * components;
-            std::span<float> upload = local_values;
-            if (length > upload.size()) {
-                group.uniform_scratch.resize(length);
-                upload = group.uniform_scratch;
-            }
-            upload = upload.first(length);
-            const auto address = cpu.x[matrix ? 4 : 3];
-            if (!address || !memory.copy_out(address, std::as_writable_bytes(upload)))
+        const bool pointer = operation >= Gl::VertexAttrib1fv;
+        const auto count = static_cast<unsigned>(operation) -
+            static_cast<unsigned>(pointer ? Gl::VertexAttrib1fv : Gl::VertexAttrib1f) + 1;
+        std::array<float, 4> value { 0, 0, 0, 1 };
+        if (pointer) {
+            if (!memory.copy_out(cpu.x[2], std::as_writable_bytes(std::span { value }.first(count))))
                 return error(invalid_operation);
-            values = upload;
+        } else {
+            for (unsigned j = 0; j < count; ++j)
+                value[j] = std::bit_cast<float>(static_cast<std::uint32_t>(cpu.v[j][0]));
         }
-        // Preserve location numbering when an element was queried before
-        // its base. Only a successful upload creates the implicit base.
-        const auto element = uniform->element;
-        auto base = uniform->base_location;
-        if (base < 0) {
-            if (group.worker)
-                group.worker->invalidate_uniforms(context.program);
-            const std::string_view indexed = current->uniforms.at(i(1)).name;
-            base = current->remember_reflected_location(indexed.substr(0, indexed.rfind('[')),
-                uniform->type, uniform->size, 0, true);
-            if (base < 0)
-                return error(out_of_memory);
-            current->reflection(i(1))->base_location = base;
-        }
-        const auto* previous = current->uniform_at(base);
-        const auto offset = element * components;
-        // Preserve signed zeros and NaN payloads across repeated uploads.
-        if (previous && previous->values.size() >= offset + values.size() && !previous->integer &&
-            std::memcmp(previous->values.data() + offset, values.data(), values.size_bytes()) == 0)
-            return;
-        if (group.worker)
-            group.worker->invalidate_uniforms(context.program);
-        current->uniforms.at(base).write_floats(values, offset);
+        context.constants[u(1)] = value;
         return;
     }
     default:
         break;
+    }
+
+    // ProgramUniform inserts one integer argument. S0-S3 do not shift.
+    const bool direct = operation >= Gl::ProgramUniform1iEXT && operation < Gl::Count;
+    if (direct) {
+        constexpr std::array ordinary { Gl::Uniform1i, Gl::Uniform1f, Gl::Uniform1iv,
+            Gl::Uniform1fv, Gl::Uniform2fv, Gl::Uniform3fv, Gl::Uniform4fv,
+            Gl::UniformMatrix2fv, Gl::UniformMatrix3fv, Gl::UniformMatrix4fv };
+        static_assert(ordinary.size() == gl_count - static_cast<unsigned>(Gl::ProgramUniform1iEXT));
+        operation = ordinary[static_cast<unsigned>(operation) - static_cast<unsigned>(Gl::ProgramUniform1iEXT)];
+    }
+    unsigned rows = 0, columns = 1;
+    bool scalar = false, integral = false;
+    switch (operation) {
+    case Gl::Uniform1i: integral = scalar = true; rows = 1; break;
+    case Gl::Uniform1f: scalar = true; rows = 1; break;
+    case Gl::Uniform2f: scalar = true; rows = 2; break;
+    case Gl::Uniform3f: scalar = true; rows = 3; break;
+    case Gl::Uniform4f: scalar = true; rows = 4; break;
+    case Gl::Uniform1fv: rows = 1; break;
+    case Gl::Uniform2fv: rows = 2; break;
+    case Gl::Uniform3fv: rows = 3; break;
+    case Gl::Uniform4fv: rows = 4; break;
+    case Gl::Uniform1iv: integral = true; rows = 1; break;
+    case Gl::Uniform2iv: integral = true; rows = 2; break;
+    case Gl::Uniform3iv: integral = true; rows = 3; break;
+    case Gl::Uniform4iv: integral = true; rows = 4; break;
+    case Gl::UniformMatrix2fv: rows = columns = 2; break;
+    case Gl::UniformMatrix3fv: rows = columns = 3; break;
+    case Gl::UniformMatrix4fv: rows = columns = 4; break;
+    default: break;
+    }
+    if (rows) {
+        const auto object = direct ? u(1) : context.program;
+        const unsigned arg = direct ? 2 : 1;
+        const auto location = i(arg);
+        const auto requested = scalar ? 1 : i(arg + 1);
+        if (requested < 0 || (columns > 1 && static_cast<std::uint8_t>(u(arg + 2))))
+            return error(invalid_value);
+        if (location == -1)
+            return;
+        auto* current = objects.program(object);
+        const auto* ref = current && current->linked ? current->reflection(location) : nullptr;
+        if (!ref || (!ref->array && requested > 1))
+            return error(invalid_operation);
+        const auto shape = *ref;
+        const auto type = shape.type;
+        const bool sampler = type == sampler_2d || type == sampler_cube || type == sampler_rect;
+        const bool boolean = type >= bool_type && type <= bool_vec4;
+        const auto expected = columns > 1 ? 0x8b5aU + rows - 2
+            : integral ? (rows == 1 ? int_type : 0x8b53U + rows - 2)
+                       : (rows == 1 ? float_type : float_vec2 + rows - 2);
+        if (type != expected && !(integral && rows == 1 && sampler) &&
+            !(boolean && columns == 1 && type == bool_type + rows - 1))
+            return error(invalid_operation);
+        const auto count = std::min(static_cast<unsigned>(requested), shape.size - shape.element);
+        if (!count)
+            return;
+        const auto components = rows * columns;
+        if (shape.size > GlesProgramState::maximum_uniform_components / components)
+            return error(invalid_operation);
+        const auto length = std::size_t(count) * components;
+        const auto offset = std::size_t(shape.element) * components;
+        std::array<float, 16> small {};
+        std::span<float> words = small;
+        if (length > small.size()) {
+            group.uniform_scratch.resize(length);
+            words = group.uniform_scratch;
+        }
+        words = words.first(length);
+        if (scalar) {
+            for (unsigned j = 0; j < rows; ++j)
+                words[j] = std::bit_cast<float>(integral ? u(arg + 1) : static_cast<std::uint32_t>(cpu.v[j][0]));
+        } else if (!memory.copy_out(cpu.x[arg + (columns > 1 ? 3 : 2)], std::as_writable_bytes(words))) {
+            return error(invalid_operation);
+        }
+        if (sampler && std::ranges::any_of(words, [](float v) {
+                return std::bit_cast<std::uint32_t>(v) >= programmable_texture_unit_count;
+            }))
+            return error(invalid_value);
+        if (boolean) {
+            for (auto& v : words)
+                v = std::bit_cast<float>(std::int32_t(integral ? std::bit_cast<std::int32_t>(v) != 0 : v != 0));
+        }
+        auto base = shape.base_location;
+        if (base < 0) {
+            const auto& indexed = current->uniforms.at(location).name;
+            const auto key = indexed.substr(0, indexed.rfind('['));
+            base = current->remember_reflected_location(key, type, shape.size, 0, true);
+            if (base < 0)
+                return error(out_of_memory);
+            current->reflection(location)->base_location = base;
+        }
+        const auto* previous = current->uniform_at(base);
+        const bool integers = integral || boolean;
+        if (previous && previous->type == type) {
+            const auto unchanged = [&](const auto& data) {
+                return data.size() >= offset + length &&
+                    std::memcmp(data.data() + offset, words.data(), words.size_bytes()) == 0;
+            };
+            if (integers ? unchanged(previous->integers) : unchanged(previous->values))
+                return;
+        }
+        group.worker->invalidate_uniforms(object);
+        auto& value = current->uniforms.at(base);
+        const auto total = std::size_t(shape.size) * components;
+        if (integers) {
+            value.integers.resize(total);
+            std::memcpy(value.integers.data() + offset, words.data(), words.size_bytes());
+            value.integer = value.integers.front();
+        } else {
+            value.values.resize(total);
+            value.write_floats(words, offset);
+        }
+        value.type = type;
+        value.rows = rows;
+        value.columns = columns;
+        value.sampler = sampler;
+        value.boolean = boolean;
+        value.array = shape.array;
+        value.count = shape.size;
+        value.value_count = total;
+        return;
     }
 
     const auto name = u(1);
@@ -638,10 +673,59 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
     auto* shader = objects.shader(name);
     auto* program = objects.program(name);
     switch (operation) {
-    case Gl::TexSubImage2D: {
+    case Gl::GenerateMipmap: {
         if (u(1) != texture_2d)
             return error(invalid_enum);
         const auto& texture = context.bindings()[0];
+        if (!texture || !texture->storage)
+            return error(invalid_operation);
+        if (wait_for_image(context, thread, texture->storage))
+            return;
+        if (!refresh_sampled_texture(group, *texture))
+            return record_gpu_failure(context);
+        if (const auto result = generate_texture_mipmaps(group.sampled_textures, texture->name, false))
+            error(result);
+        return;
+    }
+    case Gl::CompressedTexImage2D: {
+        if (u(1) != texture_2d || u(3) < 0x8c00 || u(3) > 0x8c03)
+            return error(invalid_enum);
+        const auto& texture = context.bindings()[0];
+        if (!texture)
+            return error(invalid_operation);
+        const auto level = u(2);
+        if (level >= std::bit_width(maximum_texture_dimension) || u(6) ||
+            u(4) > (maximum_texture_dimension >> level) || u(5) > (maximum_texture_dimension >> level) ||
+            !std::has_single_bit(u(4)) || !std::has_single_bit(u(5)) || i(7) < 0)
+            return error(invalid_value);
+        const auto input = memory.read64(cpu.sp);
+        if (!input)
+            return error(invalid_value);
+        auto pixels = unpack_gles_pvrtc(memory, u(4), u(5), u(3), u(7), *input);
+        if (!pixels)
+            return error(invalid_value);
+        if (level) {
+            group.sampled_textures.ensure_texture(texture->name);
+            if (const auto result = group.sampled_textures.define_texture_2d(texture->name,
+                    level, u(3), u(4), u(5), std::move(*pixels)))
+                error(result);
+            return;
+        }
+        auto image = make_storage(u(4), u(5), surface_pixel_format_rgba, *pixels);
+        if (!image)
+            return error(out_of_memory);
+        if (!retire_image_view(texture->storage))
+            return record_gpu_failure(context);
+        image->internal_format = u(3);
+        image->inverted_vertical = true;
+        texture->storage = std::move(image);
+        return;
+    }
+    case Gl::TexSubImage2D: {
+        const auto slot = texture_binding(u(1));
+        if (!slot || (*slot && u(2)))
+            return error(invalid_enum);
+        const auto& texture = context.bindings()[*slot];
         const auto level = u(2);
         if (level >= std::bit_width(maximum_texture_dimension) ||
             i(3) < 0 || i(4) < 0 || i(5) < 0 || i(6) < 0 ||
@@ -713,7 +797,8 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
         return;
     }
     case Gl::TexImage2D: {
-        if (u(1) != texture_2d)
+        const auto slot = texture_binding(u(1));
+        if (!slot || (*slot && u(2)))
             return error(invalid_enum);
         constexpr auto level_count =
             static_cast<std::uint32_t>(std::bit_width(maximum_texture_dimension));
@@ -736,7 +821,7 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
         const auto input = memory.read64(cpu.sp + 8U);
         if (!type || !input)
             return error(invalid_value);
-        const auto& texture = context.bindings()[0];
+        const auto& texture = context.bindings()[*slot];
         if (!texture)
             return error(invalid_operation);
         const auto producer_row_bytes =
@@ -860,6 +945,24 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
             error(invalid_value);
         }
         return;
+    case Gl::ValidateProgram:
+        if (!program)
+            return error(shader ? invalid_operation : invalid_value);
+        objects.validate(*program, programmable_texture_unit_count);
+        return;
+    case Gl::DetachShader: {
+        if (!program || !objects.shader(u(2)))
+            return error(invalid_value);
+        const auto linked = program->linked;
+        if (!objects.detach_shader(name, u(2)))
+            return error(invalid_operation);
+        program->linked = linked;
+        if (!objects.shader(u(2))) {
+            group.shader_logs.erase(u(2));
+            group.compiled_shader_sources.erase(u(2));
+        }
+        return;
+    }
     case Gl::AttachShader: {
         const auto* attached = objects.shader(u(2));
         if (!program || !attached)
@@ -876,7 +979,7 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
     case Gl::BindAttribLocation: {
         if (!program)
             return error(shader ? invalid_operation : invalid_value);
-        if (u(2) >= context.vertices.size())
+        if (u(2) >= context.vao().vertices.size())
             return error(invalid_value);
         const auto attribute = memory.read_c_string(cpu.x[3], maximum_shader_source_bytes);
         if (!attribute)
@@ -890,6 +993,7 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
         reap_completed_pipelined_work();
         if (!program)
             return error(invalid_value);
+        program->validated = false;
         if (program->shaders.size() != 2 ||
             std::ranges::any_of(program->shaders, [&](auto id) { return !objects.shader(id)->compiled; })) {
             program->linked = false;
@@ -935,6 +1039,7 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
             return error(invalid_value);
         std::uint32_t value { };
         switch (u(2)) {
+        case validate_status: value = program->validated; break;
         case link_status: value = program->linked; break;
         case delete_status: value = program->delete_pending; break;
         case info_log_length: value = log_length(program->info_log); break;
@@ -984,8 +1089,9 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
                 // the actual upload if speculative reservation fails.
                 try {
                     auto& value = program->uniforms.at(location);
-                    if (type == sampler_2d || type == sampler_cube || type == int_type || type == bool_type) {
-                        value.integers.reserve(1);
+                    if (type == sampler_2d || type == sampler_rect || type == sampler_cube ||
+                        type == int_type || type == bool_type) {
+                        value.integers.reserve(std::min<std::size_t>(size, GlesProgramState::maximum_uniform_components));
                     } else {
                         const auto width = type == float_mat4 ? 16U : type == float_mat3 ? 9U :
                             type >= float_vec2 && type <= float_vec4 ? type - float_vec2 + 2U :
@@ -1198,6 +1304,7 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
     destination.mag_filter = texture.sampler.mag_filter;
     destination.wrap_s = texture.sampler.wrap_s;
     destination.wrap_t = texture.sampler.wrap_t;
+    destination.max_anisotropy = texture.sampler.max_anisotropy;
     return true;
 }
 
@@ -2658,9 +2765,14 @@ bool Arm64HostGles::needs_private_barrier(AddressSpace64& memory, const Arm64Sta
             [&](const auto& entry) { return entry.context_id == context.id; });
     case Gl::FinishObjectApple:
         return true; // A named texture can have a different sharegroup issuer.
+    case Gl::ResolveMultisampleFramebufferAPPLE: return true;
+    case Gl::GenerateMipmap:
+    case Gl::CompressedTexImage2D:
     case Gl::TexImage2D:
-    case Gl::TexSubImage2D:
-        return static_cast<std::uint32_t>(cpu.x[1]) == texture_2d && bound(context.bindings()[0]);
+    case Gl::TexSubImage2D: {
+        const auto slot = texture_binding(static_cast<std::uint32_t>(cpu.x[1]));
+        return slot && bound(context.bindings()[*slot]);
+    }
     case Gl::RenderbufferStorage:
     case Gl::RenderbufferStorageMultisample: {
         const auto it = group.renderbuffers.find(context.renderbuffer);
@@ -2671,7 +2783,7 @@ bool Arm64HostGles::needs_private_barrier(AddressSpace64& memory, const Arm64Sta
     case Gl::DeleteRenderbuffers:
         return deleting(group.renderbuffers);
     case Gl::ReadPixels: {
-        const auto fb = context.framebuffers.find(context.framebuffer);
+        const auto fb = context.framebuffers.find(context.read_framebuffer);
         return fb != context.framebuffers.end() && group.writing(fb->second.color_storage().get());
     }
     default:
@@ -2991,31 +3103,44 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         const auto index_size = index_type == unsigned_short ? 2U : 1U;
         thread_local std::vector<std::uint8_t> elements;
         elements.resize(std::size_t { count } * index_size);
-        if (!cpu.x[4] || !memory.copy_out(cpu.x[4], std::as_writable_bytes(std::span { elements })))
+        auto output = std::as_writable_bytes(std::span { elements });
+        const auto& buffer = context.vao().elements;
+        if (buffer ? !Arm64BufferView(buffer->bytes).copy_out(cpu.x[4], output)
+                   : !cpu.x[4] || !memory.copy_out(cpu.x[4], output))
             return set_error(context, invalid_operation);
         thread_local Arm64VertexPacking packing;
         source_vertices = packing.decode(elements, index_size == 2, draw.indices);
     }
     const auto& layout = group.draw_layout(context.program, *program);
-    std::bitset<programmable_texture_unit_count> sampled_units;
+    std::bitset<programmable_texture_unit_count> rectangle_units;
+    std::array<std::uint32_t, programmable_texture_unit_count> sampled_types {};
+    for (const auto& uniform : layout.samplers) {
+        const auto* assigned = program->uniform_at(uniform.location);
+        for (std::size_t element = 0; element < uniform.size; ++element) {
+            const auto unit = assigned && element < assigned->integers.size() ? assigned->integers[element] : 0;
+            if (unit < 0 || static_cast<std::size_t>(unit) >= sampled_types.size())
+                return set_error(context, invalid_operation);
+            auto& type = sampled_types[static_cast<std::size_t>(unit)];
+            if (type && type != uniform.type)
+                return set_error(context, invalid_operation);
+            type = uniform.type;
+        }
+    }
     auto* destination_gate = target->iosurface
         ? SurfaceStore::shared_page_publication_gate(*target->iosurface) : nullptr;
-    for (const auto& uniform : layout.samplers) {
-        if (uniform.type == sampler_cube)
-            return set_error(context, invalid_operation);
-        const auto* assigned = program->uniform_at(uniform.location);
-        const auto unit = assigned ? assigned->integer.value_or(0) : 0;
-        if (uniform.size != 1 || unit < 0 ||
-            static_cast<std::size_t>(unit) >= draw.samplers.size())
-            return set_error(context, invalid_operation);
-        const auto index = static_cast<std::size_t>(unit);
-        if (sampled_units[index])
+    for (std::size_t index = 0; index < sampled_types.size(); ++index) {
+        if (!sampled_types[index])
             continue;
-        sampled_units.set(index);
-        const auto& texture = context.texture_units[index][0];
-        if (!texture || !texture->storage || !texture->storage->has_color())
+        if (sampled_types[index] == sampler_cube)
             return set_error(context, invalid_operation);
+        rectangle_units[index] = sampled_types[index] == sampler_rect;
+        const auto& texture = context.texture_units[index][rectangle_units[index] ? 1 : 0];
+        // Texture zero and incomplete levels sample opaque black.
+        if (!texture || !texture->storage || !texture->storage->has_color())
+            continue;
         const auto& image = *texture->storage;
+        if (rectangle_units[index])
+            draw.rectangle_sizes[index] = { image.width, image.height };
         auto* source_gate = image.iosurface
             ? SurfaceStore::shared_page_publication_gate(*image.iosurface) : nullptr;
         const bool self = texture->storage == target || (source_gate && source_gate == destination_gate);
@@ -3192,20 +3317,19 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     }
     const auto vertex_count = indexed ? static_cast<std::uint32_t>(source_vertices.size()) : count;
     std::uint64_t remaining = 64U * 1024U * 1024U;
-    draw.attributes.reserve(std::min(layout.attributes.size(), context.vertices.size()));
+    draw.attributes.reserve(std::min(layout.attributes.size(), context.vao().vertices.size()));
     for (const auto location : layout.attributes) {
-        if (location >= context.vertices.size())
+        if (location >= context.vao().vertices.size())
             return set_error(context, invalid_operation);
-        const auto& vertex = context.vertices[location];
-        // A disabled array is the default constant, even if this slot held
-        // a normalized client array in the previous program.
+        const auto& vertex = context.vao().vertices[location];
+        // Current attribute values belong to the context, independent of the VAO.
         auto& attribute = draw.attributes.emplace_back();
         attribute.location = location;
-        attribute.value[3] = 1.0F;
+        attribute.value = context.constants[location];
         if (vertex.enabled) {
             const auto stride = vertex.size * vertex_component_size(vertex.type);
             const auto size = std::uint64_t { vertex_count } * stride;
-            if (!vertex.address || !stride || size > remaining)
+            if ((!vertex.buffer && !vertex.address) || !stride || size > remaining)
                 return set_error(context, invalid_operation);
             remaining -= size;
             attribute.size = vertex.size;
@@ -3213,12 +3337,43 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             attribute.normalized = vertex.normalized;
             attribute.stride = stride;
             const auto bytes = draw.append_attribute(attribute, static_cast<std::size_t>(size));
-            if (!copy_arm64_vertices(memory, vertex.address, vertex.stride, first,
-                    source_vertices, stride, bytes))
+            const auto pack = [&](const auto& source) {
+                return copy_arm64_vertices(source, vertex.address, vertex.stride ? vertex.stride : stride,
+                    first, source_vertices, stride, bytes);
+            };
+            if (vertex.buffer ? !pack(Arm64BufferView(vertex.buffer->bytes)) : !pack(memory))
                 return set_error(context, invalid_operation);
         }
     }
-    GlesRasterState raster;
+    auto raster = context.raster;
+    if (!context.polygon_offset)
+        raster.polygon_factor = raster.polygon_units = 0;
+    const auto& fb = context.framebuffers.at(context.framebuffer);
+    raster.depth.write = context.depth_mask;
+    raster.depth.test &= bool(fb.depth);
+    raster.stencil_test &= bool(fb.stencil);
+    raster.stencil_writemask_front = context.stencil_front_mask;
+    raster.stencil_writemask_back = context.stencil_back_mask;
+    if (fb.depth) {
+        raster.depth.attachment = fb.depth->storage;
+        raster.depth.clears = fb.depth->depth_clears;
+        if (raster.depth.clears && !raster.depth.clears->empty())
+            draw.depth_generation = raster.depth.clears->back().generation;
+    }
+    if (fb.stencil) {
+        raster.stencil_identity = fb.stencil->storage;
+        raster.stencil_clears = fb.stencil->stencil_clears;
+        if (raster.stencil_clears && !raster.stencil_clears->empty())
+            raster.stencil_generation = raster.stencil_clears->back().generation;
+    }
+    if (context.active_query)
+        draw.samples_passed = context.queries.at(context.active_query).passed;
+    draw.stencil_attachment = bool(fb.stencil);
+    draw.depth_test = raster.depth.test;
+    draw.depth_write = context.depth_mask;
+    draw.depth_function = raster.depth.function;
+    draw.depth_clear = context.clear_depth;
+    static_cast<GlesFragmentState&>(draw) = raster;
     raster.resources = has_texture_upload ? &group.sampled_textures : nullptr;
     raster.viewport_x = context.viewport[0];
     raster.viewport_y = context.viewport[1];
@@ -3234,10 +3389,10 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     raster.render_target_inverted_vertical = target->inverted_vertical;
     // The packet retains each sampled Storage through execution. The last
     // reader on this single FIFO covers all earlier readers as well.
-    const auto track_samples = [&context](const GlesProgramDraw& packet,
+    const auto track_samples = [&context, rectangle_units](const GlesProgramDraw& packet,
                                    const std::shared_ptr<const GlesWorkCompletion>& completion) {
         for (const auto& sample : packet.resident_samples)
-            context.texture_units[sample.unit][0]->storage->last_sample = completion;
+            context.texture_units[sample.unit][rectangle_units[sample.unit] ? 1 : 0]->storage->last_sample = completion;
     };
     if (destination_gate && !synchronous_feedback &&
         submit_scanout(group, context, thread, display, destination_gate, target, draw, raster, mode)) {

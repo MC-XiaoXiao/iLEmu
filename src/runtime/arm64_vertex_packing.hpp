@@ -11,8 +11,22 @@
 
 namespace ilemu::runtime_detail {
 
-// Scratch for one serial draw preparation. Only the remapped indices and
-// packed attribute bytes are retained by the render queue.
+// A bound buffer interprets addresses as byte offsets, including zero.
+class Arm64BufferView {
+public:
+    explicit Arm64BufferView(std::span<const std::byte> bytes) : bytes_(bytes) {}
+    bool copy_out(std::uint64_t offset, std::span<std::byte> out) const
+    {
+        if (offset > bytes_.size() || out.size() > bytes_.size() - offset)
+            return false;
+        std::memcpy(out.data(), bytes_.data() + offset, out.size());
+        return true;
+    }
+private:
+    std::span<const std::byte> bytes_;
+};
+
+// Only packed attributes and remapped indices cross the render queue.
 class Arm64VertexPacking {
 public:
     std::span<const std::uint16_t> decode(std::span<const std::uint8_t> elements,
