@@ -1055,13 +1055,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         case filter_mach_port: {
             const auto object = mach_support::resolve_receive_object(
                 *shared_state_, task, ident);
-            if (extended && object != note->mach_receive_object) {
+            if (!object || *object != note->mach_receive_object) {
                 flags |= event_end_of_file | event_one_shot;
                 ready = true;
                 break;
             }
-            if (!object)
-                break;
             source_generation =
                 shared_state_->mach_receive_generation_snapshot(*object);
             if (const auto name = ready_mach_name(*shared_state_, task, ident, *object)) {

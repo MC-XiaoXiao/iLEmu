@@ -591,11 +591,8 @@ namespace mach_support {
     {
         if (!state.mach_ports_being_removed.insert(object).second)
             return;
-        // A receive may be asleep on this object without any queued message.
-        // Make the scheduler revisit its cached namespace capability on the
-        // next poll.
         state.mach_send_waiters.destroy(object, state.clock.now());
-        state.note_mach_queue_topology_change_locked(object);
+        state.invalidate_mach_receivers_locked(object);
         state.mach_send_possible_armed_destinations.erase(object);
         struct RemovalGuard {
             KernelSharedState& state;
@@ -1102,9 +1099,7 @@ namespace mach_support {
             }
             if (!state.mach_namespaces.contains(task, name))
                 cancel_dead_name_notification_locked(state, task, name);
-            // A standalone port has no set topology to invalidate, but its
-            // old blocked receiver must still observe MACH_RCV_PORT_CHANGED.
-            state.note_mach_queue_topology_change_locked(entry->object);
+            state.invalidate_mach_receivers_locked(entry->object);
             static_cast<void>(state.remove_mach_port_set_member_from_all_locked(
                 entry->object));
             // XNU ipc_port_clear_receiver discards receiver-local state when
@@ -1140,8 +1135,7 @@ namespace mach_support {
             return;
         host_mig::CalendarNotifications::port_destroyed_locked(state, object);
         // A port-destroyed notification may keep the object alive in transit.
-        // Revoke cached receives even when there is no port-set membership.
-        state.note_mach_queue_topology_change_locked(object);
+        state.invalidate_mach_receivers_locked(object);
         static_cast<void>(
             state.remove_mach_port_set_member_from_all_locked(object));
 

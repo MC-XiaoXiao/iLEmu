@@ -68,8 +68,20 @@ public:
     {
         completion_handler_ = std::move(handler);
     }
-    // Rights destruction and port-set membership changes can invalidate
-    // a receive without posting a message. Recheck only affected tickets.
+    // Darwin 13 wakes the old receive queue with THREAD_RESTART. Completed
+    // handoffs have already left waiting_ and retain their selected message.
+    void port_changed(std::uint32_t object)
+    {
+        auto waiters = waiting_.extract(object);
+        if (!waiters)
+            return;
+        for (auto* ticket : waiters.mapped()) {
+            ticket->state = State::PortChanged;
+            if (completion_handler_)
+                completion_handler_(ticket->task);
+        }
+    }
+    // Membership changes can expose a message without invalidating the wait.
     void topology_changed(std::uint32_t object)
     {
         if (!completion_handler_)

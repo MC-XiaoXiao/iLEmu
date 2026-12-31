@@ -1086,15 +1086,9 @@ namespace {
         };
         auto destination = handed_off ? ticket->destination : *object;
         if (!handed_off) {
-            bool found_member = false;
-            if (const auto set = state.mach_port_set_preposts.find(*object);
-                set != state.mach_port_set_preposts.end()) {
-                const auto member = std::ranges::find_if(set->second, queued);
-                found_member = member != set->second.end();
-                if (found_member)
-                    destination = *member;
-            }
-            if (!found_member && !queued(destination)) {
+            if (const auto member = state.select_mach_port_set_member_locked(*object, queued)) {
+                destination = *member;
+            } else if (!queued(destination)) {
                 // A waiter ahead of us can retire without a new enqueue.
                 // Only a genuinely empty queue is stable until its next change.
                 if ((options & option_receive_timeout) != 0U && timeout == 0U)
