@@ -104,6 +104,7 @@ if(ILEMU_ENABLE_VULKAN AND Vulkan_FOUND AND Vulkan_GLSLC_EXECUTABLE)
         "${ILEMU_VULKAN_FETCH_SHADER}")
     target_sources(ilemu_host_graphics PRIVATE
         graphics/vulkan_gles_renderer.cpp
+        graphics/vulkan_metal_backend.cpp
         graphics/vulkan_present_timing.cpp
         graphics/vulkan_submission_fence.cpp
         graphics/vulkan_image_allocation.cpp

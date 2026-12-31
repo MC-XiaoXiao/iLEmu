@@ -4,6 +4,13 @@
 
 add_library(ilemu_graphics STATIC
     boot_logo.cpp
+    metal/metal_ir.cpp
+    metal/msl_frontend.cpp
+    metal/air_module.cpp
+    metal/llvm_bitstream.cpp
+    metal/metallib_reader.cpp
+    metal/spirv_builder.cpp
+    metal/spirv_emitter.cpp
     display.cpp
     framebuffer_composition.cpp
     core_animation_remote_abi.cpp
