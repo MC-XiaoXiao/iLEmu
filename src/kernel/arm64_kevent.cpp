@@ -21,15 +21,20 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <unordered_map>
+#include <cstring>
 #include <iterator>
 #include <limits>
-#include <new>
 #include <map>
+#include <mutex>
+#include <new>
+#include <ranges>
 #include <set>
 #include <span>
+#include <type_traits>
+#include <unordered_map>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace ilemu {
@@ -40,11 +45,16 @@ struct Arm64DarwinKernel::KqueueProbe {
     static constexpr std::size_t capacity = 16;
     std::array<std::size_t, capacity> changed {};
     std::size_t changed_count {};
+    bool rescan_timer {};
 
     void include(std::size_t index)
     {
         // Preserve registration order even for reversed or repeated changes.
         const auto end = changed.begin() + static_cast<std::ptrdiff_t>(changed_count);
+        if (!changed_count || changed[changed_count - 1] < index) {
+            changed[changed_count++] = index;
+            return;
+        }
         const auto pos = std::lower_bound(changed.begin(), end, index);
         if (pos != end && *pos == index)
             return;
@@ -94,6 +104,7 @@ struct Arm64DarwinKernel::Kqueue {
         std::uint64_t guest_io_generation {};
         Generation::DependencyMask mach_dependencies;
         std::optional<std::uint64_t> timer_deadline;
+        std::optional<std::size_t> sole_timer;
         std::uint64_t timer_tick {};
         std::uint32_t timer_frequency {};
         std::vector<std::size_t> dynamic_notes;
@@ -126,6 +137,17 @@ struct Arm64DarwinKernel::Kqueue {
             return true;
         }
 
+        // Kqueues are task-local. Only unchanged atomic stamps can prove an
+        // immediate poll empty outside mach_mutex. Notifications and the
+        // Mach change journal still require the locked probe.
+        bool empty_poll(const KernelSharedState& shared, std::uint32_t task,
+            std::uint64_t now, std::uint32_t frequency) const
+        {
+            return timers_current(task, now, frequency) && dynamic_notes.empty() &&
+                !tracks_notifications && other_sources_current(shared) &&
+                (!tracks_mach || mach_generation == shared.mach_queue_generation_snapshot());
+        }
+
         bool sources_current(const KernelSharedState& shared, std::uint64_t global_mach_gen)
         {
             if (!other_sources_current(shared))
@@ -145,7 +167,8 @@ struct Arm64DarwinKernel::Kqueue {
             return true;
         }
 
-        void begin(const KernelSharedState& shared, std::uint32_t task, std::uint64_t global_mach_gen)
+        void begin(const KernelSharedState& shared, std::uint32_t task,
+            std::uint64_t global_mach_gen, bool keep_timers = false)
         {
             valid = false;
             drop_index();
@@ -161,13 +184,17 @@ struct Arm64DarwinKernel::Kqueue {
             notification_generation = shared.kevent_notifications
                 ? shared.kevent_notifications->generation() : 0;
             mach_dependencies.reset();
-            timer_deadline.reset();
+            if (!keep_timers) {
+                timer_deadline.reset();
+                sole_timer.reset();
+            }
             dynamic_notes.clear();
         }
     };
     NegativeScan negative;
     bool may_have_timers {};
     bool may_watch_queues {};
+    bool may_watch_descriptors {};
     std::vector<Registration> registrations;
     struct Key {
         std::uint64_t ident;
@@ -185,7 +212,8 @@ struct Arm64DarwinKernel::Kqueue {
 
     void reindex(std::size_t start = 0)
     try {
-        negative.drop_index();
+        // Appending preserves all existing registration offsets, including
+        // the Mach bucket index. Erasers invalidate it at the mutation.
         if (!start || registrations.size() <= 16)
             indices.clear();
         if (registrations.size() <= 16)
@@ -228,35 +256,78 @@ struct Arm64DarwinKernel::Kqueue {
     std::optional<KqueueProbe> probe(const KernelSharedState& shared, std::uint32_t task,
         std::uint64_t now, std::uint32_t frequency)
     {
+        if (registrations.empty()) {
+            // Only a changelist can make this queue readable. Publish an
+            // empty dependency set for blocked waits as well as peekers.
+            if (!negative.valid || negative.pid != task) {
+                negative.begin(shared, task, 0);
+                negative.valid = true;
+            }
+            return std::nullopt;
+        }
         const auto mach = shared.mach_queue_generation_snapshot();
         const bool timers = negative.timers_current(task, now, frequency);
+        // A single dispatch timer often shares a queue with many idle Mach
+        // rights. Recompute the minimum from that timer and still poll all
+        // dynamic sources in registration order.
+        if (!timers && negative.valid && negative.pid == task && negative.timer_deadline &&
+            negative.sole_timer && negative.dynamic_notes.size() < KqueueProbe::capacity &&
+            negative.sources_current(shared, mach)) {
+            KqueueProbe probe { mach, false, false };
+            probe.rescan_timer = true;
+            probe.include(*negative.sole_timer);
+            for (const auto index : negative.dynamic_notes)
+                probe.include(index);
+            return probe;
+        }
         if (timers && negative.tracks_mach && negative.mach_bucket_index_valid &&
-            negative.dynamic_notes.empty() && negative.mach_generation != mach) {
+            negative.mach_generation != mach) {
             if (!negative.other_sources_current(shared))
-                return KqueueProbe { mach, true, false };
-            std::array<std::uint16_t, 256> buckets;
-            std::size_t count;
-            if (!shared.mach_queue_generation.collect_changed_buckets_since(
-                    negative.mach_generation, buckets, count))
                 return KqueueProbe { mach, true, false };
             KqueueProbe probe { mach, true, false };
             const auto& notes = negative.mach_bucket_notes;
-            for (std::size_t i = 0; i < count; ++i) {
-                const auto bucket = buckets[i];
-                if (!negative.mach_dependencies.test(bucket))
-                    continue;
-                auto it = std::lower_bound(notes.begin(), notes.end(), bucket,
-                    [](auto entry, auto key) { return entry.first < key; });
-                for (; it != notes.end() && it->first == bucket; ++it) {
-                    if (probe.changed_count == KqueueProbe::capacity)
+            const auto& queues = shared.mach_queue_generation;
+            if (notes.size() == 1) {
+                // One receive right or port set needs just one bucket stamp
+                // plus topology, regardless of unrelated IPC or journal wrap.
+                if (mach < negative.mach_generation ||
+                    queues.latest(negative.mach_dependencies) > negative.mach_generation)
+                    probe.include(notes.front().second);
+            } else {
+                std::array<std::uint16_t, 256> buckets;
+                std::size_t count;
+                if (!queues.collect_changed_buckets_since(negative.mach_generation, buckets, count)) {
+                    if (mach < negative.mach_generation ||
+                        queues.latest(negative.mach_dependencies) > negative.mach_generation)
                         return KqueueProbe { mach, true, false };
-                    probe.include(it->second);
+                    count = 0;
+                }
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto bucket = buckets[i];
+                    if (!negative.mach_dependencies.test(bucket))
+                        continue;
+                    auto it = std::lower_bound(notes.begin(), notes.end(), bucket,
+                        [](auto entry, auto key) { return entry.first < key; });
+                    for (; it != notes.end() && it->first == bucket; ++it) {
+                        if (probe.changed_count == KqueueProbe::capacity)
+                            return KqueueProbe { mach, true, false };
+                        probe.include(it->second);
+                    }
                 }
             }
-            if (probe.changed_count)
+            if (probe.changed_count) {
+                // Host descriptors, nested peeks and previously ready levels
+                // must still run, in registration order, on a sparse scan.
+                if (negative.dynamic_notes.size() > KqueueProbe::capacity - probe.changed_count)
+                    return KqueueProbe { mach, true, false };
+                for (const auto index : negative.dynamic_notes)
+                    probe.include(index);
                 return probe;
+            }
             negative.mach_generation = mach;
-            return std::nullopt;
+            if (negative.dynamic_notes.empty())
+                return std::nullopt;
+            return KqueueProbe { mach, true, true };
         }
         const bool reuse = timers && negative.sources_current(shared, mach);
         if (reuse && negative.dynamic_notes.empty())
@@ -401,55 +472,90 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
     const auto capacity = static_cast<std::uint32_t>(args[4]);
     if (nchanges > maximum_events || capacity > maximum_events)
         return ReturnValue::failure(error::invalid_argument);
-    if ((nchanges != 0 && !memory_.accessible(args[1], nchanges * wire.size(),
-                              MemoryPermission::Read)) ||
-        (capacity != 0 && !memory_.accessible(args[3], capacity * wire.size(),
-                              MemoryPermission::Write))) {
+    // Preflight the output before applying changes or consuming messages.
+    // copy_out checks the entire input range when taking each snapshot.
+    if (capacity != 0 && !memory_.accessible(args[3], capacity * wire.size(),
+                             MemoryPermission::Write)) {
         return ReturnValue::failure(error::bad_address);
     }
     const auto now = cpu.counter_ticks();
     const auto frequency = cpu.counter_frequency();
     std::optional<std::uint64_t> deadline;
-    // Darwin 13 kevent64 reserves the flags word before its timeout pointer.
+    // Darwin 13 ignores the kevent64 flags word. A zero timeval after
+    // truncation to microseconds is its immediate-poll convention.
     const auto timeout_address = args[extended ? 6 : 5];
     if (timeout_address != 0 && (extended || capacity != 0)) {
-        if (!memory_.accessible(timeout_address, 16, MemoryPermission::Read))
-            return ReturnValue::failure(error::bad_address);
         std::array<std::uint64_t, 2> timespec;
         if (!memory_.copy_out(timeout_address, std::as_writable_bytes(std::span { timespec })))
             return ReturnValue::failure(error::bad_address);
         const auto [seconds, nanoseconds] = timespec;
         if ((seconds >> 63U) != 0 || nanoseconds >= nanoseconds_per_second ||
-            (extended && seconds > 100'000'000U))
+            (extended && seconds > 100'000'000U)) {
+            // Preserve EFAULT precedence for an invalid changelist.
+            if (nchanges && !memory_.accessible(args[1], nchanges * wire.size(), MemoryPermission::Read))
+                return ReturnValue::failure(error::bad_address);
             return ReturnValue::failure(error::invalid_argument);
+        }
         const auto fraction =
             extended ? nanoseconds / 1000U * 1000U : nanoseconds;
         const auto duration = seconds > maximum_time / nanoseconds_per_second
             ? maximum_time
             : add_time(seconds * nanoseconds_per_second, fraction);
-        deadline = add_time(now,
+        deadline = duration == 0 ? now : add_time(now,
             convert_time(duration, nanoseconds_per_second, frequency, true));
     }
 
-    // Read every change before committing any. A single rearm or trigger
-    // needs no heap allocation, even if the output aliases the changelist.
-    KeventValue single;
-    std::vector<KeventValue> batch;
-    if (nchanges > 1)
-        batch.reserve(nchanges);
-    for (std::uint32_t index = 0; index < nchanges; ++index) {
-        const auto change = wire.read(memory_, args[1] + index * wire.size());
-        if (!change)
-            return ReturnValue::failure(error::bad_address);
-        if (nchanges == 1)
-            single = *change;
-        else
-            batch.push_back(*change);
-    }
-    const auto changes = nchanges == 1 ? std::span { &single, 1 } : std::span { batch };
-
-    const std::lock_guard lock { shared_state_->mach_mutex };
     auto& kqueue = *queue->second;
+    if (!nchanges && kqueue.wire_format == format) {
+        if (!capacity)
+            return {};
+        if (deadline == now && kqueue.negative.empty_poll(*shared_state_, pid(), now, frequency)) {
+            if (pid() == 1U)
+                sandbox_audit_senders_[current_thread_slot_].clear();
+            return {};
+        }
+    }
+
+    // Both LP64 layouts are prefixes of KeventValue. Snapshot all changes
+    // before taking mach_mutex or writing any potentially aliased receipts.
+    static_assert(std::is_trivially_copyable_v<KeventValue> &&
+        offsetof(KeventValue, ident) == 0 && offsetof(KeventValue, filter) == 8 &&
+        offsetof(KeventValue, flags) == 10 && offsetof(KeventValue, filter_flags) == 12 &&
+        offsetof(KeventValue, data) == 16 && offsetof(KeventValue, user_data) == 24 &&
+        offsetof(KeventValue, extension) == 32 && offsetof(KeventValue, qos) == 48);
+    constexpr auto record_size = KeventWireFormat { WireFormat::Extended64 }.size();
+    std::array<std::byte, KqueueProbe::capacity * record_size> local_changes;
+    std::vector<std::byte> overflow;
+    const auto length = nchanges * wire.size();
+    if (length > local_changes.size()) {
+        // Reject an unmapped large request before allocating its snapshot.
+        if (!memory_.accessible(args[1], length, MemoryPermission::Read))
+            return ReturnValue::failure(error::bad_address);
+        overflow.resize(length);
+    }
+    const auto packed = overflow.empty() ? std::span { local_changes }.first(length)
+                                         : std::span { overflow };
+    if (length && !memory_.copy_out(args[1], packed))
+        return ReturnValue::failure(error::bad_address);
+    const auto changes = std::views::iota(0U, nchanges) |
+        std::views::transform([&](std::uint32_t index) {
+            KeventValue change;
+            const auto* record = packed.data() + index * wire.size();
+            if (extended)
+                std::memcpy(&change, record, record_size);
+            else
+                std::memcpy(&change, record, KeventWireFormat { WireFormat::Legacy64 }.size());
+            return change;
+        });
+
+    // A single user change with no scan or waiter touches only this task's
+    // queue. EV_RECEIPT guarantees an output even for a successful change.
+    const bool local_change = nchanges == 1 && kevent_waits_.empty() && select_waits_.empty() &&
+        changes.front().filter == filter_user &&
+        (!capacity || (changes.front().flags & event_receipt));
+    std::unique_lock lock { shared_state_->mach_mutex, std::defer_lock };
+    if (!local_change)
+        lock.lock();
     if (kqueue.wire_format && *kqueue.wire_format != format)
         return ReturnValue::failure(error::invalid_argument);
     kqueue.wire_format = format;
@@ -458,21 +564,25 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
     // Timer replacement needs a full scan to recover a possibly later minimum.
     std::optional<KqueueProbe> incremental;
     if (!changes.empty() && changes.size() <= KqueueProbe::capacity &&
-        capacity && kqueue.negative.dynamic_notes.empty() &&
-        std::ranges::all_of(changes, [](const auto& change) {
+        capacity && std::ranges::all_of(changes, [](const auto& change) {
             return !(change.flags & (event_delete | event_receipt)) &&
                 (change.filter == filter_mach_port || change.filter == filter_user ||
                     (change.filter == filter_timer && (change.flags & event_add)));
-        }) &&
-        !kqueue.probe(*shared_state_, pid(), now, frequency)) {
-        incremental = KqueueProbe { shared_state_->mach_queue_generation_snapshot(), true, false };
-    }
-    if (!changes.empty()) {
-        invalidate_wait_summary();
-        kqueue.negative.valid = false;
-        // A trigger or timer change can also affect a parent queue or select.
-        if (!kevent_waits_.empty() || !select_waits_.empty())
-            shared_state_->note_task_wait_locked(pid());
+        })) {
+        // Merge simultaneous IPC activity and rearms. A full invalidation,
+        // timer expiry or an oversized union still uses the regular scan.
+        const auto pending = kqueue.probe(*shared_state_, pid(), now, frequency);
+        const auto room = KqueueProbe::capacity - changes.size();
+        if (!pending) {
+            incremental = KqueueProbe { shared_state_->mach_queue_generation_snapshot(), true, false };
+        } else if (pending->timers_clean && pending->changed_count &&
+                   pending->changed_count <= room) {
+            incremental = *pending;
+        } else if (pending->reuse && kqueue.negative.dynamic_notes.size() <= room) {
+            incremental = KqueueProbe { pending->mach_generation, true, false };
+            for (const auto index : kqueue.negative.dynamic_notes)
+                incremental->include(index);
+        }
     }
     const auto apply_change = [&](const KeventValue& event) -> std::uint32_t {
         const auto flags = event.flags;
@@ -497,7 +607,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             kqueue.erase_registration(note);
             return 0;
         }
-        if ((flags & event_add) != 0) {
+        // Darwin 13 touches an existing user or port-set knote even on
+        // EV_ADD. Replacing it loses pending triggers and can turn a clear
+        // or dispatch registration into a continuously ready level.
+        const bool touch = note != notes.end() && (event.filter == filter_user ||
+            (extended && event.filter == filter_mach_port));
+        if ((flags & event_add) != 0 && !touch) {
             Kqueue::Registration update { };
             update.ident = event.ident;
             update.filter = event.filter;
@@ -527,6 +642,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             case filter_read:
             case filter_write:
             case filter_vnode: {
+                kqueue.may_watch_descriptors = true;
                 if (event.ident > std::numeric_limits<int>::max())
                     return error::bad_file_descriptor;
                 const auto watched_fd = static_cast<int>(ident);
@@ -666,9 +782,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
         } else if (note == notes.end()) {
             return error::no_entry;
         } else if (extended && event.filter == filter_mach_port) {
+            note->user_data = event.user_data;
             note->filter_flags = event.filter_flags;
             note->extension = event.extension;
         } else if (event.filter == filter_user) {
+            note->user_data = event.user_data;
+            note->data = event.data;
             if ((event.filter_flags & user_note_trigger) != 0) {
                 note->user_triggered = true;
                 note->activation.reset();
@@ -700,11 +819,21 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
         return 0;
     };
 
+    bool changed = false;
     std::uint32_t receipts = 0;
-    for (auto& change : changes) {
+    for (auto change : changes) {
         if (extended)
             change.flags &= std::uint16_t { 0x0fff };
         const auto status = apply_change(change);
+        if (!status && !changed) {
+            changed = true;
+            kqueue.negative.valid = false;
+            // A trigger or timer change can affect a parent queue or select.
+            if (!kevent_waits_.empty() || !select_waits_.empty()) {
+                invalidate_wait_summary();
+                shared_state_->note_task_wait_locked(pid());
+            }
+        }
         if (status == 0 && (change.flags & event_receipt) == 0)
             continue;
         if (receipts == capacity) {
@@ -789,23 +918,44 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
     auto& negative = queue.negative;
     // A source generation change need not invalidate the timer minimum.
     // An in-place probe adds dependencies to the previous conservative set.
-    auto& [global_mach_gen, timers_clean, reuse, changed, changed_count] = probe;
+    auto& [global_mach_gen, timers_clean, reuse, changed, changed_count, rescan_timer] = probe;
+    // Only parked kevent/select calls depend on a scan. A caller about
+    // to block publishes its own wait summary after collection.
+    bool refresh_waits = !kevent_waits_.empty() || !select_waits_.empty();
+    const auto invalidate_waits = [&] {
+        if (refresh_waits) {
+            invalidate_wait_summary();
+            refresh_waits = false;
+        }
+    };
     bool observe = negative.has_cacheable_notes && !reuse;
     if (observe && !changed_count) {
-        invalidate_wait_summary();
-        const auto deadline = negative.timer_deadline;
-        negative.begin(*shared_state_, task, global_mach_gen);
-        if (timers_clean)
-            negative.timer_deadline = deadline;
+        invalidate_waits();
+        negative.begin(*shared_state_, task, global_mach_gen, timers_clean);
     }
     // A truncated scan or copyout fault must never acknowledge the journal.
     if (changed_count)
         negative.valid = false;
+    if (rescan_timer) {
+        invalidate_waits();
+        negative.timer_deadline.reset();
+        negative.sole_timer.reset();
+    }
+    const auto observe_timer = [&](auto note) {
+        if (const auto deadline = note->timer->deadline()) {
+            if (!negative.timer_deadline)
+                negative.sole_timer = static_cast<std::size_t>(note - queue.registrations.begin());
+            else
+                negative.sole_timer.reset();
+            if (!negative.timer_deadline || *deadline < *negative.timer_deadline)
+                negative.timer_deadline = deadline;
+        }
+    };
     const auto observe_mach = [&](std::uint32_t object, auto note) {
         using Generation = Kqueue::NegativeScan::Generation;
         const auto bucket = Generation::bucket(object);
         if (changed_count && !negative.mach_dependencies.test(bucket))
-            invalidate_wait_summary();
+            invalidate_waits();
         negative.mach_dependencies.set(bucket);
         negative.tracks_mach = true;
         if (negative.mach_bucket_index_valid) {
@@ -873,11 +1023,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         const auto remember_dynamic = [&] {
             if (!observe)
                 return;
-            if (changed_count)
-                invalidate_wait_summary();
+            const auto index = static_cast<std::size_t>(note - queue.registrations.begin());
+            auto& dynamic = negative.dynamic_notes;
             try {
-                negative.dynamic_notes.push_back(static_cast<std::size_t>(
-                    note - queue.registrations.begin()));
+                if (!changed_count) {
+                    dynamic.push_back(index);
+                } else {
+                    const auto pos = std::lower_bound(dynamic.begin(), dynamic.end(), index);
+                    if (pos == dynamic.end() || *pos != index) {
+                        invalidate_waits();
+                        dynamic.insert(pos, index);
+                    }
+                }
             } catch (const std::bad_alloc&) {
                 observe = false;
             }
@@ -898,13 +1055,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         case filter_mach_port: {
             const auto object = mach_support::resolve_receive_object(
                 *shared_state_, task, ident);
-            if (extended && object != note->mach_receive_object) {
+            if (!object || *object != note->mach_receive_object) {
                 flags |= event_end_of_file | event_one_shot;
                 ready = true;
                 break;
             }
-            if (!object)
-                break;
             source_generation =
                 shared_state_->mach_receive_generation_snapshot(*object);
             if (const auto name = ready_mach_name(*shared_state_, task, ident, *object)) {
@@ -1028,10 +1183,27 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                     source_generation = watch->generation;
                     break;
                 }
+                if (file->second.description->is_regular_file()) {
+                    // XNU's filt_vnode uses a signed, full-width distance
+                    // from the shared offset. Only poll treats exact EOF as
+                    // readable. Keep probing so dup/fork seeks remain visible.
+                    data = 1;
+                    if (note->filter == filter_read) {
+                        const auto descriptor = file->second.descriptor();
+                        const auto offset = ::lseek(descriptor, 0, SEEK_CUR);
+                        struct stat attributes;
+                        if (offset < 0 || ::fstat(descriptor, &attributes) != 0)
+                            break;
+                        data = attributes.st_size - offset;
+                        source_generation = static_cast<std::uint64_t>(data);
+                    }
+                    ready = data != 0;
+                    break;
+                }
                 const auto poll_event = static_cast<short>(
                     note->filter == filter_read ? POLLIN : POLLOUT);
                 pollfd status { file->second.descriptor(), poll_event, 0 };
-                if (::poll(&status, 1, 0) > 0 &&
+                if (status.fd >= 0 && ::poll(&status, 1, 0) > 0 &&
                     (status.revents & (poll_event | POLLHUP)) != 0) {
                     ready = true;
                     if ((status.revents & POLLHUP) != 0)
@@ -1080,7 +1252,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         if (!ready) {
             // A formerly ready EV_CLEAR socket can now join the empty cache.
             if (reuse && tracks_guest_io) {
-                invalidate_wait_summary();
+                invalidate_waits();
                 negative.valid = false;
             }
             if (observe) {
@@ -1102,9 +1274,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                     negative.tracks_notifications = true;
                     break;
                 case filter_timer:
-                    if (const auto deadline = note->timer->deadline();
-                        deadline && (!negative.timer_deadline || *deadline < *negative.timer_deadline))
-                        negative.timer_deadline = deadline;
+                    observe_timer(note);
                     break;
                 case filter_user:
                     break;
@@ -1143,13 +1313,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             continue;
         }
 
-        // Dispatch disables this note. Check receive side effects below. A cleared user
-        // trigger is also quiescent. Neither can activate a sibling. Keep
+        // Disabled notes, cleared user triggers and consumed timers cannot
+        // activate a sibling. Check Mach receive side effects below. Keep
         // observing the suffix, but never publish a truncated observation.
-        invalidate_wait_summary();
+        invalidate_waits();
         const bool local = !peek && !(flags & event_one_shot) &&
-            ((note->filter == filter_user && (clear || (flags & event_dispatch))) ||
-             (note->filter == filter_mach_port && (flags & event_dispatch)));
+            ((flags & event_dispatch) ||
+                (clear && (note->filter == filter_user || note->filter == filter_timer)));
         const auto abandon = [&] {
             negative.valid = false;
             reuse = false;
@@ -1225,8 +1395,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         }
         if (clear) {
             note->activation.reset();
-            if (note->timer)
+            if (note->timer) {
                 note->timer->consume(timer_now());
+                if (observe && note->enabled)
+                    observe_timer(note);
+            }
             if (note->vnode_watch)
                 note->vnode_watch->acknowledge(event.filter_flags);
             if (note->filter == filter_user)
@@ -1257,7 +1430,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                 nanoseconds_per_second, frequency, true);
             negative.timer_frequency = frequency;
         }
-        if (!changed_count && negative.mach_bucket_index_valid)
+        if (!changed_count && negative.mach_bucket_index_valid && negative.mach_bucket_notes.size() > 1)
             std::ranges::sort(negative.mach_bucket_notes);
         negative.mach_generation = global_mach_gen;
         negative.valid = true;
@@ -1449,39 +1622,89 @@ Arm64WaitSources Arm64DarwinKernel::wait_sources() const
     return with_workitems(sources);
 }
 
+bool Arm64DarwinKernel::kevents_clean(std::uint64_t now) const
+{
+    if (!empty_kevents_)
+        return false;
+    const auto& scan = *empty_kevents_;
+    return (!scan.deadline || now < *scan.deadline) &&
+        (!scan.mach || *scan.mach == shared_state_->mach_queue_generation_snapshot()) &&
+        (!scan.io || *scan.io == shared_state_->guest_io_event_generation_snapshot()) &&
+        (!scan.files || *scan.files == shared_state_->guest_file_generation_registry->mutation_generation()) &&
+        (!scan.notifications || (shared_state_->kevent_notifications &&
+            *scan.notifications == shared_state_->kevent_notifications->generation()));
+}
+
 void Arm64DarwinKernel::collect_ready_kevents_locked(
     std::uint64_t now, Arm64WakeMask mask, std::vector<Arm64ThreadWake>& ready)
 {
     using M = Arm64WakeMask;
+    if (kevents_clean(now))
+        return;
+    empty_kevents_.reset();
     const auto first_wake = ready.size();
     const auto task = process_->pid;
+    // Retain a task-wide negative only when every wait is covered. Stamps
+    // come from the actual scans, never a fresh sample after an I/O race.
+    EmptyKevents empty;
+    bool cacheable = select_waits_.empty();
+    const auto remember = [&](std::optional<std::uint64_t>& stamp, std::uint64_t value) {
+        if (stamp && *stamp != value)
+            cacheable = false;
+        stamp = value;
+    };
+    const auto earlier = [&](std::uint64_t tick) {
+        if (!empty.deadline || tick < *empty.deadline)
+            empty.deadline = tick;
+    };
     for (const auto& [slot, wait] : kevent_waits_) {
         const auto queue = wait.queue.lock();
         const bool timed_out = wait.deadline && *wait.deadline <= now;
-        if (queue && !timed_out && !queue->may_watch_queues && !intersects(mask, M::Direct)) {
+        const auto skipped = [&] {
+            if (!queue || timed_out || queue->may_watch_queues || intersects(mask, M::Direct))
+                return false;
             auto& scan = queue->negative;
-            // Dynamic descriptors and child queues are always probed. A
-            // complete negative scan describes every other enabled filter.
-            if (scan.dynamic_notes.empty() && scan.timers_current(task, now, wait.frequency) &&
+            return scan.dynamic_notes.empty() && scan.timers_current(task, now, wait.frequency) &&
                 !(scan.tracks_mach && intersects(mask, M::Mach)) &&
                 !(scan.tracks_guest_io && intersects(mask, M::Io)) &&
                 !(scan.tracks_notifications && intersects(mask, M::Notes)) &&
                 !(scan.tracks_vnode && intersects(mask, M::Files)) &&
                 (!intersects(mask, M::Deadline) ||
-                    scan.sources_current(*shared_state_, shared_state_->mach_queue_generation_snapshot()))) {
+                    scan.sources_current(*shared_state_, shared_state_->mach_queue_generation_snapshot()));
+        }();
+        if (!skipped) {
+            const auto result = queue ? collect_kevents(*queue, wait.address, wait.capacity,
+                now, wait.frequency, false, slot) : ReturnValue::failure(error::bad_file_descriptor);
+            if (result.error || result.first || timed_out) {
+                ready.push_back({ slot, result.error != 0 ? result.error : result.first,
+                    result.error != 0 });
+                cacheable = false;
                 continue;
             }
         }
-        const auto result =
-            queue ? collect_kevents(*queue, wait.address, wait.capacity, now,
-                        wait.frequency, false, slot)
-                  : ReturnValue::failure(error::bad_file_descriptor);
-        if (result.error == 0 && result.first == 0 && !timed_out) {
+        if (!cacheable || !queue)
+            continue;
+        const auto& scan = queue->negative;
+        if (queue->may_watch_queues || !scan.dynamic_notes.empty() ||
+            !scan.timers_current(task, now, wait.frequency)) {
+            cacheable = false;
             continue;
         }
-        ready.push_back({ slot, result.error != 0 ? result.error : result.first,
-            result.error != 0 });
+        if (wait.deadline)
+            earlier(*wait.deadline);
+        if (scan.timer_deadline)
+            earlier(scan.timer_tick);
+        if (scan.tracks_mach)
+            remember(empty.mach, scan.mach_generation);
+        if (scan.tracks_guest_io)
+            remember(empty.io, scan.guest_io_generation);
+        if (scan.tracks_vnode)
+            remember(empty.files, scan.file_generation);
+        if (scan.tracks_notifications)
+            remember(empty.notifications, scan.notification_generation);
     }
+    if (cacheable)
+        empty_kevents_ = empty;
     if (ready.size() != first_wake) {
         invalidate_wait_summary();
         erase_woken_slots(kevent_waits_, std::span { ready }.subspan(first_wake));
@@ -1560,13 +1783,25 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_kevent_deadline() const
 
 void Arm64DarwinKernel::forget_kevent_descriptor(int fd)
 {
-    invalidate_wait_summary();
+    if (!kevent_waits_.empty() || !select_waits_.empty())
+        invalidate_wait_summary();
     for (auto& [number, queue] : kqueues_) {
+        // Most dispatch queues have no fd filters. For larger mixed queues
+        // the existing registration index can also prove a close irrelevant.
+        if (!queue->may_watch_descriptors)
+            continue;
+        const auto ident = static_cast<std::uint64_t>(fd);
+        if (!queue->indices.empty() &&
+            !queue->indices.contains({ ident, filter_read }) &&
+            !queue->indices.contains({ ident, filter_write }) &&
+            !queue->indices.contains({ ident, filter_vnode }))
+            continue;
         if (std::erase_if(queue->registrations, [&](const auto& note) {
-                return note.ident == static_cast<std::uint64_t>(fd) &&
+                return note.ident == ident &&
                        (note.filter == filter_read || note.filter == filter_write ||
                            note.filter == filter_vnode);
             }) != 0) {
+            queue->negative.drop_index();
             queue->reindex();
             queue->negative.valid = false;
         }

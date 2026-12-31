@@ -137,6 +137,8 @@ struct MachSymbol64 {
 
 class MachOImage64 {
 public:
+    using VmStringResolver =
+        std::function<std::optional<std::string>(std::uint64_t)>;
     [[nodiscard]] static bool supports(const std::filesystem::path& path);
     [[nodiscard]] const std::filesystem::path& path() const { return path_; }
     [[nodiscard]] std::uint32_t cpu_type() const { return cpu_type_; }
@@ -159,6 +161,10 @@ public:
         return symbols_;
     }
     [[nodiscard]] const MachSymbol64* find_symbol(std::string_view name) const;
+    // Base methods of an exported Objective-C 2 class, at preferred addresses.
+    [[nodiscard]] std::optional<std::uint64_t> find_objc_instance_method(
+        std::string_view class_name, std::string_view selector,
+        const VmStringResolver& external_string = { }) const;
     [[nodiscard]] const std::optional<std::string>& dynamic_linker() const
     {
         return dynamic_linker_;
@@ -176,11 +182,15 @@ public:
         return stack_size_;
     }
     [[nodiscard]] std::optional<CodeSignature> code_signature() const;
+    [[nodiscard]] const auto& file_view() const { return immutable_file_view_; }
+    [[nodiscard]] std::size_t slice_offset() const { return slice_offset_; }
     // File offsets are relative to the selected slice or cache member.
     [[nodiscard]] std::span<const std::byte> bytes() const noexcept
     {
-        if (immutable_file_view_)
-            return immutable_file_view_->bytes();
+        if (immutable_file_view_) {
+            const auto container = immutable_file_view_->bytes();
+            return fat_container_ ? container.subspan(slice_offset_, slice_size_) : container;
+        }
         return bytes_ ? std::span<const std::byte> { *bytes_ }.subspan(
                             slice_offset_, slice_size_)
                       : std::span<const std::byte> { };
@@ -188,6 +198,8 @@ public:
 
 private:
     friend class MachOImage;
+    struct SignatureCache;
+    std::shared_ptr<SignatureCache> signature_cache_;
     std::filesystem::path path_;
     std::shared_ptr<const std::vector<std::byte>> bytes_;
     std::shared_ptr<const ImmutableFileView> immutable_file_view_;
@@ -231,6 +243,8 @@ public:
     // A current, previously parsed binary needs no interpreter prefix read.
     [[nodiscard]] static std::shared_ptr<const MachOImage> cached_executable(
         const std::filesystem::path& path, int descriptor, ArmArchitectureVersion architecture);
+    [[nodiscard]] static std::shared_ptr<const MachOImage64> cached_arm64(
+        const std::filesystem::path& path);
     [[nodiscard]] static MachOImage64 parse_arm64(
         const std::filesystem::path& path);
     [[nodiscard]] static bool supports_arm32(

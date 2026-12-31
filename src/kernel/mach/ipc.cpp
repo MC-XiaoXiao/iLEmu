@@ -626,25 +626,14 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
             if (receiver && (!queued_receiver || *receiver != receive.processor))
                 return false;
         }
-        queued_port = candidate_port;
         queue = &candidate->second;
         return true;
     };
 
     if (!delivery && !queue && !select_queue(queued_port) && receive.receive_is_port_set) {
-        const auto port_set_object = queued_port;
-        if (const auto port_set =
-                shared_state_->mach_port_set_preposts.find(port_set_object);
-            port_set != shared_state_->mach_port_set_preposts.end()) {
-            auto& posts = port_set->second;
-            const auto member = std::find_if(posts.begin(), posts.end(), select_queue);
-            if (member != posts.end() && posts.size() > 1U) {
-                // Preserve FIFO rotation even when MACH_RCV_LARGE leaves
-                // the message queued. Selection already found the member.
-                std::rotate(member, member + 1, posts.end());
-                shared_state_->mach_queue_generation.note_enqueue(port_set_object);
-            }
-        }
+        if (const auto member = shared_state_->select_mach_port_set_member_locked(
+                queued_port, select_queue))
+            queued_port = *member;
     }
     if (!delivery && !queue) {
         if (receive.deadline &&

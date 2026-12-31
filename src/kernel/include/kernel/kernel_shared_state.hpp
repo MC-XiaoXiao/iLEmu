@@ -1628,6 +1628,27 @@ struct KernelSharedState {
         return mach_port_sets.try_emplace(set_object).second;
     }
 
+    // Receive selection advances the set even when MACH_RCV_LARGE leaves
+    // the message queued. Readiness peeks must only inspect the preposts.
+    template<class Eligible>
+    [[nodiscard]] std::optional<std::uint32_t> select_mach_port_set_member_locked(
+        std::uint32_t set_object, Eligible eligible)
+    {
+        const auto set = mach_port_set_preposts.find(set_object);
+        if (set == mach_port_set_preposts.end())
+            return std::nullopt;
+        auto& posts = set->second;
+        const auto member = std::find_if(posts.begin(), posts.end(), eligible);
+        if (member == posts.end())
+            return std::nullopt;
+        const auto selected = *member;
+        if (posts.size() > 1U) {
+            std::rotate(member, member + 1, posts.end());
+            mach_queue_generation.note_enqueue(set_object);
+        }
+        return selected;
+    }
+
     [[nodiscard]] bool insert_mach_port_set_member_locked(
         std::uint32_t set_object, std::uint32_t member_object)
     {
@@ -2013,6 +2034,14 @@ struct KernelSharedState {
             else if (removed)
                 mach_queue_generation.note_enqueue(link.set_object);
         }
+    }
+
+    // Losing the receive right ends direct waits even if the same task
+    // reacquires it before the scheduler next polls the ticket.
+    void invalidate_mach_receivers_locked(std::uint32_t object)
+    {
+        mach_receive_waiters.port_changed(object);
+        mach_queue_generation.note_enqueue(object);
     }
 
     // Adding a populated port to a set can make an already queued message

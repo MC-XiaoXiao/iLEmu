@@ -295,10 +295,11 @@ std::filesystem::path Arm64DarwinKernel::linked_descriptor_path(int descriptor)
 bool Arm64DarwinKernel::writable_guest_path(
     const std::filesystem::path& host) const
 {
-    if (host.empty())
-        return false;
-    const auto relative = host.lexically_relative(rootfs_ / "private/var");
-    if (relative.empty() || *relative.begin() == "..")
+    // The base is canonical. Compare whole components without allocating
+    // a relative path on every read of a system-volume file.
+    const auto [base, suffix] = std::mismatch(
+        data_root_.begin(), data_root_.end(), host.begin(), host.end());
+    if (base != data_root_.end() || (suffix != host.end() && suffix->native() == ".."))
         return false;
     const auto& volume = hfs_volumes_.for_host_path(host);
     return volume.mount_point == "/private/var" &&
@@ -322,9 +323,10 @@ bool Arm64DarwinKernel::guest_vnode_allows(
 }
 
 std::optional<hfs::Metadata> Arm64DarwinKernel::guest_vnode_metadata_locked(
-    const std::filesystem::path& host, bool follow, int descriptor) const
+    const std::filesystem::path& host, bool follow, int descriptor,
+    hfs::MetadataQueryFields fields) const
 {
-    auto metadata = hfs_metadata_.query(host, follow, false, descriptor);
+    auto metadata = hfs_metadata_.query(host, follow, false, descriptor, fields);
     if (metadata) {
         const auto& overrides = shared_state_->hfs_metadata_overrides;
         const auto update = overrides.find(metadata->host_identity);
@@ -383,7 +385,8 @@ std::uint32_t Arm64DarwinKernel::check_seatbelt_fd_locked(const SeatbeltLabel& l
     const auto target = linked_descriptor_path(descriptor);
     if (target.empty())
         return error::operation_not_permitted;
-    const auto metadata = guest_vnode_metadata_locked(target, true, descriptor);
+    const auto metadata = guest_vnode_metadata_locked(
+        target, true, descriptor, hfs::MetadataQueryFields::Stat);
     if (!metadata)
         return error::operation_not_permitted;
     return check_seatbelt_vnode(label, operation, target, metadata->mode);
@@ -951,7 +954,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
         return ReturnValue::failure(error::permission_denied);
     {
         const std::scoped_lock socket_lock { shared_state_->socket_mutex };
-        if (shared_state_->unix_socket_nodes.contains(host.generic_string())) {
+        if (!shared_state_->unix_socket_nodes.empty() &&
+            shared_state_->unix_socket_nodes.contains(host.generic_string())) {
             if (exclusive)
                 return ReturnValue::failure(error::file_exists);
             return ReturnValue::failure((guest_flags & open_directory) != 0
@@ -1013,7 +1017,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
             std::string(bsd::fsevents_device_path), OpenFileStatusFlags { guest_flags },
             (guest_flags & flags::close_on_exec) != 0 };
         return install_open_file(fd, std::move(opened), false, target_fd < 0);
-    } else if (const auto disk = bsd::hfs_disk::partition(guest.generic_string());
+    } else if (const auto disk = bsd::hfs_disk::partition(guest.native());
         disk && hfs_volumes_.for_mounted_device(disk->block_name())
                         .mounted_device == disk->block_name()) {
         if (exclusive)
@@ -1105,7 +1109,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
             if (existing_vnode) {
                 if (exclusive)
                     return ReturnValue::failure(error::file_exists);
-                const auto metadata = guest_vnode_metadata_locked(host, follow);
+                const auto metadata = guest_vnode_metadata_locked(
+                    host, follow, -1, hfs::MetadataQueryFields::Stat);
                 if (const auto denied = check_open(metadata ? metadata->mode : status.st_mode))
                     return ReturnValue::failure(denied);
             } else if (errno != ENOENT || !creates || !writable) {
@@ -1124,7 +1129,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
                 return ReturnValue::failure(file_error());
         }
         if (!descriptor) {
-            if (creates && !writable) {
+            if (creates && !writable && !existing_vnode) {
                 struct stat status { };
                 if (::fstatat(parent, name, &status, AT_SYMLINK_NOFOLLOW) != 0)
                     return ReturnValue::failure(
@@ -1161,7 +1166,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     std::uint32_t vnode = 0;
     if (filesystem_vnode) {
         if (const auto metadata =
-                hfs_metadata_.query(where, true, false, descriptor.get()))
+                hfs_metadata_.query(where, true, false, descriptor.get(),
+                    hfs::MetadataQueryFields::Identity))
             vnode = metadata->permanent_id;
     }
     auto description =

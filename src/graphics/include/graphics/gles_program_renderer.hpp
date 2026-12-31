@@ -34,6 +34,8 @@ struct GlesDeferredTexture {
 };
 
 struct GlesProgramDraw : GlesFragmentState {
+    // A logical query can span packets and worker context switches.
+    std::shared_ptr<std::atomic<bool>> samples_passed;
     // Deferred clear. Color uses GL scissor coordinates. Standalone planes
     // carry a separately clipped rectangle in host row order.
     std::optional<std::uint32_t> clear_argb;
@@ -161,6 +163,9 @@ struct GlesProgramDraw : GlesFragmentState {
         samplers;
     std::array<GlesRenderTargetKey, gles_abi::programmable_texture_unit_count>
         resident_sample_targets { };
+    // GPU-only IOSurface views do not necessarily have guest mip levels.
+    std::array<std::array<std::uint32_t, 2>, gles_abi::programmable_texture_unit_count>
+        rectangle_sizes {};
     // One bank each for 2D, cube, 3D and 2D array bindings.
     std::array<std::uint32_t, 4 * gles_abi::programmable_texture_unit_count>
         textures { };
@@ -207,6 +212,8 @@ public:
         std::uint32_t combined_texture_units { };
         std::uint32_t fragment_texture_units { };
         bool shader_compiler { };
+        bool framebuffer_fetch {}, occlusion_query {};
+        float max_anisotropy { 1.0F };
     };
     struct CompileResult {
         bool compiled { };

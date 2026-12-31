@@ -946,7 +946,15 @@ namespace {
             status_reply(state, message, id, iokit_abi::bad_argument);
             return;
         }
-        const auto maximum = iokit_abi::connect_method::maximum_inband_size;
+        // CopyValue rounds its output buffer up to 4 KiB and retries on
+        // kIOReturnNoSpace. Larger values travel out of line in both
+        // directions.
+        const bool surface_values =
+            kind == UserClient::CoreSurface && transferred_surface == 0 &&
+            request->selector >= 11 && request->selector <= 13;
+        const auto maximum =
+            surface_values ? Arm64DisplayResources::maximum_value_bytes
+                           : iokit_abi::connect_method::maximum_inband_size;
         if (input.address != 0) {
             if (!request->inband_input.empty() || input.size > maximum) {
                 status_reply(state, message, id, iokit_abi::ipc_error);
@@ -1011,9 +1019,10 @@ namespace {
                 std::move(control.inband_output) };
         } else if (kind == UserClient::AppleKeyStore) {
             if (request->selector == keybag::init_user_client_selector ||
-                request->selector == keybag::get_device_lock_state_selector) {
-                auto device_state = keybag::dispatch_device_state_method(
-                    request->selector, scalars, request->inband_input,
+                request->selector == keybag::get_device_lock_state_selector ||
+                request->selector == keybag::copy_keybag_uuid_selector) {
+                auto device_state = keybag::dispatch_device_state_method_locked(
+                    state, request->selector, scalars, request->inband_input,
                     request->scalar_output_capacity, output_capacity);
                 if (!device_state) {
                     status_reply(state, message, id, iokit_abi::bad_argument);

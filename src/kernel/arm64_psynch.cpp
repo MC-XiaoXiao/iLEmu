@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "kernel/arm64_darwin_kernel.hpp"
 
+#include "arm64_wait_compaction.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/darwin_errno.hpp"
 #include "kernel/kernel_shared_state.hpp"
@@ -62,8 +63,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::psynch_call(
     const auto notify = [&](const auto& outcome) {
         if (!outcome.woken_threads.empty()) {
             const std::scoped_lock lock { shared_state_->mach_mutex };
-            for (const auto& thread : outcome.woken_threads)
+            for (const auto& thread : outcome.woken_threads) {
+                if (thread.process_id == pid)
+                    psynch_dirty_ = true;
                 shared_state_->note_task_wait_locked(thread.process_id);
+            }
             shared_state_->note_io_event_transition();
         }
         return ReturnValue { outcome.result };
@@ -73,7 +77,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::psynch_call(
         const auto result = notify(outcome);
         if (outcome.blocked) {
             invalidate_wait_deadline();
-            psynch_waits_.insert_or_assign(slot, deadline);
+            const bool shared = object->shared.has_value();
+            psynch_waits_.insert_or_assign(slot, { deadline, shared });
+            shared_psynch_waits_ |= shared;
+            if (deadline && (!psynch_deadline_ || *deadline < *psynch_deadline_))
+                psynch_deadline_ = deadline;
             thread_blocked_ = true;
         }
         return result;
@@ -159,38 +167,49 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::psynch_call(
 
 std::optional<std::uint64_t> Arm64DarwinKernel::next_psynch_deadline() const
 {
-    std::optional<std::uint64_t> earliest;
-    for (const auto& [slot, deadline] : psynch_waits_) {
-        if (deadline && (!earliest || *deadline < *earliest))
-            earliest = deadline;
-    }
-    return earliest;
+    return psynch_deadline_;
 }
 
 void Arm64DarwinKernel::collect_ready_psynch_waits(
     std::uint64_t now, std::vector<Arm64ThreadWake>& ready)
 {
+    // Private queues are keyed by PID. Every local grant passes through
+    // notify(), whereas a process-shared grant can arrive from another ABI.
+    const auto first = ready.size();
     auto& psynch = *shared_state_->psynch_runtime;
-    for (auto it = psynch_waits_.begin(); it != psynch_waits_.end();) {
-        const auto& [slot, deadline] = *it;
-        const DarwinPsynchThread thread { pid(), slot };
-        if (const auto result = psynch.take_result(thread)) {
-            ready.push_back({ slot, *result, false });
-        } else if (deadline && *deadline <= now) {
-            static_cast<void>(psynch.cancel_wait(thread));
-            ready.push_back({ slot, darwin::error::timed_out, true });
-        } else {
-            ++it;
-            continue;
+    const auto dirty = psynch_dirty_;
+    psynch_dirty_ = false;
+    shared_psynch_waits_ = false;
+    psynch_deadline_.reset();
+    for (const auto& [slot, wait] : psynch_waits_) {
+        const bool expired = wait.deadline && *wait.deadline <= now;
+        if (dirty || wait.shared || expired) {
+            const DarwinPsynchThread thread { pid(), slot };
+            if (const auto result = psynch.take_result(thread)) {
+                ready.push_back({ slot, *result, false });
+                continue;
+            }
+            if (expired) {
+                static_cast<void>(psynch.cancel_wait(thread));
+                ready.push_back({ slot, darwin::error::timed_out, true });
+                continue;
+            }
         }
+        shared_psynch_waits_ |= wait.shared;
+        if (wait.deadline && (!psynch_deadline_ || *wait.deadline < *psynch_deadline_))
+            psynch_deadline_ = wait.deadline;
+    }
+    if (ready.size() != first) {
         invalidate_wait_deadline();
-        it = psynch_waits_.erase(it);
+        erase_woken_slots(psynch_waits_, std::span { ready }.subspan(first));
     }
 }
 
 void Arm64DarwinKernel::clear_psynch_waits()
 {
     static_cast<void>(shared_state_->psynch_runtime->clear_process(pid()));
+    psynch_deadline_.reset();
+    psynch_dirty_ = shared_psynch_waits_ = false;
     invalidate_wait_deadline();
     psynch_waits_.clear();
 }

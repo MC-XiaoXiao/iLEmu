@@ -21,6 +21,7 @@
 #include "bsd/process/uuid_policy.hpp"
 #include "bsd/security/sandbox.hpp"
 #include "device_state/darwin_configuration.hpp"
+#include "filesystem/hfs_path_configuration.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/code_signature.hpp"
 #include "foundation/cpu64.hpp"
@@ -33,6 +34,8 @@
 #include "kernel/darwin_proc_info_abi.hpp"
 #include "kernel/darwin_sysctl.hpp"
 #include "kernel/kernel_display_configuration.hpp"
+#include "kernel/kernel_clock.hpp"
+#include "kernel/kernel_iokit_display.hpp"
 #include "kernel/kernel_mach_task_identity.hpp"
 #include "kernel/kernel_network.hpp"
 #include "kernel/kernel_shared_state.hpp"
@@ -44,6 +47,9 @@
 #include "mach/port/lifecycle.hpp"
 #include "mach/support.hpp"
 #include "mach/task/suspension.hpp"
+#include "mach/task_mig_ids.hpp"
+#include "mach/transport/kernel_reply.hpp"
+#include "mach/transport/port_copyin.hpp"
 #include "mach/xnu_scheduler.hpp"
 #include "network/darwin_route_socket.hpp"
 
@@ -51,6 +57,7 @@
 #include <bit>
 #include <cerrno>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <functional>
 #include <limits>
@@ -489,6 +496,18 @@ void Arm64DarwinKernel::dispatch(Cpu64& cpu, std::uint32_t, Arm64FileSync* file_
         std::lock_guard lock { shared_state_->mach_mutex };
         state.x[0] =
             dispatch_mach(cpu, static_cast<std::uint32_t>(-number), args);
+        if (number == -31 || number == -32 || number == -93) {
+            const auto& shared = *shared_state_;
+            mach_device_deadline_ = shared.mach_timer_deadlines.next_deadline();
+            const auto consider = [&](std::optional<std::uint64_t> time) {
+                if (time && (!mach_device_deadline_ || *time < *mach_device_deadline_))
+                    mach_device_deadline_ = time;
+            };
+            consider(next_clock_alarm_deadline_locked(shared));
+            if (!shared.iokit_display_vsync_deadlines.empty())
+                consider(shared.iokit_display_vsync_deadlines.begin()->first);
+            consider(kernel_iokit::display::next_arm64_swap_wait_deadline_locked(shared));
+        }
         return;
     }
 
@@ -536,8 +555,9 @@ void Arm64DarwinKernel::dispatch_platform(Cpu64& cpu)
         state.x[0] = state.tpidrro_el0 & ~std::uint64_t { 7 };
         return;
     default:
-        output_.line(
-            "[arm64] Unknown platform trap " + std::to_string(operation));
+        if (output_.verbose())
+            output_.line(
+                "[arm64] Unknown platform trap " + std::to_string(operation));
         return;
     }
 }
@@ -715,7 +735,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
             *cursor += bytes->size();
         return { bytes->size() };
     }
-    std::vector<std::byte> data(static_cast<std::size_t>(length));
+    // Retain at most 128 KiB per host executor. Large requests still use a
+    // single host read so short reads and shared descriptor offsets are intact.
+    constexpr std::size_t scratch_limit = 128U * 1024U;
+    thread_local std::unique_ptr<std::byte[]> scratch;
+    std::unique_ptr<std::byte[]> large;
+    const auto size = static_cast<std::size_t>(length);
+    if (size > scratch_limit)
+        large = std::make_unique_for_overwrite<std::byte[]>(size);
+    else if (!scratch)
+        scratch = std::make_unique_for_overwrite<std::byte[]>(scratch_limit);
+    const std::span data { large ? large.get() : scratch.get(), size };
     const auto host_fd = found->second.descriptor();
     if (writable_guest_path(found->second.path) && !memory_.flush_shared_file_descriptor(host_fd))
         return ReturnValue::failure(error::io);
@@ -725,9 +755,137 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
     if (count < 0)
         return ReturnValue::failure(guest_error(errno));
     if (!memory_.copy_to_user(
-            address, std::span { data }.first(static_cast<std::size_t>(count))))
+            address, data.first(static_cast<std::size_t>(count))))
         return ReturnValue::failure(error::bad_address);
     return { static_cast<std::uint64_t>(count) };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getdirentriesattr(const Arguments& args)
+{
+    // Darwin 13 vfs_syscalls.c uses uint32_t for count, loff and newstate
+    // even for UIO_USERSPACE64. X7 supplies the low 32 bits of options.
+    std::array<std::uint32_t, 6> list;
+    if (!memory_.copy_out(args[1], std::as_writable_bytes(std::span { list })))
+        return ReturnValue::failure(error::bad_address);
+    const auto requested = memory_.read32(args[4]);
+    if (!requested)
+        return ReturnValue::failure(error::bad_address);
+    const auto file = files_.find(word(args[0]));
+    if (file == files_.end() ||
+        (file->second.status_flags & open_flag::access_mode) == open_flag::write_only)
+        return ReturnValue::failure(error::bad_file_descriptor);
+    const auto fd = file->second.descriptor();
+    struct stat status {};
+    if (::fstat(fd, &status) < 0)
+        return ReturnValue::failure(guest_error(errno));
+    if (!S_ISDIR(status.st_mode))
+        return ReturnValue::failure(error::invalid_argument);
+    const hfs::AttributeRequest request { list[1], list[2], list[3], list[4], list[5],
+        hfs::AttributeTimeLayout::Time64 };
+    if ((list[0] & 0xffffU) != 5 || !hfs::MetadataProvider::valid_directory_request(request) ||
+        (static_cast<std::uint32_t>(args[7]) & ~3U) || !args[3] ||
+        !*requested || *requested > INT32_MAX)
+        return ReturnValue::failure(error::invalid_argument);
+    const auto label = seatbelt_label();
+    const auto path = linked_descriptor_path(fd);
+    const auto& parent = path.empty() ? file->second.path : path;
+    {
+        const std::shared_lock lock { shared_state_->filesystem_mutex };
+        if (const auto denied = check_seatbelt_fd_locked(label, "file-read-data", file->second))
+            return ReturnValue::failure(denied);
+        const auto metadata = guest_vnode_metadata_locked(parent, true, fd);
+        const bool search = (request.common & ~hfs::attribute::common_name) ||
+            request.directory || request.file;
+        if (!metadata || !guest_vnode_allows(*metadata, search ? R_OK | X_OK : R_OK))
+            return ReturnValue::failure(error::permission_denied);
+    }
+
+    // Share the getdirentries64/lseek cookie, but keep readdir's lookahead
+    // on a separate description so a short batch never consumes the next name.
+    const auto initial = ::lseek(fd, 0, SEEK_CUR);
+    if (initial < 0)
+        return ReturnValue::failure(guest_error(errno));
+    if (static_cast<std::uint64_t>(initial) > std::numeric_limits<long>::max())
+        return ReturnValue::failure(error::value_too_large);
+    const auto reader = ::openat(fd, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (reader < 0)
+        return ReturnValue::failure(guest_error(errno));
+    struct CloseDirectory {
+        void operator()(DIR* dir) const { ::closedir(dir); }
+    };
+    std::unique_ptr<DIR, CloseDirectory> directory { ::fdopendir(reader) };
+    if (!directory) {
+        const auto failure = guest_error(errno);
+        ::close(reader);
+        return ReturnValue::failure(failure);
+    }
+    ::seekdir(directory.get(), static_cast<long>(initial));
+    const auto budget = hfs::MetadataProvider::directory_entry_budget(request);
+    const auto limit = std::min<std::uint64_t>(*requested, args[3] / budget);
+    auto position = initial;
+    std::uint32_t count = 0;
+    std::uint64_t copied = 0;
+    bool eof = false;
+    for (;;) {
+        errno = 0;
+        const auto* entry = ::readdir(directory.get());
+        if (!entry) {
+            if (errno)
+                return ReturnValue::failure(guest_error(errno));
+            eof = true;
+            break;
+        }
+        const auto next = ::telldir(directory.get());
+        if (next < 0)
+            return ReturnValue::failure(guest_error(errno));
+        const std::string_view name { entry->d_name };
+        const auto child = parent / name;
+        if (name == "." || name == ".." || hfs::MetadataProvider::is_resource_sidecar(child) ||
+            (parent == rootfs_ && (name == "[HFS+ Private Data]" ||
+                name == ".HFS+ Private Directory Data\r"))) {
+            position = next;
+            continue;
+        }
+        if (!limit)
+            return ReturnValue::failure(error::invalid_argument);
+        if (count == limit || args[3] - copied < budget)
+            break;
+        auto metadata = hfs_metadata_.query(child, false,
+            (request.directory & hfs::attribute::directory_entry_count) != 0,
+            -1, hfs::MetadataQueryFields::All, &request);
+        if (!metadata) {
+            position = next;
+            continue;
+        }
+        {
+            const std::shared_lock lock { shared_state_->filesystem_mutex };
+            const auto& overrides = shared_state_->hfs_metadata_overrides;
+            if (const auto update = overrides.find(metadata->host_identity); update != overrides.end())
+                hfs::MetadataProvider::apply_override(*metadata, update->second);
+        }
+        const auto record = hfs::MetadataProvider::pack_directory_entry(*metadata, request);
+        if (record.size() > args[3] - copied)
+            break;
+        if (copied > UINT64_MAX - args[2] || !memory_.copy_to_user(args[2] + copied, record))
+            return ReturnValue::failure(error::bad_address);
+        copied += record.size();
+        ++count;
+        position = next;
+    }
+    if (::lseek(fd, position, SEEK_SET) < 0)
+        return ReturnValue::failure(guest_error(errno));
+#ifdef __APPLE__
+    const auto modified = status.st_mtimespec;
+#else
+    const auto modified = status.st_mtim;
+#endif
+    const auto change = static_cast<std::uint32_t>(
+        static_cast<std::uint64_t>(modified.tv_sec) * 1'000'000'000U +
+        static_cast<std::uint64_t>(modified.tv_nsec));
+    if (!memory_.write32(args[4], count) || !memory_.write32(args[6], change) ||
+        !memory_.write32(args[5], static_cast<std::uint32_t>(initial)))
+        return ReturnValue::failure(error::bad_address);
+    return { eof || !count ? 1U : 0U };
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
@@ -735,7 +893,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
 {
     const auto label = seatbelt_label();
     struct stat status { };
-    std::filesystem::path host_path;
+    std::filesystem::path resolved;
     std::optional<bsd::hfs_disk::Partition> disk;
     std::optional<UnixSocketNode> socket_node;
     const bool follow = number != 340U && number != 342U;
@@ -749,7 +907,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
     };
     int descriptor = -1;
     const OpenFile* opened = nullptr;
-    if (number == 339U || number == 343U) {
+    const bool by_fd = number == 339U || number == 343U;
+    if (by_fd) {
         const auto fd = word(args[0]);
         if (const auto queue = kqueue_stat(
                 fd, cpu.counter_ticks(), cpu.counter_frequency())) {
@@ -794,7 +953,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
             }
             opened = &found->second;
             descriptor = found->second.descriptor();
-            host_path = found->second.path;
             if (label) {
                 const std::shared_lock lock { shared_state_->filesystem_mutex };
                 if (const auto denied = check_seatbelt_fd_locked(
@@ -803,7 +961,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
             }
             if (const auto device =
                     bsd::hfs_disk::partition(found->second.guest_path);
-                device && host_path == device->backing(rootfs_))
+                device && opened->path == device->backing(rootfs_))
                 disk = device;
             if (!disk && ::fstat(descriptor, &status) < 0)
                 return ReturnValue::failure(guest_error(errno));
@@ -814,7 +972,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
             return ReturnValue::failure(error::bad_address);
         if (path->empty())
             return ReturnValue::failure(error::no_entry);
-        host_path = resolve_guest_path(*path, follow);
+        resolved = resolve_guest_path(*path, follow);
+        const auto& host_path = resolved;
         if (host_path.empty())
             return ReturnValue::failure(error::permission_denied);
         if (assumed_thread_ids_.contains(current_thread_slot_)) {
@@ -824,7 +983,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
         }
         const auto guest = "/" / host_path.lexically_relative(rootfs_);
         if (const auto device =
-                bsd::hfs_disk::partition(guest.generic_string())) {
+                bsd::hfs_disk::partition(guest.native())) {
             const std::shared_lock lock { shared_state_->filesystem_mutex };
             const auto& volume =
                 hfs_volumes_.for_mounted_device(device->block_name());
@@ -833,10 +992,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
         }
         {
             const std::scoped_lock lock { shared_state_->socket_mutex };
-            const auto found =
-                shared_state_->unix_socket_nodes.find(host_path.generic_string());
-            if (found != shared_state_->unix_socket_nodes.end())
-                socket_node.emplace(found->second);
+            const auto& nodes = shared_state_->unix_socket_nodes;
+            if (!nodes.empty()) {
+                if (const auto found = nodes.find(host_path.generic_string()); found != nodes.end())
+                    socket_node.emplace(found->second);
+            }
         }
         if (socket_node) {
             status.st_mode = S_IFSOCK | socket_node->mode();
@@ -851,14 +1011,30 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
                                    : ::lstat(host_path.c_str(), &status)) < 0) {
             return ReturnValue::failure(guest_error(errno));
         }
-        if (label) {
-            const std::shared_lock lock { shared_state_->filesystem_mutex };
-            const auto metadata = !disk && !socket_node
-                ? guest_vnode_metadata_locked(host_path, follow) : std::nullopt;
+    }
+    const auto& host_path = opened ? opened->path : resolved;
+    const bool vnode = !disk && !socket_node && path_within(rootfs_, host_path);
+    std::optional<hfs::Metadata> metadata;
+    if (vnode || (!by_fd && label)) {
+        // Use one HFS snapshot for the permission check and stat fields.
+        // Extended security attributes are read separately by name.
+        const std::shared_lock lock { shared_state_->filesystem_mutex };
+        if (vnode)
+            metadata = guest_vnode_metadata_locked(
+                host_path, follow, descriptor, hfs::MetadataQueryFields::Stat);
+        if (!by_fd && label) {
             const auto mode = disk ? bsd::hfs_disk::node_mode
                 : metadata ? metadata->mode : status.st_mode;
             if (const auto denied = check_seatbelt_vnode(label, "file-read-metadata", host_path, mode))
                 return ReturnValue::failure(denied);
+        }
+        if (extended && metadata) {
+            const auto denied = opened
+                ? check_seatbelt_fd_locked(label, "file-read-xattr", *opened)
+                : check_seatbelt_vnode(label, "file-read-xattr", host_path, metadata->mode);
+            if (denied != 0)
+                return ReturnValue::failure(denied);
+            security = named_attribute_locked(*metadata, bsd::file_security::attribute_name, follow);
         }
     }
     std::array<std::byte, 144> data { };
@@ -877,40 +1053,21 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
     } else {
         encode_stat64(data, status);
     }
-    if (!disk && !socket_node && path_within(rootfs_, host_path)) {
-        auto metadata = hfs_metadata_.query(host_path, follow, false, descriptor);
-        if (metadata) {
-            {
-                const std::shared_lock lock { shared_state_->filesystem_mutex };
-                const auto& overrides = shared_state_->hfs_metadata_overrides;
-                const auto update = overrides.find(metadata->host_identity);
-                if (update != overrides.end())
-                    hfs::MetadataProvider::apply_override(*metadata, update->second);
-                if (extended) {
-                    const auto denied = opened
-                        ? check_seatbelt_fd_locked(label, "file-read-xattr", *opened)
-                        : check_seatbelt_vnode(label, "file-read-xattr", host_path, metadata->mode);
-                    if (denied != 0)
-                        return ReturnValue::failure(denied);
-                    security = named_attribute_locked(
-                        *metadata, bsd::file_security::attribute_name, follow);
-                }
-            }
-            encode(data, 0, mounted_device_for_path(host_path));
-            encode(data, 4, static_cast<std::uint16_t>(metadata->mode));
-            encode(data, 8, static_cast<std::uint64_t>(metadata->catalog_id));
-            encode(data, 16, metadata->owner);
-            encode(data, 20, metadata->group);
-            encode(data, 64,
-                static_cast<std::int64_t>(metadata->change_time.seconds));
-            encode(data, 72,
-                static_cast<std::int64_t>(metadata->change_time.nanoseconds));
-            encode(data, 80,
-                static_cast<std::int64_t>(metadata->creation_time.seconds));
-            encode(data, 88,
-                static_cast<std::int64_t>(metadata->creation_time.nanoseconds));
-            encode(data, 116, metadata->flags);
-        }
+    if (metadata) {
+        encode(data, 0, mounted_device_for_path(host_path));
+        encode(data, 4, static_cast<std::uint16_t>(metadata->mode));
+        encode(data, 8, static_cast<std::uint64_t>(metadata->catalog_id));
+        encode(data, 16, metadata->owner);
+        encode(data, 20, metadata->group);
+        encode(data, 64,
+            static_cast<std::int64_t>(metadata->change_time.seconds));
+        encode(data, 72,
+            static_cast<std::int64_t>(metadata->change_time.nanoseconds));
+        encode(data, 80,
+            static_cast<std::int64_t>(metadata->creation_time.seconds));
+        encode(data, 88,
+            static_cast<std::int64_t>(metadata->creation_time.nanoseconds));
+        encode(data, 116, metadata->flags);
     }
     return finish(data);
 }
@@ -1031,15 +1188,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(
         const std::scoped_lock lock { shared_state_->filesystem_mutex };
         if (const auto status = check_seatbelt_fd_locked(label, "file-read-data", file))
             return ReturnValue::failure(status);
-        if (!memory_.accessible(args[2], 24, MemoryPermission::Read))
+        std::array<std::uint64_t, 3> signature_args;
+        if (!memory_.copy_out(args[2], std::as_writable_bytes(std::span { signature_args })))
             return ReturnValue::failure(error::bad_address);
-        const auto start = memory_.read64(args[2]);
-        const auto signature_offset = memory_.read64(args[2] + 8U);
-        const auto signature_size = memory_.read64(args[2] + 16U);
-        if (!start || !signature_offset || !signature_size)
-            return ReturnValue::failure(error::bad_address);
+        const auto [start, signature_offset, signature_size] = signature_args;
         constexpr std::uint64_t max_signature_size = 2560U * 1024U;
-        if (*signature_size > max_signature_size)
+        if (signature_size > max_signature_size)
             return ReturnValue::failure(error::argument_list_too_long);
 
         struct stat status { };
@@ -1048,15 +1202,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(
         if (!S_ISREG(status.st_mode) || status.st_size < 0)
             return ReturnValue::failure(error::invalid_argument);
         const auto size = static_cast<std::uint64_t>(status.st_size);
-        if (*start > size || *signature_offset >= size - *start || size == 0 ||
+        if (start > size || signature_offset >= size - start || size == 0 ||
             size > std::numeric_limits<std::size_t>::max())
             return ReturnValue::failure(error::invalid_argument);
-        const auto available = size - *start - *signature_offset;
+        const auto available = size - start - signature_offset;
         // dyld's signature mapping rounds its length to the cache's 4K page
         // boundary. Accept missing EOF padding only within that final page.
         constexpr auto file_page_mask = AddressSpace64::page_size - 1U;
         const auto eof_padding = (0U - size) & file_page_mask;
-        if (*signature_size > available + eof_padding)
+        if (signature_size > available + eof_padding)
             return ReturnValue::failure(error::invalid_argument);
 
         // A signed execution source must be a firmware vnode on the guest
@@ -1071,7 +1225,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(
             retained.reset();
         std::optional<KernelSharedState::VerifiedCodeKey> key;
         if (generation && generation->file_size == size) {
-            key.emplace(*generation, std::array { *start, *signature_offset, *signature_size });
+            key.emplace(*generation, signature_args);
             const auto& records = shared_state_->verified_code_files;
             if (const auto existing = records.find(*key); existing != records.end()) {
                 retained = existing->second;
@@ -1085,10 +1239,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(
             return ReturnValue::failure(guest_error(errno));
         const std::span file_data { static_cast<const std::byte*>(mapping),
             static_cast<std::size_t>(size) };
-        const auto image = file_data.subspan(static_cast<std::size_t>(*start));
+        const auto image = file_data.subspan(static_cast<std::size_t>(start));
         const auto signature =
-            image.subspan(static_cast<std::size_t>(*signature_offset),
-                static_cast<std::size_t>(std::min(*signature_size, available)));
+            image.subspan(static_cast<std::size_t>(signature_offset),
+                static_cast<std::size_t>(std::min(signature_size, available)));
         const auto verified = CodeSignature::inspect(
             image, signature, /*allow_contiguous_scatter=*/true);
         if (verified && key &&
@@ -1100,8 +1254,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(
                 // just inspected as well as the inspected vnode generation.
                 if (view && sha256(view->bytes()) == identity) {
                     auto record = std::make_shared<const GuestVerifiedCodeFile>(
-                        GuestVerifiedCodeFile { std::move(view), *start,
-                            *start + verified->covered_bytes });
+                        GuestVerifiedCodeFile { std::move(view), start,
+                            start + verified->covered_bytes });
                     retained = record;
                     retain_verified_code(*shared_state_, *key, std::move(record));
                 }
@@ -1282,8 +1436,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::posix_shared_memory(
     description->posix_shared_memory = handle.object;
     files_.emplace(fd, OpenFile { std::move(description), { },
         *name, OpenFileStatusFlags { options & darwin::open_flag::access_mode }, true });
-    output_.write("[vfs] arm64 shm_open " + *name + " pid=" +
-        std::to_string(process_->pid) + " fd=" + std::to_string(fd) + "\n");
+    if (output_.verbose())
+        output_.write("[vfs] arm64 shm_open " + *name + " pid=" +
+            std::to_string(process_->pid) + " fd=" + std::to_string(fd) + "\n");
     return { .first = static_cast<std::uint64_t>(fd) };
 }
 
@@ -1292,42 +1447,42 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     namespace sysctl = darwin::sysctl;
     if (args[1] < 2 || args[1] > sysctl::maximum_name_components)
         return ReturnValue::failure(error::invalid_argument);
-    if (!memory_.accessible(
-            args[0], args[1] * sizeof(std::uint32_t), MemoryPermission::Read))
+    // Validate longer names without faulting in unused trailing components.
+    std::array<std::uint32_t, 2> header;
+    if ((args[1] > header.size() && !memory_.accessible(
+            args[0], args[1] * sizeof(std::uint32_t), MemoryPermission::Read)) ||
+        !memory_.copy_out(args[0], std::as_writable_bytes(std::span { header })))
         return ReturnValue::failure(error::bad_address);
-    const auto control = memory_.read32(args[0]);
-    const auto selector = memory_.read32(args[0] + 4U);
-    if (!control || !selector)
-        return ReturnValue::failure(error::bad_address);
+    const auto [control, selector] = header;
     const bool n51_kernel = device_.identity.product_type == "iPhone6,1" &&
         shared_state_->darwin_kernel_identity.build_version == "11A470a";
     const bool n51_l3_cache =
-        n51_kernel && *control == sysctl::control_hardware &&
-        (*selector == sysctl::hardware_l3_cache_size ||
-            *selector == n51_hardware_l3_cache_size64);
-    const bool wake_time = n51_kernel && *control == sysctl::control_kernel &&
-        *selector == kernel_wake_time;
+        n51_kernel && control == sysctl::control_hardware &&
+        (selector == sysctl::hardware_l3_cache_size ||
+            selector == n51_hardware_l3_cache_size64);
+    const bool wake_time = n51_kernel && control == sysctl::control_kernel &&
+        selector == kernel_wake_time;
     const bool send_cga_parameters = n51_kernel && args[1] >= send_cga_parameters_oid.size() &&
-        *control == send_cga_parameters_oid[0] && *selector == send_cga_parameters_oid[1] &&
+        control == send_cga_parameters_oid[0] && selector == send_cga_parameters_oid[1] &&
         memory_.read32(args[0] + 8U) == send_cga_parameters_oid[2] &&
         memory_.read32(args[0] + 12U) == send_cga_parameters_oid[3];
     const bool ipc_io_policy_throttled =
         n51_kernel && args[1] >= ipc_io_policy_throttled_oid.size() &&
-        *control == ipc_io_policy_throttled_oid[0] &&
-        *selector == ipc_io_policy_throttled_oid[1] &&
+        control == ipc_io_policy_throttled_oid[0] &&
+        selector == ipc_io_policy_throttled_oid[1] &&
         memory_.read32(args[0] + 8U) == ipc_io_policy_throttled_oid[2] &&
         memory_.read32(args[0] + 12U) == ipc_io_policy_throttled_oid[3];
     // CTL_UNSPEC/NAME2OID passes the queried name in newp without writing state.
-    const bool name_lookup = *control == sysctl::control_unspecified &&
-        *selector == sysctl::operation_name_to_oid;
+    const bool name_lookup = control == sysctl::control_unspecified &&
+        selector == sysctl::operation_name_to_oid;
     const bool no_remote_hang = args[1] == vfs_no_remote_hang_oid.size() &&
-        *control == vfs_no_remote_hang_oid[0] &&
-        *selector == vfs_no_remote_hang_oid[1] &&
+        control == vfs_no_remote_hang_oid[0] &&
+        selector == vfs_no_remote_hang_oid[1] &&
         memory_.read32(args[0] + 8U) == vfs_no_remote_hang_oid[2];
-    const bool kernel_limit = args[1] == 2 && *control == sysctl::control_kernel &&
-        (*selector == sysctl::kernel_argmax || *selector == sysctl::kernel_clock_rate);
-    const bool process_arguments = *control == sysctl::control_kernel &&
-        *selector == sysctl::kernel_process_arguments2;
+    const bool kernel_limit = args[1] == 2 && control == sysctl::control_kernel &&
+        (selector == sysctl::kernel_argmax || selector == sysctl::kernel_clock_rate);
+    const bool process_arguments = control == sysctl::control_kernel &&
+        selector == sysctl::kernel_process_arguments2;
     // This VFS selector uses newp as the PID argument for both operations.
     const bool writing = args[4] != 0 && !name_lookup &&
         !(no_remote_hang && args[2] != 0) &&
@@ -1398,7 +1553,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     if (kernel_limit) {
         if (writing)
             return ReturnValue::failure(error::operation_not_permitted);
-        if (*selector == sysctl::kernel_argmax) {
+        if (selector == sysctl::kernel_argmax) {
             std::array<std::byte, sizeof(std::uint32_t)> bytes { };
             encode(bytes, 0, sysctl::maximum_exec_argument_bytes);
             return copy_fixed_value(bytes);
@@ -1409,11 +1564,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             encode(bytes, index * sizeof(words[0]), words[index]);
         return copy_fixed_value(bytes);
     }
-    if (*control == sysctl::control_network &&
-        *selector == darwin::route::protocol_family)
+    if (control == sysctl::control_network &&
+        selector == darwin::route::protocol_family)
         return sysctl_route_interfaces(args);
-    if (*control == sysctl::control_network &&
-        *selector == darwin::network::address_family_link)
+    if (control == sysctl::control_network &&
+        selector == darwin::network::address_family_link)
         return sysctl_link_interface(args);
     if (wake_time) {
         if (args[1] != 2)
@@ -1440,18 +1595,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         // The isolated guest network has no CGA configuration to copy out.
         return copy_fixed_value({ });
     }
-    if (n51_kernel && *control == sysctl::control_network &&
-        *selector == network_statistics_oid && args[1] == 2)
+    if (n51_kernel && control == sysctl::control_network &&
+        selector == network_statistics_oid && args[1] == 2)
         return sysctl_network_statistics(args);
-    if (*control == sysctl::control_kernel) {
-        if (*selector == sysctl::kernel_process)
+    if (control == sysctl::control_kernel) {
+        if (selector == sysctl::kernel_process)
             return sysctl_process_table(args);
         if (process_arguments)
             return sysctl_process_arguments(args);
-        if (*selector == sysctl::kernel_hostname && args[1] == 2U)
+        if (selector == sysctl::kernel_hostname && args[1] == 2U)
             return sysctl_hostname(args);
     }
-    if (*control == sysctl::control_kernel && *selector == kernel_thread_name &&
+    if (control == sysctl::control_kernel && selector == kernel_thread_name &&
         args[1] == 2)
         return sysctl_thread_name(args);
     if (no_remote_hang)
@@ -1467,9 +1622,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         return ReturnValue::failure(error::invalid_argument);
     }
 
-    if (*control == sysctl::control_hardware && args[1] == 2 &&
-        (*selector == sysctl::hardware_l2_cache_size ||
-            *selector == hardware_l2_cache_size64)) {
+    if (control == sysctl::control_hardware && args[1] == 2 &&
+        (selector == sysctl::hardware_l2_cache_size ||
+            selector == hardware_l2_cache_size64)) {
         if (args[4] != 0)
             return ReturnValue::failure(error::operation_not_permitted);
         const auto cache = device_.processor.topology.l2_cache_bytes;
@@ -1477,7 +1632,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             return ReturnValue::failure(error::invalid_argument);
         std::array<std::byte, sizeof(std::uint64_t)> bytes { };
         encode(bytes, 0, cache);
-        const auto size = *selector == sysctl::hardware_l2_cache_size
+        const auto size = selector == sysctl::hardware_l2_cache_size
             ? sizeof(cache) : bytes.size();
         return copy_fixed_value(std::span(bytes).first(size));
     }
@@ -1494,15 +1649,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     if (name_lookup) {
         if (args[4] == 0 || args[5] == 0 || args[5] > pathname_size)
             return ReturnValue::failure(error::invalid_argument);
-        std::string name(static_cast<std::size_t>(args[5]), '\0');
-        if (!memory_.copy_out(
-                args[4], std::as_writable_bytes(std::span { name })))
+        std::array<char, pathname_size> buffer;
+        auto input = std::span { buffer }.first(static_cast<std::size_t>(args[5]));
+        if (!memory_.copy_out(args[4], std::as_writable_bytes(input)))
             return ReturnValue::failure(error::bad_address);
-        name.resize(name.find('\0') == std::string::npos ? name.size()
-                                                         : name.find('\0'));
+        std::string_view name { input.data(), input.size() };
+        name = name.substr(0, name.find('\0'));
         auto oid = sysctl::resolve_name(name);
         if (name.ends_with('.'))
-            name.pop_back();
+            name.remove_suffix(1);
         // These optional IOPMRootDomain nodes are absent from the N51
         // kernelcache. The stock HFS checker explicitly accepts ENOENT.
         if (n51_kernel &&
@@ -1577,14 +1732,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         }
         if (components.empty()) {
             if (output_.enabled("[arm64]"))
-                output_.line("[arm64] Unknown sysctl name " + name);
+                output_.line("[arm64] Unknown sysctl name " + std::string { name });
             return ReturnValue::failure(error::no_entry);
         }
         for (std::size_t index = 0; index < components.size(); ++index)
             encode(numeric, 4 * index, components[index]);
         value = std::span { numeric }.first(4 * components.size());
-    } else if (n51_kernel && *control == sysctl::control_kernel &&
-        *selector == sysctl::kernel_thread_cpu_percentage && args[1] == 2) {
+    } else if (n51_kernel && control == sysctl::control_kernel &&
+        selector == sysctl::kernel_thread_cpu_percentage && args[1] == 2) {
         if (args[4] == 0) {
             return args[3] == 0 || memory_.write64(args[3], 0)
                        ? ReturnValue { }
@@ -1626,21 +1781,21 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             return ReturnValue::failure(error::io);
         return args[3] == 0 || memory_.write64(args[3], sizeof(std::uint32_t))
             ? ReturnValue { } : ReturnValue::failure(error::bad_address);
-    } else if (n51_kernel && *control == sysctl::control_network &&
-        args[1] == 4 && (*selector == darwin::network::address_family_inet ||
-            *selector == darwin::network::address_family_inet6)) {
+    } else if (n51_kernel && control == sysctl::control_network &&
+        args[1] == 4 && (selector == darwin::network::address_family_inet ||
+            selector == darwin::network::address_family_inet6)) {
         const auto protocol = memory_.read32(args[0] + 8U);
         const auto leaf = memory_.read32(args[0] + 12U);
         if (!protocol || !leaf)
             return ReturnValue::failure(error::bad_address);
         const auto entry = std::ranges::find(network_protocol_sysctls,
-            std::array { *control, *selector, *protocol, *leaf }, &NetworkProtocolSysctl::oid);
+            std::array { control, selector, *protocol, *leaf }, &NetworkProtocolSysctl::oid);
         if (entry == network_protocol_sysctls.end())
             return ReturnValue::failure(error::no_entry);
         return sysctl_network_protocol(args, entry->send_mode);
     } else if (args[4] != 0) {
         return ReturnValue::failure(error::operation_not_permitted);
-    } else if (*control == sysctl::control_vm && *selector == sysctl::vm_load_average &&
+    } else if (control == sysctl::control_vm && selector == sysctl::vm_load_average &&
         args[1] == 2) {
         if (!scheduler_)
             return ReturnValue::failure(error::not_supported);
@@ -1649,7 +1804,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             encode(numeric, sizeof(std::uint32_t) * index, average[index]);
         encode(numeric, 16, XnuScheduler::load_average_scale);
         value = std::span { numeric }.first(24);
-    } else if (*control == sysctl::control_vfs && *selector == sysctl::vfs_generic) {
+    } else if (control == sysctl::control_vfs && selector == sysctl::vfs_generic) {
         if (args[1] == 2)
             return ReturnValue::failure(error::is_directory);
         const auto leaf = memory_.read32(args[0] + 8U);
@@ -1680,8 +1835,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         } else {
             return ReturnValue::failure(error::no_entry);
         }
-    } else if (*control == sysctl::control_hardware && args[1] == 2) {
-        switch (*selector) {
+    } else if (control == sysctl::control_hardware && args[1] == 2) {
+        switch (selector) {
         case sysctl::hardware_machine:
             set_string(shared_state_->device_product_type.c_str());
             break;
@@ -1715,12 +1870,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             set_number(shared_state_->device_cpu_subtype);
             break;
         default:
-            if (sysctl::is_hardware_cpu_count_selector(*selector))
+            if (sysctl::is_hardware_cpu_count_selector(selector))
                 set_number(device_.processor.topology.logical_cpu_count);
             break;
         }
-    } else if (*control == sysctl::control_kernel && args[1] == 2) {
-        switch (*selector) {
+    } else if (control == sysctl::control_kernel && args[1] == 2) {
+        switch (selector) {
         case sysctl::kernel_operating_system_type:
             set_string(shared_state_->darwin_kernel_identity
                     .operating_system_type.c_str());
@@ -1791,8 +1946,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     }
     if (value.empty()) {
         if (output_.enabled("[arm64]"))
-            output_.line("[arm64] Unknown sysctl " + std::to_string(*control) +
-                         "." + std::to_string(*selector));
+            output_.line("[arm64] Unknown sysctl " + std::to_string(control) +
+                         "." + std::to_string(selector));
         return ReturnValue::failure(error::no_entry);
     }
     if (args[3] == 0)
@@ -2272,7 +2427,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         auto allowed = static_cast<std::uint32_t>(status.st_mode);
         auto owner = static_cast<std::uint32_t>(status.st_uid);
         auto group = static_cast<std::uint32_t>(status.st_gid);
-        if (const auto metadata = guest_vnode_metadata_locked(host, true)) {
+        if (const auto metadata = guest_vnode_metadata_locked(
+                host, true, -1, hfs::MetadataQueryFields::Stat)) {
             allowed = metadata->mode;
             owner = metadata->owner;
             group = metadata->group;
@@ -2424,7 +2580,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case darwin::syscall::set_thread_identity:
     case darwin::syscall::get_thread_identity:
         return credential_call(number, args);
-    case 96: // setpriority
+    case 96: { // setpriority
+        const auto result = process_priority(number, args);
+        // PRIO_DARWIN_PROCESS changes the explicit background mask,
+        // independently of spawn policy and Mach importance.
+        if (!result.error && static_cast<std::uint32_t>(args[0]) == 4U && policy_dirty_)
+            policy_dirty_->store(true, std::memory_order_release);
+        return result;
+    }
     case darwin::syscall::get_priority:
         return process_priority(number, args);
     case 334:
@@ -2611,6 +2774,28 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 154:
     case 415:
         return write(word(args[0]), args[1], args[2], args[3]);
+    case darwin::syscall::path_configuration: {
+        const auto path = memory_.read_c_string(args[0], pathname_size);
+        if (!path)
+            return ReturnValue::failure(error::bad_address);
+        if (path->empty())
+            return ReturnValue::failure(error::no_entry);
+        const auto host = resolve_guest_path(*path, true);
+        if (host.empty())
+            return ReturnValue::failure(error::permission_denied);
+        const auto label = seatbelt_label();
+        const std::shared_lock lock { shared_state_->filesystem_mutex };
+        if (const auto denied = check_assumed_guest_search_locked(*path))
+            return ReturnValue::failure(denied);
+        struct stat status {};
+        if (::stat(host.c_str(), &status) < 0)
+            return ReturnValue::failure(guest_error(errno));
+        if (const auto denied = check_seatbelt_vnode(
+                label, "file-read-metadata", host, status.st_mode))
+            return ReturnValue::failure(denied);
+        const auto value = hfs::PathConfiguration::value(static_cast<std::uint32_t>(args[1]));
+        return value ? ReturnValue { *value } : ReturnValue::failure(error::invalid_argument);
+    }
     case 194: // getrlimit
     case 195: { // setrlimit
         namespace resource = darwin::resource;
@@ -2687,6 +2872,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return getattrlist(args);
     case 221:
         return setattrlist(args);
+    case 222:
+        return getdirentriesattr(args);
     case 216: // open_dprotected_np
         return open_data_protected(args);
     case darwin::syscall::get_extended_attribute:
@@ -2720,9 +2907,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             return process_information(args);
         if (call != proc_set_control ||
             static_cast<std::uint32_t>(args[2]) != proc_set_thread_name) {
-            output_.line("[arm64] Unsupported proc_info call=" +
-                         std::to_string(args[0]) +
-                         " flavor=" + std::to_string(args[2]));
+            if (output_.verbose())
+                output_.line("[arm64] Unsupported proc_info call=" +
+                             std::to_string(args[0]) +
+                             " flavor=" + std::to_string(args[2]));
             return ReturnValue::failure(error::invalid_argument);
         }
         if (static_cast<std::uint32_t>(args[1]) != process_->pid)
@@ -2753,7 +2941,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             if (operation == bsd::sandbox::compiled_profile_operation) {
                 const auto result = bsd::sandbox::install_compiled_arm64(
                     memory_, *shared_state_, pid(), args[2], rootfs_);
-                if (result == 0)
+                if (result == 0 && output_.verbose())
                     output_.line("[security] applied stock compiled ARM64 Seatbelt profile pid=" +
                         std::to_string(pid()));
                 return ReturnValue::failure(result);
@@ -2762,7 +2950,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
                 std::string_view profile;
                 const auto result = bsd::sandbox::install_named_arm64(
                     memory_, *shared_state_, pid(), args[2], rootfs_, &profile);
-                if (result == 0)
+                if (result == 0 && output_.verbose())
                     output_.line("[security] applied stock ARM64 Seatbelt profile " +
                         std::string(profile) + " pid=" + std::to_string(pid()));
                 return ReturnValue::failure(result);
@@ -2780,8 +2968,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
                     }));
             }
         }
-        output_.line("[security] unsupported arm64 mac_syscall policy=" +
-                     *policy + " call=" + std::to_string(operation));
+        if (output_.verbose())
+            output_.line("[security] unsupported arm64 mac_syscall policy=" +
+                         *policy + " call=" + std::to_string(operation));
         return ReturnValue::failure(
             *policy == "Sandbox" ? no_syscall : no_mac_policy);
     }
@@ -3057,6 +3246,111 @@ std::uint32_t Arm64DarwinKernel::mach_port_allocate(const Arguments& args)
     return mach::success;
 }
 
+ProcessExecutionPolicy& Arm64DarwinKernel::execution_policy() const noexcept
+{
+    return *process_->execution_policy;
+}
+
+std::uint32_t Arm64DarwinKernel::apply_task_policy_locked(std::uint32_t target,
+    std::uint32_t flavor, std::span<const std::byte> info)
+{
+    // XNU 2422 task_policy.h. Mach roles are not PRIO_DARWIN_ROLE values.
+    auto* task = target == pid() ? this : task_policy_lookup_ ? task_policy_lookup_(target) : nullptr;
+    if (!task || task->exited())
+        return mach::invalid_argument;
+    const auto field = [&](std::size_t index) {
+        return mach_support::read_little_word(info, index * 4U);
+    };
+    const auto valid_tiers = [](std::uint32_t latency, std::uint32_t throughput) {
+        return (!latency || (latency >= 0xff0001U && latency <= 0xff0006U)) &&
+            (!throughput || (throughput >= 0xfe0001U && throughput <= 0xfe0006U));
+    };
+    auto& policy = task->task_policy_;
+    switch (flavor) {
+    case 1: { // TASK_CATEGORY_POLICY
+        if (info.size() < 4)
+            return mach::invalid_argument;
+        DarwinProcessRole role;
+        switch (field(0)) {
+        case 1: role = DarwinProcessRole::FocalUi; break;
+        case 2: role = DarwinProcessRole::NonUi; break;
+        case 3: // TASK_CONTROL_APPLICATION
+        case 4: // TASK_GRAPHICS_SERVER
+            if (target != pid() || process_->effective_uid != 0)
+                return mach::invalid_argument;
+            role = DarwinProcessRole::Ui;
+            break;
+        case 7: role = DarwinProcessRole::Default; break;
+        default: return mach::invalid_argument;
+        }
+        task->execution_policy().set_role(role);
+        break;
+    }
+    case 3: // TASK_SUPPRESSION_POLICY
+        if (info.size() < 64 || !valid_tiers(field(2), field(6)))
+            return mach::invalid_argument;
+        policy.low_priority = field(1) != 0;
+        policy.suppressed = field(7) != 0;
+        break;
+    case 9: // TASK_OVERRIDE_QOS_POLICY: timer and throughput hints, not thread precedence.
+        if (info.size() < 8 || !valid_tiers(field(0), field(1)))
+            return mach::invalid_argument;
+        policy.latency_override = field(0);
+        policy.throughput_override = field(1);
+        break;
+    default:
+        return mach::invalid_argument;
+    }
+    if (task->policy_dirty_)
+        task->policy_dirty_->store(true, std::memory_order_release);
+    return mach::success;
+}
+
+bool Arm64DarwinKernel::send_task_policy_locked(const Arguments& args)
+{
+    // Scalar MIG stub (COPY_SEND / MAKE_SEND_ONCE). Leave other message
+    // forms, rights dispositions and non-task destinations to mach_message.
+    using namespace darwin::mig_wire;
+    using mach_support::read_little_word;
+    constexpr auto id = xnu::mig::task::id(xnu::mig::task::Routine::task_policy_set);
+    const auto size = static_cast<std::uint32_t>(args[2]);
+    if (size < 40 || size > 104 || size % 4 ||
+        memory_.read32(args[0] + header_identifier_offset) != id)
+        return false;
+    std::array<std::byte, 104> storage;
+    const auto bytes = std::span { storage }.first(size);
+    if (!memory_.copy_out(args[0], bytes) || read_little_word(bytes, header_identifier_offset) != id ||
+        read_little_word(bytes, header_bits_offset) !=
+            (disposition_copy_send | (disposition_make_send_once << 8U)))
+        return false;
+    auto& state = *shared_state_;
+    const mach_transport::PortCopyin copyin { state, pid() };
+    const auto destination = copyin.capture(read_little_word(bytes, header_remote_port_offset),
+        disposition_copy_send, header_remote_port_offset);
+    if (!destination || !state.task_port_pids.contains(destination->object))
+        return false;
+    const auto reply = copyin.capture(read_little_word(bytes, header_local_port_offset),
+        disposition_make_send_once, header_local_port_offset);
+    if (!reply || !state.mach_port_objects.contains(reply->object))
+        return false;
+    KernelSharedState::MachMessage request;
+    request.bytes.assign(bytes.begin(), bytes.end());
+    request.destination = destination->object;
+    request.destination_send_object = destination->object;
+    request.reply_object = reply->object;
+    request.reply_right = reply->right;
+    mach_transport::retain_inflight_locked(state, destination->object, destination->right,
+        destination->disposition);
+    mach_transport::retain_inflight_locked(state, reply->object, reply->right, reply->disposition);
+    const auto status = read_little_word(bytes, 36) == (size - 40U) / 4U
+        ? apply_task_policy_locked(state.task_port_pids.at(destination->object),
+              read_little_word(bytes, 32), bytes.subspan(40))
+        : darwin::mig::bad_arguments;
+    static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(state, request, id,
+        std::array { 0U, 1U, status }));
+    return true;
+}
+
 std::uint64_t Arm64DarwinKernel::dispatch_mach(
     Cpu64& cpu, std::uint32_t trap, const Arguments& args)
 {
@@ -3155,6 +3449,11 @@ std::uint64_t Arm64DarwinKernel::dispatch_mach(
     }
     case 31:
     case 32:
+        if ((args[1] & darwin::mach_message::option_send) && send_task_policy_locked(args)) {
+            auto receive = args;
+            receive[1] &= ~std::uint64_t { darwin::mach_message::option_send };
+            return mach_message(cpu, trap, receive);
+        }
         return mach_message(cpu, trap, args);
     case 33:
     case 34:
@@ -3190,9 +3489,10 @@ std::uint64_t Arm64DarwinKernel::dispatch_mach(
         // does not change the status of the task-name lookup.
         static_cast<void>(memory_.write32(args[2], name));
         const auto result = name == ipc::null_name ? mach::failure : mach::success;
-        output_.line("[mach-task-name] caller=" + std::to_string(process_->pid) +
-            " target=" + std::to_string(requested) +
-            " result=" + std::to_string(result));
+        if (output_.verbose())
+            output_.line("[mach-task-name] caller=" + std::to_string(process_->pid) +
+                " target=" + std::to_string(requested) +
+                " result=" + std::to_string(result));
         return result;
     }
     case 46: { // pid_for_task accepts a task-name right

@@ -28,7 +28,6 @@
 #include <vector>
 
 #include "foundation/address_space.hpp"
-#include "foundation/content_identity.hpp"
 #include "foundation/output.hpp"
 #include "iokit/hid/arm64.hpp"
 #include "kernel/iokit_abi.hpp"
@@ -51,6 +50,7 @@
 #include "iokit/arm64_display.hpp"
 #include "iokit/battery.hpp"
 #include "iokit/connect_method.hpp"
+#include "iokit/device_tree.hpp"
 #include "iokit/diagnostic_data.hpp"
 #include "iokit/display/backlight.hpp"
 #include "iokit/environment.hpp"
@@ -2173,16 +2173,11 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                             uint32_data_property(
                                 shared_state.camera_profile.front_present) } });
             } else if (path == "IODeviceTree:/chosen") {
-                // MobileGestalt reads an eight-byte CFData here to derive
-                // UniqueDeviceID on newer boards. Keep the virtual chip
-                // stable across boots, independent of the host device.
-                const auto identity = "iLEmu-chip-v1/" + shared_state.device_product_type +
-                    "/" + shared_state.device_board_config + "/" + shared_state.device_model_number;
-                const auto digest = sha256(std::as_bytes(std::span { identity })).digest;
                 auto properties = registry_options_properties(shared_state);
-                properties.emplace("unique-chip-id", KernelSharedState::IOKitRegistryProperty {
-                    KernelSharedState::IOKitRegistryProperty::Kind::Data,
-                    { digest.begin(), digest.begin() + 8 } });
+                properties.emplace("unique-chip-id",
+                    KernelSharedState::IOKitRegistryProperty {
+                        KernelSharedState::IOKitRegistryProperty::Kind::Data,
+                        kernel_iokit::virtual_chip_id(shared_state) });
                 entry_object = publish_device_tree_entry_locked(
                     shared_state, path, std::move(properties));
             } else {

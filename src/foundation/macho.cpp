@@ -247,9 +247,9 @@ namespace {
         return { };
     }
 
-    std::optional<std::size_t> vm_file_offset(
-        std::span<const MachSegment> segments, std::uint32_t address,
-        std::size_t required_size)
+    template <typename Segment>
+    std::optional<std::size_t> vm_file_offset(std::span<const Segment> segments,
+        decltype(Segment::vm_address) address, std::size_t required_size)
     {
         for (const auto& segment : segments) {
             if (address < segment.vm_address ||
@@ -577,6 +577,56 @@ namespace {
 
     ParsedImages parsed_images;
 
+    // Standalone ARM64 images are never slid in place. Keep a bounded set of
+    // immutable containers and their parsed slices, shared by all tasks.
+    struct ParsedArm64Images {
+        struct Entry {
+            GuestFileGeneration generation;
+            std::shared_ptr<const MachOImage64> image;
+        };
+        std::mutex mutex;
+        std::list<Entry> recent;
+        std::uint64_t bytes {};
+
+        std::shared_ptr<const MachOImage64> find(const std::filesystem::path& path,
+            const GuestFileGeneration& generation)
+        {
+            const std::lock_guard lock { mutex };
+            for (auto it = recent.begin(); it != recent.end(); ++it) {
+                if (it->generation == generation && it->image->path().native() == path.native()) {
+                    recent.splice(recent.begin(), recent, it);
+                    return it->image;
+                }
+            }
+            return {};
+        }
+
+        void insert(const GuestFileGeneration& generation,
+            const std::shared_ptr<const MachOImage64>& image)
+        {
+            constexpr auto budget = 64U * 1024U * 1024U;
+            if (generation.file_size > budget)
+                return;
+            std::list<Entry> retired;
+            const std::lock_guard lock { mutex };
+            for (auto it = recent.begin(); it != recent.end(); ++it) {
+                if (it->image->path().native() == image->path().native()) {
+                    bytes -= it->generation.file_size;
+                    retired.splice(retired.end(), recent, it);
+                    break;
+                }
+            }
+            recent.push_front({ generation, image });
+            bytes += generation.file_size;
+            while (recent.size() > 32 || bytes > budget) {
+                bytes -= recent.back().generation.file_size;
+                retired.splice(retired.end(), recent, std::prev(recent.end()));
+            }
+        }
+    };
+
+    ParsedArm64Images parsed_arm64_images;
+
     bool valid_segment_range(const MachSegment& segment, std::size_t size)
     {
         return segment.file_size <= segment.vm_size && segment.file_offset <= size &&
@@ -592,7 +642,8 @@ namespace {
         std::optional<ContentIdentity>* cached_container = nullptr,
         std::shared_ptr<const ImmutableFileView>* mapped_view = nullptr,
         std::shared_ptr<const MachOImage>* parsed = nullptr,
-        std::optional<GuestFileGeneration> expected_generation = std::nullopt)
+        std::optional<GuestFileGeneration> expected_generation = std::nullopt,
+        std::shared_ptr<const MachOImage64>* parsed64 = nullptr)
     {
         ScopedFileDescriptor input;
         std::shared_ptr<const std::vector<std::byte>> image_bytes;
@@ -611,6 +662,14 @@ namespace {
                                        path.string() };
         }
         generation = file_generation_from_stat(file_stat);
+        if (parsed64) {
+            *parsed64 = parsed_arm64_images.find(path, *generation);
+            if (*parsed64) {
+                if (file_descriptor_generation(input.value) != generation)
+                    throw std::runtime_error { "Mach-O changed while reading: " + path.string() };
+                return {};
+            }
+        }
         // Validate a catalog hint against the opened descriptor. A pathname
         // replacement between catalog lookup and open invalidates the hint.
         if ((expected_generation && generation != expected_generation) ||
@@ -696,7 +755,7 @@ namespace {
     template <typename Supports>
     bool probe_macho_architecture(const std::filesystem::path& path,
         std::uint32_t thin_magic, std::uint32_t cpu_type, bool allow_wide_fat,
-        Supports supports_subtype)
+        std::uint64_t target, Supports supports_subtype)
     {
         constexpr std::uint64_t fat_header_size = 8U;
         ScopedFileDescriptor input;
@@ -709,34 +768,59 @@ namespace {
             !S_ISREG(file_stat.st_mode) || file_stat.st_size < 12)
             return false;
 
-        std::array<std::byte, 12> header;
-        if (!read_architecture_probe(input.value, 0, header))
-            return false;
-        if (read_u32(header, 0U) == thin_magic)
-            return read_u32(header, 4U) == cpu_type &&
-                   supports_subtype(read_u32(header, 8U), false);
-
-        const auto magic = read_be_u32(header, 0U);
-        const auto wide_fat = allow_wide_fat && magic == fat_magic_64;
-        if (magic != fat_magic && !wide_fat)
-            return false;
-        const auto count = read_be_u32(header, 4U).value();
-        const auto record_size = wide_fat ? 32U : 20U;
-        if (count >
-            (static_cast<std::uint64_t>(file_stat.st_size) - fat_header_size) /
-                record_size)
-            return false;
-        std::array<std::byte, 8> architecture;
-        for (std::uint64_t index = 0; index < count; ++index) {
-            const auto record =
-                static_cast<off_t>(fat_header_size + index * record_size);
-            if (!read_architecture_probe(input.value, record, architecture))
-                return false;
-            if (read_be_u32(architecture, 0U) == cpu_type &&
-                supports_subtype(read_be_u32(architecture, 4U).value(), true))
-                return true;
+        // Cache only complete probes. A transient pread error must not
+        // become a negative architecture decision for the entire generation.
+        struct Probe {
+            GuestFileGeneration generation;
+            std::uint64_t target;
+            bool supported;
+        };
+        static std::mutex mutex;
+        static std::array<std::optional<Probe>, 256> probes;
+        const auto generation = file_generation_from_stat(file_stat);
+        // Each template instantiation has a distinct CPU/subtype predicate.
+        // Collisions only evict a hint, never substitute a different file.
+        auto& slot = probes[(generation.inode ^ generation.device ^ target) % probes.size()];
+        {
+            const std::lock_guard lock { mutex };
+            if (slot && slot->target == target && slot->generation == generation)
+                return slot->supported;
         }
-        return false;
+        const auto result = [&]() -> std::optional<bool> {
+            std::array<std::byte, 12> header;
+            if (!read_architecture_probe(input.value, 0, header))
+                return std::nullopt;
+            if (read_u32(header, 0U) == thin_magic)
+                return read_u32(header, 4U) == cpu_type &&
+                       supports_subtype(read_u32(header, 8U), false);
+
+            const auto magic = read_be_u32(header, 0U);
+            const auto wide_fat = allow_wide_fat && magic == fat_magic_64;
+            if (magic != fat_magic && !wide_fat)
+                return false;
+            const auto count = read_be_u32(header, 4U).value();
+            const auto record_size = wide_fat ? 32U : 20U;
+            if (count >
+                (static_cast<std::uint64_t>(file_stat.st_size) - fat_header_size) /
+                    record_size)
+                return false;
+            std::array<std::byte, 8> architecture;
+            for (std::uint64_t index = 0; index < count; ++index) {
+                const auto record =
+                    static_cast<off_t>(fat_header_size + index * record_size);
+                if (!read_architecture_probe(input.value, record, architecture))
+                    return std::nullopt;
+                if (read_be_u32(architecture, 0U) == cpu_type &&
+                    supports_subtype(read_be_u32(architecture, 4U).value(), true))
+                    return true;
+            }
+            return false;
+        }();
+        if (!result || file_descriptor_generation(input.value) != generation)
+            return false;
+        const std::lock_guard lock { mutex };
+        slot = Probe { generation, target, *result };
+        return *result;
     }
 
     MachSegment64 read_segment64(std::span<const std::byte> command,
@@ -847,7 +931,7 @@ namespace {
 
 bool MachOImage64::supports(const std::filesystem::path& path)
 {
-    return probe_macho_architecture(path, mh_magic_64, cpu_type_arm64, true,
+    return probe_macho_architecture(path, mh_magic_64, cpu_type_arm64, true, 0,
         [](std::uint32_t subtype, bool) {
             return supported_arm64_subtype(subtype);
         });
@@ -859,22 +943,54 @@ bool MachOImage::supports_arm32(
     const auto armv8_compatibility =
         architecture == ArmArchitectureVersion::Armv8;
     return probe_macho_architecture(path, mh_magic, cpu_type_arm,
-        armv8_compatibility, [&](std::uint32_t subtype, bool fat) {
+        armv8_compatibility, static_cast<std::uint64_t>(architecture),
+        [&](std::uint32_t subtype, bool fat) {
             return (!fat && !armv8_compatibility) ||
                    grade_arm32_fat_subtype(architecture, subtype) !=
                        FatGrade::Unsupported;
         });
 }
 
-MachOImage64 MachOImage::parse_arm64(const std::filesystem::path& path)
+struct MachOImage64::SignatureCache {
+    std::once_flag once;
+    std::optional<CodeSignature> result;
+};
+
+std::shared_ptr<const MachOImage64> MachOImage::cached_arm64(const std::filesystem::path& path)
 {
     MachOImage64 image;
     image.path_ = path;
     std::optional<GuestFileGeneration> generation;
     std::optional<ContentIdentity> identity;
-    image.bytes_ = read_file_snapshot(path, generation, identity);
+    std::shared_ptr<const MachOImage64> cached;
+    image.bytes_ = read_file_snapshot(path, generation, identity, cpu_type_arm64,
+        ImmutableSnapshotKind::RuntimeHot, nullptr, nullptr, nullptr, std::nullopt, &cached);
+    if (cached)
+        return cached;
     image.slice_size_ = image.bytes_->size();
-    return parse_arm64_image(std::move(image), std::nullopt);
+    image = parse_arm64_image(std::move(image), std::nullopt);
+    if (image.code_signature_range_)
+        image.signature_cache_ = std::make_shared<MachOImage64::SignatureCache>();
+    if (generation->file_size >= guest_memory_page_size) {
+        // The pager's identity and offset are container-relative, even for FAT.
+        // Publish from the bytes already read, never reopen the guest path
+        // for demand faults. Check any pre-existing backing against the
+        // exact snapshot used for parsing before trusting its contents.
+        auto view = ImmutableFileView::publish(*image.bytes_);
+        if (view && std::ranges::equal(view->bytes(), *image.bytes_)) {
+            seed_shared_file_identity(path, *generation, view->content_identity());
+            image.immutable_file_view_ = std::move(view);
+            image.bytes_.reset();
+        }
+    }
+    auto parsed = std::make_shared<const MachOImage64>(std::move(image));
+    parsed_arm64_images.insert(*generation, parsed);
+    return parsed;
+}
+
+MachOImage64 MachOImage::parse_arm64(const std::filesystem::path& path)
+{
+    return *cached_arm64(path);
 }
 
 MachOImage64 MachOImage::parse_arm64_cache_image(
@@ -1035,6 +1151,65 @@ const MachSymbol64* MachOImage64::find_symbol(std::string_view name) const
     return symbol == symbols_.end() ? nullptr : &*symbol;
 }
 
+std::optional<std::uint64_t> MachOImage64::find_objc_instance_method(
+    std::string_view class_name, std::string_view selector,
+    const VmStringResolver& external_string) const
+{
+    if (class_name.empty() || selector.empty())
+        return std::nullopt;
+    const auto* symbol =
+        find_symbol("_OBJC_CLASS_$_" + std::string { class_name });
+    if (!symbol || !symbol->section)
+        return std::nullopt;
+    const auto contents = bytes();
+    const auto segments = std::span { segments_ };
+    const auto matches = [&](std::uint64_t address, std::string_view text) {
+        if (const auto offset =
+                vm_file_offset(segments, address, text.size() + 1))
+            return contents[*offset + text.size()] == std::byte { 0 } &&
+                   std::memcmp(contents.data() + *offset, text.data(),
+                       text.size()) == 0;
+        // dyld can unique selectors into a different image in the cache.
+        return external_string && external_string(address) == text;
+    };
+
+    // On LP64, class_t::data and class_ro_t::baseMethods are both at +32.
+    // Follow only file-backed records in this image, before runtime fixups.
+    const auto object = vm_file_offset(segments, symbol->value, 40U);
+    if (!object)
+        return std::nullopt;
+    const auto data = read_u64(contents, *object + 32U) & ~std::uint64_t { 7 };
+    const auto ro = vm_file_offset(segments, data, 40U);
+    if (!ro || !matches(read_u64(contents, *ro + 24U), class_name))
+        return std::nullopt;
+    const auto list = read_u64(contents, *ro + 32U);
+    constexpr std::size_t header_size = 8;
+    constexpr std::size_t method_size = 24;
+    const auto header = vm_file_offset(segments, list, header_size);
+    if (!header)
+        return std::nullopt;
+    // The low two bits are fixup flags. Reject relative method lists.
+    const auto stride = read_u32(contents, *header) & ~3U;
+    const auto count = read_u32(contents, *header + 4U);
+    if (stride != method_size || count > 4096U ||
+        !vm_file_offset(segments, list, header_size + count * method_size))
+        return std::nullopt;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto entry = *header + header_size + i * method_size;
+        if (!matches(read_u64(contents, entry), selector))
+            continue;
+        const auto imp = read_u64(contents, entry + 16U);
+        if (imp % 4 == 0 &&
+            std::ranges::any_of(segments, [imp](const auto& segment) {
+                return (segment.initial_protection & 4) != 0 &&
+                       imp >= segment.vm_address && segment.file_size >= 4 &&
+                       imp - segment.vm_address <= segment.file_size - 4;
+            }))
+            return imp;
+    }
+    return std::nullopt;
+}
+
 std::shared_ptr<const MachOImage> MachOImage::cached_executable(
     const std::filesystem::path& path, int descriptor, ArmArchitectureVersion architecture)
 {
@@ -1055,7 +1230,6 @@ struct MachOImage::SignatureCache {
     std::once_flag once;
     std::optional<CodeSignature> result;
 };
-
 MachOImage MachOImage::parse(const std::filesystem::path& path,
     ArmArchitectureVersion architecture,
     std::optional<ContentIdentity> known_identity,
@@ -1622,8 +1796,13 @@ std::optional<CodeSignature> MachOImage64::code_signature() const
     const auto [offset, size] = *code_signature_range_;
     if (offset > image.size() || size > image.size() - offset)
         return std::nullopt;
-    return CodeSignature::inspect(
-        image.first(offset), image.subspan(offset, size));
+    const auto inspect = [&] {
+        return CodeSignature::inspect(image.first(offset), image.subspan(offset, size));
+    };
+    if (!signature_cache_)
+        return inspect();
+    std::call_once(signature_cache_->once, [&] { signature_cache_->result = inspect(); });
+    return signature_cache_->result;
 }
 
 std::span<const std::byte> MachOImage::byte_span() const noexcept

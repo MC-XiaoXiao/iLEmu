@@ -105,10 +105,20 @@ public:
     void advance_execution_clock_to(std::uint64_t ticks) noexcept;
     void advance_counter_to(std::uint64_t ticks) noexcept;
     [[nodiscard]] Cpu64RunResult run(std::uint64_t ticks);
-    // Logical CPUs in a serial host round share its start time. Execution
+    // Logical CPUs in a scheduling round share its start time. Execution
     // adds ticks to that origin, while the exposed clock stays monotonic.
     [[nodiscard]] Cpu64RunResult run_at(
         std::uint64_t ticks, std::uint64_t execution_origin, std::uint64_t prior_slice_ticks = 0);
+    // Scheduler-only entry. Reacquire state() after every run: the JIT may
+    // retain the live registers until inspection or a context switch. Use
+    // Concurrent whenever another guest VM can access shared backing.
+    enum class Execution { Serial, Concurrent };
+    [[nodiscard]] Cpu64RunResult run_scheduled(std::uint64_t ticks,
+        std::uint64_t execution_origin, std::uint64_t prior_slice_ticks, Execution execution);
+    // JIT slab affinity is fixed for the lifetime of an image. Only change
+    // it at exec, after retiring old gates and before loading new registers.
+    [[nodiscard]] const std::shared_ptr<SharedA64CodeCache>& code_cache() const noexcept;
+    void select_code_cache_for_exec(const std::shared_ptr<SharedA64CodeCache>& cache);
     [[nodiscard]] Cpu64RunResult step();
     void clear_cache();
     void invalidate_cache_range(std::uint64_t address, std::size_t length);

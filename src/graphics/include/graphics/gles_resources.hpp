@@ -339,4 +339,7 @@ private:
     std::uint64_t next_texture_revision_ { 1 };
 };
 
+[[nodiscard]] std::uint32_t generate_texture_mipmaps(GlesResourceStore&, std::uint32_t name,
+    bool cube, std::optional<std::uint32_t> uploaded_level = std::nullopt);
+
 } // namespace ilemu

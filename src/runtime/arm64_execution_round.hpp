@@ -12,7 +12,8 @@
 namespace ilemu::runtime_detail {
 
 // Select an entire logical CPU round before any thread can be requeued.
-// The runtime then executes its reservations serially on one host thread.
+// The coordinator can execute independent reservations concurrently, then
+// commits their stops in this order before admitting the next batch.
 class Arm64ExecutionRound {
 public:
     explicit Arm64ExecutionRound(XnuScheduler& scheduler)

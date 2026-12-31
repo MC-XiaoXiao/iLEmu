@@ -424,6 +424,12 @@ EaglContextFirstArm64Profile::resolve_functions(const DyldSharedCache& cache,
         entry(*shared, "_gfxCreateSharedState"),
         entry(*shared, "_gfxRetainSharedStateAndHash"),
         entry(*shared, "_gfxReleaseSharedStateAndHash"), functions.slots };
+    host.bind_view = entry(*gli, "_gliBindViewES");
+    host.present_view = entry(*gli, "_gliPresentViewES");
+    if (const auto surface = cache.find_image("/System/Library/PrivateFrameworks/IOSurface.framework/IOSurface")) {
+        if (const auto image = cache.parse_arm64_image(surface->index))
+            host.surface_id = entry(*image, "_IOSurfaceGetID");
+    }
     if (!host.choose_pixel_format || !host.destroy_pixel_format ||
         !host.create_context || !host.create_shared || !host.retain_shared ||
         !host.release_shared)
@@ -464,6 +470,10 @@ EaglContextFirstArm64Profile::resolve_functions(const DyldSharedCache& cache,
                 name == "_glDeleteSync" || name == "_glClientWaitSync" ||
                 name == "_glWaitSync" || name == "_glGetSynciv"))
             slot = slot_for(std::string(name) + "APPLE");
+        // ES3 core aliases use the same context-first signatures when the
+        // extension export is a branch veneer rather than a dispatch wrapper.
+        if (!slot && (name.ends_with("OES") || name.ends_with("EXT")))
+            slot = slot_for(name.substr(0, name.size() - 3));
         if (!slot || std::ranges::find(host.slots, *slot) != host.slots.end() ||
             std::ranges::find(host.programmable_slots, *slot) != host.programmable_slots.end() ||
             std::ranges::find(host.extension_slots, slot) != host.extension_slots.end())

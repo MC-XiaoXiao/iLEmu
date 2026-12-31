@@ -12,7 +12,9 @@
 #include <bit>
 #include <cstddef>
 #include <cstring>
+#include <fcntl.h>
 #include <limits>
+#include <unistd.h>
 #include <span>
 #include <vector>
 
@@ -78,19 +80,25 @@ bool valid_mapping(const Mapping& mapping)
         (initial & ~maximum) == 0;
 }
 
-int rebase(AddressSpace64& memory, const Mapping& data, std::uint32_t slide,
-    std::uint64_t info_address, std::uint64_t info_size)
+// Decode each distinct bitmap once. Repeated TOC entries reference the
+// same list, keeping even dense or adversarial slide tables bounded by the
+// metadata size rather than the size of the entire shared region.
+struct RebasePlan {
+    std::optional<GuestFileGeneration> generation;
+    std::uint32_t slide;
+    std::vector<std::byte> metadata;
+    struct Page {
+        std::uint32_t index;
+        std::uint16_t entry;
+    };
+    std::vector<Page> pages;
+    std::vector<std::vector<std::uint16_t>> offsets;
+    std::uint32_t page_count {};
+};
+
+std::shared_ptr<const RebasePlan> decode_plan(std::vector<std::byte> metadata,
+    std::optional<GuestFileGeneration> generation, std::uint32_t slide)
 {
-    using namespace darwin::error;
-    if (info_size < sizeof(SlideInfoV1) || info_size > maximum_slide_info_size)
-        return invalid_argument;
-
-    // dyld passes a pointer inside the new read-only cache mapping. Snapshot
-    // the metadata after installing that mapping and before changing __DATA.
-    std::vector<std::byte> metadata(static_cast<std::size_t>(info_size));
-    if (!memory.copy_out(info_address, metadata))
-        return bad_address;
-
     SlideInfoV1 header;
     std::memcpy(&header, metadata.data(), sizeof(header));
     const auto toc_end = header.toc_offset + sizeof(std::uint16_t) *
@@ -98,43 +106,105 @@ int rebase(AddressSpace64& memory, const Mapping& data, std::uint32_t slide,
     const auto entries_end = header.entries_offset + bitmap_size *
         static_cast<std::uint64_t>(header.entries_count);
     if (header.version != 1 || header.entry_size != bitmap_size ||
-        header.toc_count == 0 || header.toc_count > data.size / slide_page_size ||
+        header.toc_count == 0 || header.toc_count > (region_end - region_base) / slide_page_size ||
         header.toc_offset < sizeof(header) || header.entries_offset < toc_end ||
-        entries_end > info_size) {
-        return invalid_argument;
+        entries_end > metadata.size()) {
+        return {};
     }
 
-    std::array<std::uint32_t, slide_page_size / sizeof(std::uint32_t)> words;
+    auto plan = std::make_shared<RebasePlan>();
+    plan->generation = generation;
+    plan->slide = slide;
+    plan->page_count = header.toc_count;
+    plan->offsets.resize(header.entries_count);
+    std::vector<bool> decoded(header.entries_count);
     for (std::uint32_t page = 0; page < header.toc_count; ++page) {
         std::uint16_t entry;
         const auto toc_offset = header.toc_offset + page * sizeof(entry);
         std::memcpy(&entry, metadata.data() + toc_offset, sizeof(entry));
         if (entry >= header.entries_count)
-            return invalid_argument;
-        const auto entry_offset = header.entries_offset + entry * bitmap_size;
-        const auto bitmap = std::span(metadata).subspan(entry_offset, bitmap_size);
-        const auto address = data.address + page * slide_page_size;
-
-        bool touched = false;
-        for (std::size_t byte = 0; byte < bitmap.size(); ++byte) {
-            auto bits = std::to_integer<unsigned int>(bitmap[byte]);
-            if (bits != 0 && !touched) {
-                if (!memory.copy_out(address, std::as_writable_bytes(std::span(words))))
-                    return bad_address;
-                touched = true;
+            return {};
+        auto& offsets = plan->offsets[entry];
+        if (!decoded[entry]) {
+            const auto bitmap = std::span(metadata).subspan(
+                header.entries_offset + entry * bitmap_size, bitmap_size);
+            for (std::size_t byte = 0; byte < bitmap.size(); ++byte) {
+                auto bits = std::to_integer<unsigned int>(bitmap[byte]);
+                while (bits) {
+                    const auto bit = static_cast<std::size_t>(std::countr_zero(bits));
+                    offsets.push_back(static_cast<std::uint16_t>(byte * 8 + bit));
+                    bits &= bits - 1;
+                }
             }
-            while (bits != 0) {
-                const auto bit = static_cast<std::size_t>(std::countr_zero(bits));
-                auto& word = words[byte * 8 + bit];
-                // XNU v1 changes the low word of a 64-bit pointer and rejects
-                // any carry instead of writing the adjacent high word.
-                if (slide > std::numeric_limits<std::uint32_t>::max() - word)
-                    return invalid_argument;
-                word += slide;
-                bits &= bits - 1;
-            }
+            decoded[entry] = true;
         }
-        if (touched && !memory.copy_in(address, std::as_bytes(std::span(words))))
+        if (!offsets.empty())
+            plan->pages.push_back({ page, entry });
+    }
+    plan->metadata = std::move(metadata);
+    return plan;
+}
+
+int rebase(AddressSpace64& memory, const Mapping& data, std::uint32_t slide,
+    std::uint64_t info_address, std::uint64_t info_size,
+    const std::filesystem::path& file, int descriptor)
+{
+    using namespace darwin::error;
+    if (info_size < sizeof(SlideInfoV1) || info_size > maximum_slide_info_size)
+        return invalid_argument;
+
+    // A caller may supply guest-owned metadata outside the cache. Even for
+    // matching generations compare the exact bytes before reusing a plan.
+    std::vector<std::byte> metadata(static_cast<std::size_t>(info_size));
+    if (!memory.copy_out(info_address, metadata))
+        return bad_address;
+    std::optional<GuestFileGeneration> generation;
+    if (descriptor >= 0) {
+        generation = file_descriptor_generation(descriptor);
+    } else {
+        const auto fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd >= 0) {
+            generation = file_descriptor_generation(fd);
+            ::close(fd);
+        }
+    }
+
+    // One cache generation and slide normally serve the entire boot. Never
+    // hold the publication lock across guest accesses or plan destruction.
+    static std::mutex mutex;
+    static std::shared_ptr<const RebasePlan> recent;
+    std::shared_ptr<const RebasePlan> plan;
+    if (generation) {
+        const std::lock_guard lock { mutex };
+        plan = recent;
+    }
+    if (!plan || plan->generation != generation || plan->slide != slide ||
+        plan->metadata != metadata) {
+        plan = decode_plan(std::move(metadata), generation, slide);
+        if (!plan)
+            return invalid_argument;
+        if (generation) {
+            auto replacement = plan;
+            const std::lock_guard lock { mutex };
+            recent.swap(replacement);
+        }
+    }
+    if (plan->page_count > data.size / slide_page_size)
+        return invalid_argument;
+
+    std::array<std::uint32_t, slide_page_size / sizeof(std::uint32_t)> words;
+    for (const auto& page : plan->pages) {
+        const auto address = data.address + page.index * slide_page_size;
+        if (!memory.copy_out(address, std::as_writable_bytes(std::span(words))))
+            return bad_address;
+        for (const auto offset : plan->offsets[page.entry]) {
+            auto& word = words[offset];
+            // XNU v1 changes only the low word and rejects any carry.
+            if (slide > std::numeric_limits<std::uint32_t>::max() - word)
+                return invalid_argument;
+            word += slide;
+        }
+        if (!memory.copy_in(address, std::as_bytes(std::span(words))))
             return bad_address;
     }
     return 0;
@@ -236,7 +306,8 @@ int Arm64SharedRegion::map(const std::filesystem::path& file, std::uint32_t coun
     }
 
     if (slide != 0) {
-        const auto error = rebase(memory_, *slide_mapping, slide, slide_info, slide_size);
+        const auto error = rebase(memory_, *slide_mapping, slide, slide_info, slide_size,
+            file, source_descriptor);
         if (error != 0) {
             rollback();
             return error;

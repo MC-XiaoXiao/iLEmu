@@ -372,6 +372,7 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
     constexpr std::size_t darwin_path_max = 1024;
     constexpr std::uint64_t global_name_filter = 6;
     constexpr std::uint64_t local_name_filter = 7;
+    constexpr std::uint64_t information_type_filter = 0x22;
     constexpr std::uint64_t check_flags_mask = 3;
     // The guest submits a verdict pointer, PID, operation, filter,
     // filter argument and flags in six 64-bit slots.
@@ -433,11 +434,14 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
                                  *operation == "mach-register";
     const bool launchd_operation = named_operation || *operation == "job-creation";
     const bool file_query = filter == path_filter && *operation == "file-read-data";
-    if (!launchd_operation && !file_query)
+    const bool information_query = filter == information_type_filter &&
+                                   *operation == "system-info" && pid == caller;
+    if (!launchd_operation && !file_query && !information_query)
         return error::not_supported;
 
     std::optional<std::string> argument_text;
-    if (file_query || (named_operation &&
+    if (file_query || information_query ||
+        (named_operation &&
             (filter == global_name_filter || filter == local_name_filter))) {
         argument_text = memory.read_c_string(filter_argument_address, darwin_path_max);
         if (!argument_text)
@@ -478,6 +482,14 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
                         token[7] == subject->second.audit_identity_version;
                 });
         }
+    }
+    // MobileGestalt checks its own system-info policy before reading link
+    // addresses. An unlabelled credential has no policy denial to report.
+    if (information_query) {
+        const auto verdict = evaluate(profile,
+            { .operation = *operation, .information_type = *argument_text });
+        return memory.write64(verdict_address, verdict) ? 0U
+                                                        : error::bad_address;
     }
     if (!profile && !file_query)
         return error::not_supported;

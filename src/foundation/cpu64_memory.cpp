@@ -58,15 +58,31 @@ void Cpu64Memory::begin_slice()
         !mapping.owner_before(read_mapping_);
     const auto read_generation = mapping->read_page_table_generation;
     const auto write_generation = mapping->write_page_table_generation;
-    const auto shared_epoch = GuestPageBacking::shared_write_tracking_epoch();
     const auto exec_generation = memory_.executable_generation_locked();
-    const auto purgable_epoch = VmPurgableObject::discard_epoch();
-    const bool invalidate_both = !same_mapping || shared_write_tracking_epoch_ != shared_epoch ||
-        (retained_purgable_ && (!serial_ || purgable_discard_epoch_ != purgable_epoch));
-    if (invalidate_both)
-        retained_purgable_ = false;
+    // Only local RAM, immutable file snapshots and anonymous holes survive
+    // in both modes. share_pages journals both PTEs before exporting RAM,
+    // clone revokes writes (and reads for shared ranges), and COW journals
+    // the replacement. Enabling tracking in another VM is not a map change.
+    if (tables_ && !tables_->purgable_pages.empty()) {
+        auto& tables = *tables_;
+        if (!same_mapping) {
+            tables.purgable_pages.clear();
+        } else if (!serial_ || purgable_discard_epoch_ != VmPurgableObject::discard_epoch()) {
+            for (const auto index : tables.purgable_pages) {
+                tables.reads.set_entry(index, nullptr);
+                tables.writes.set_entry(index, nullptr);
+            }
+            tables.compact_reads = tables.compact_writes = true;
+            tables.purgable_pages.clear();
+        }
+    }
+    if (same_mapping && read_generation == read_page_table_generation_ &&
+        write_generation == write_page_table_generation_) {
+        sync_code_pages(exec_generation);
+        return;
+    }
     auto invalidate_table = [&](bool read, std::uint64_t previous, std::uint64_t current) {
-        if (!invalidate_both && previous == current)
+        if (same_mapping && previous == current)
             return;
         if (!tables_) {
             if (read)
@@ -86,7 +102,7 @@ void Cpu64Memory::begin_slice()
         auto& retained = read ? tables.retained_reads : tables.retained_writes;
         auto& table = read ? tables.reads : tables.writes;
         auto& compact = read ? tables.compact_reads : tables.compact_writes;
-        bool incremental = !invalidate_both && delta <= count;
+        bool incremental = same_mapping && delta <= count;
         if (incremental) {
             // A valid range journal can invalidate even a large unmap in
             // place. A missing generation or full-change marker below still
@@ -144,8 +160,6 @@ void Cpu64Memory::begin_slice()
         read_mapping_ = mapping;
     read_page_table_generation_ = read_generation;
     write_page_table_generation_ = write_generation;
-    shared_write_tracking_epoch_ = shared_epoch;
-    purgable_discard_epoch_ = purgable_epoch;
 }
 
 void Cpu64Memory::clear()
@@ -155,6 +169,8 @@ void Cpu64Memory::clear()
     if (!tables_)
         return;
     auto& tables = *tables_;
+    if (tables.transient_reads.empty() && tables.transient_writes.empty())
+        return;
     for (const auto index : tables.transient_reads)
         tables.reads.set_entry(index, nullptr);
     for (const auto index : tables.transient_writes)
@@ -163,34 +179,43 @@ void Cpu64Memory::clear()
     tables.transient_writes.clear();
 }
 
-void Cpu64Memory::publish_page(std::size_t index,
-    const AddressSpace64::Page& page, MemoryPermission permissions,
-    bool written, bool purgable, bool shared)
+Cpu64Memory::PageAccess Cpu64Memory::page_access(const AddressSpace64::Page& page,
+    bool purgable, bool shared) const
+{
+    // Host GPU publication needs the gate on every access, even in serial mode.
+    if (page.backing->surface_publication_gate())
+        return PageAccess::Checked;
+    // Read-only permissions alone do not exclude a writable alias. An
+    // immutable file snapshot can have many owners, as can private COW RAM.
+    // Neither needs a physical read lock, even in a concurrent slice.
+    if (!shared && !purgable && !page.may_have_external_writers() &&
+        !page.backing->shared_write_tracking_enabled())
+        return PageAccess::Stable;
+    if (!serial_)
+        return PageAccess::Checked;
+    // Purgable objects enable tracking even for a single private owner.
+    if (purgable && !shared && !page.file_cached && !page.backing->file_backed() &&
+        page.backing.use_count() == 1)
+        return PageAccess::SerialPurgable;
+    return PageAccess::SerialAlias;
+}
+
+void Cpu64Memory::publish_page(std::size_t index, const AddressSpace64::Page& page,
+    MemoryPermission permissions, bool written, PageAccess access)
 {
     auto& tables = *tables_;
-    // The session serializes guest writers for this slice. Host GPU
-    // publication still needs the gate on every access.
-    if (page.backing->surface_publication_gate()) {
-        if (index < pages) {
-            tables_->reads.set_entry(index, nullptr);
-            tables_->writes.set_entry(index, nullptr);
-        }
-        return;
-    }
-    const bool local = !shared && !page.may_have_external_writers() &&
-        !page.backing->shared_write_tracking_enabled();
-    if (!serial_ && (!local || purgable)) {
+    if (access == PageAccess::Checked) {
         tables.reads.set_entry(index, nullptr);
         tables.writes.set_entry(index, nullptr);
         return;
     }
     auto& reads = tables.reads;
     auto& writes = tables.writes;
+    const bool retain = access != PageAccess::SerialAlias;
     const bool readable = has_permission(permissions, MemoryPermission::Read);
     // The checked store already detached COW and revoked verified bytes.
-    const bool writable = written && !shared && has_permission(permissions, MemoryPermission::Write) &&
-        !page.file_cached && (purgable ? !page.backing->file_backed() : local) &&
-        page.backing.use_count() == 1 &&
+    const bool writable = written && retain && !page.file_cached && page.backing.use_count() == 1 &&
+        has_permission(permissions, MemoryPermission::Write) &&
         !has_permission(permissions, MemoryPermission::Execute);
     if (!readable && !writable) {
         tables.reads.set_entry(index, nullptr);
@@ -212,10 +237,28 @@ void Cpu64Memory::publish_page(std::size_t index,
         entry = reinterpret_cast<std::uint8_t*>(bias);
     }
 
-    // Purgable objects enable write tracking even for a single private owner.
-    const bool private_purgable = serial_ && purgable && !shared && !page.file_cached &&
-        !page.backing->file_backed() && page.backing.use_count() == 1;
-    retained_purgable_ |= private_purgable;
+    const bool private_purgable = access == PageAccess::SerialPurgable;
+    if (private_purgable) {
+        auto& tracked = tables.purgable_pages;
+        if (tracked.empty())
+            purgable_discard_epoch_ = VmPurgableObject::discard_epoch();
+        if (tracked.empty() || tracked.back() != index) {
+            // Stale indices are harmless. Bound duplicates from mappings
+            // replaced between slices and fail closed on allocation failure.
+            if (tracked.size() >= read_limit) {
+                reads.set_entry(index, nullptr);
+                writes.set_entry(index, nullptr);
+                return;
+            }
+            try {
+                tracked.push_back(index);
+            } catch (const std::bad_alloc&) {
+                reads.set_entry(index, nullptr);
+                writes.set_entry(index, nullptr);
+                return;
+            }
+        }
+    }
     // A first write can replace a transient purgable zero page. Promote
     // its slot so clear() does not remove the new private backing.
     if (private_purgable && written && reads.entries()[index] != entry &&
@@ -223,12 +266,12 @@ void Cpu64Memory::publish_page(std::size_t index,
         reads.set_entry(index, nullptr);
     if (readable)
         publish_entry(reads, index, entry, tables.retained_reads, tables.transient_reads,
-            tables.compact_reads, read_limit, (local && !purgable) || private_purgable);
+            tables.compact_reads, read_limit, retain);
     else
         reads.set_entry(index, nullptr);
     if (writable)
         publish_entry(writes, index, entry, tables.retained_writes, tables.transient_writes,
-            tables.compact_writes, write_limit, !purgable || private_purgable);
+            tables.compact_writes, write_limit, true);
 }
 
 void Cpu64Memory::publish(std::uint64_t address, std::size_t size, bool written)
@@ -253,7 +296,8 @@ void Cpu64Memory::publish(std::uint64_t address, std::size_t size, bool written)
         const auto region = memory_.mappings_->map.region_summary_at(base);
         if (!region || region->address > base || region->end - base < page_size)
             continue;
-        publish_page(index, page, region->permissions, written, region->purgable, shared != nullptr);
+        publish_page(index, page, region->permissions, written,
+            page_access(page, region->purgable, shared != nullptr));
     }
 }
 
@@ -289,6 +333,7 @@ std::optional<std::uint32_t> Cpu64Memory::read_code(std::uint64_t address)
     }
     auto* shared = memory_.shared_pages_locked(base);
     const auto shared_lock = shared ? memory_.lock_shared_pages() : std::unique_lock<std::mutex> {};
+    const auto before = memory_.mappings_->read_page_table_generation;
     const auto* resolved = memory_.find_or_fault_page_locked(base,
         shared ? shared->resident : memory_.mappings_->pages);
     if (!AddressSpace64::read_page_locked(resolved, offset,
@@ -298,11 +343,18 @@ std::optional<std::uint32_t> Cpu64Memory::read_code(std::uint64_t address)
         return word;
 
     const auto& page = *resolved;
-    if (page.may_have_external_writers() ||
-        page.backing->shared_write_tracking_enabled() ||
-        (!page.file_cached && page.backing.use_count() != 1) ||
+    if (page_access(page, false, false) != PageAccess::Stable ||
         !page.backing->verified_code(offset, sizeof(word)))
         return word;
+    // Cold translation faults in RX pages in long runs. Publish their
+    // literal loads too, and consume just this fault's journal entry so a
+    // run of code faults cannot overflow the data PTE journal for this CPU.
+    const auto index = base / page_size;
+    if (tables_ && index < pages && !tables_->reads.entries()[index])
+        publish_page(index, page, rx, false, PageAccess::Stable);
+    if (read_page_table_generation_ == before &&
+        memory_.mappings_->read_page_table_generation == before + 1)
+        read_page_table_generation_ = before + 1;
     code = { base, page.backing.get() };
     return word;
 }
@@ -340,7 +392,7 @@ bool Cpu64Memory::read_single_page(std::uint64_t address, std::span<std::byte> b
     if (cached_read_pages_[cache_index] && cached.index == index) {
         // COW can replace the backing within a slice. Read the current page
         // and use the same physical read lock as the checked callback path.
-        if (cached.direct_serial) {
+        if (cached.direct) {
             std::memcpy(bytes.data(), cached.page->backing->bytes.data() + offset, bytes.size());
             return true;
         }
@@ -359,19 +411,19 @@ bool Cpu64Memory::read_single_page(std::uint64_t address, std::span<std::byte> b
     const auto before = memory_.mappings_->read_page_table_generation;
     bool anonymous_hole = false;
     const auto* page = memory_.find_or_fault_page_locked(base, resident, nullptr, &anonymous_hole);
-    const bool direct_serial = serial_ && region->purgable && !shared && page && !page->file_cached &&
-        page->backing.use_count() == 1 && !page->backing->file_backed() &&
-        !page->backing->surface_publication_gate();
-    if (direct_serial) {
-        // Purge control cannot run inside serial guest execution. Other
-        // callers of read_page_locked still need the physical read lock.
+    const auto access = page ? page_access(*page, region->purgable, shared != nullptr)
+                             : PageAccess::Checked;
+    const bool direct = access == PageAccess::Stable || access == PageAccess::SerialPurgable;
+    if (direct) {
+        // Also covers the first load and the small fallback cache when the
+        // JIT tables could not be reserved. Purge control is serial-only.
         std::memcpy(bytes.data(), page->backing->bytes.data() + offset, bytes.size());
     } else if (!AddressSpace64::read_page_locked(page, offset, bytes)) {
         return false;
     }
     if (!page) {
         // File growth can make a beyond-EOF hole readable without remapping.
-        if (tables_ && index < pages && serial_ && !shared && anonymous_hole) {
+        if (tables_ && index < pages && !shared && anonymous_hole && (serial_ || !region->purgable)) {
             alignas(4096) static const std::array<std::byte, page_size> zero_page {};
             const auto bias = reinterpret_cast<std::uintptr_t>(zero_page.data()) -
                 (absolute_offset_page_table ? base : 0);
@@ -384,12 +436,11 @@ bool Cpu64Memory::read_single_page(std::uint64_t address, std::span<std::byte> b
     }
     if (!shared) {
         // Only local map nodes are pinned by the slice's mapping lock.
-        read_pages_[cache_index] = { index, page, direct_serial };
+        read_pages_[cache_index] = { index, page, direct };
         cached_read_pages_.set(cache_index);
     }
     if (tables_ && index < pages)
-        publish_page(static_cast<std::size_t>(index), *page, region->permissions,
-            false, region->purgable, shared != nullptr);
+        publish_page(static_cast<std::size_t>(index), *page, region->permissions, false, access);
     // A file fault records a read invalidation for other CPU views. This
     // view just published the new backing, so consume only its own change.
     if (before == read_page_table_generation_ &&
@@ -422,10 +473,10 @@ bool Cpu64Memory::write_single_page(std::uint64_t address,
     constexpr auto page_size = AddressSpace64::page_size;
     const auto base = address & ~(page_size - 1);
     const auto index = base / page_size;
-    // The serial slice owns the mapping. A published private write entry
+    // The slice owns the mapping. A published private write entry
     // already detached COW and excluded code, shared writers and surface
     // gates. Leave purgable backing on the checked notification path.
-    if (serial_ && !retained_purgable_ && tables_ && index < pages) {
+    if (tables_ && tables_->purgable_pages.empty() && index < pages) {
         if (auto* entry = tables_->writes.entries()[index]) {
             std::memcpy(host_address(entry, address), bytes.data(), bytes.size());
             return true;
@@ -436,8 +487,8 @@ bool Cpu64Memory::write_single_page(std::uint64_t address,
         !has_permission(region->permissions, MemoryPermission::Write))
         return false;
 
-    const auto shared_lock = memory_.lock_shared_pages();
     auto* shared = memory_.shared_pages_locked(base);
+    const auto shared_lock = shared ? memory_.lock_shared_pages() : std::unique_lock<std::mutex> {};
     auto& pages_map = shared ? shared->resident : memory_.mappings_->pages;
     const auto before = memory_.mappings_->read_page_table_generation;
     bool faulted = false;
@@ -456,8 +507,8 @@ bool Cpu64Memory::write_single_page(std::uint64_t address,
         write_page_table_generation_ = memory_.mappings_->write_page_table_generation;
     }
     if (tables_ && index < pages)
-        publish_page(static_cast<std::size_t>(index), *page, region->permissions,
-            true, region->purgable, shared != nullptr);
+        publish_page(static_cast<std::size_t>(index), *page, region->permissions, true,
+            page_access(*page, region->purgable, shared != nullptr));
     return true;
 }
 
@@ -467,7 +518,7 @@ bool Cpu64Memory::write_exclusive(std::uint64_t address,
     constexpr auto page_size = AddressSpace64::page_size;
     const auto index = address / page_size;
     const auto offset = address % page_size;
-    if (serial_ && tables_ && index < pages && !bytes.empty() &&
+    if (tables_ && index < pages && !bytes.empty() &&
         bytes.size() == expected.size() && bytes.size() <= page_size - offset) {
         if (auto* entry = tables_->writes.entries()[index]) {
             auto* target = host_address(entry, address);

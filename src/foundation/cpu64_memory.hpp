@@ -12,7 +12,7 @@
 
 namespace ilemu {
 
-// Dynarmic can address private pages directly while a slice owns the map.
+// Both modes retain private and immutable pages under the mapping lease.
 // Only serial guest execution may bypass callbacks for non-surface aliases.
 class Cpu64Memory {
 public:
@@ -76,6 +76,11 @@ public:
     {
         return memory_.executable_generation_locked();
     }
+    [[nodiscard]] std::uint64_t slice_code_generation() const { return code_generation_; }
+    [[nodiscard]] bool replaced_image_since(std::uint64_t generation) const
+    {
+        return generation < memory_.image_generation_;
+    }
     // The caller owns the mapping lock through Slice.
     [[nodiscard]] const auto& immutable_code_regions() const
     {
@@ -114,6 +119,9 @@ private:
         std::vector<std::size_t> retained_reads;
         std::vector<std::size_t> transient_writes;
         std::vector<std::size_t> retained_writes;
+        // A concurrent slice must revoke these serial-only entries without
+        // dropping every unrelated private page when execution modes alternate.
+        std::vector<std::size_t> purgable_pages;
     };
     struct CodePage {
         std::uint64_t base;
@@ -122,25 +130,26 @@ private:
     struct ReadPage {
         std::uint64_t index;
         const AddressSpace64::Page* page;
-        bool direct_serial;
+        bool direct;
     };
     static constexpr std::size_t read_cache_size = 64;
     [[nodiscard]] bool read_single_page(std::uint64_t address,
         std::span<std::byte> bytes);
     [[nodiscard]] bool write_single_page(std::uint64_t address,
         std::span<const std::byte> bytes);
+    enum class PageAccess { Checked, SerialAlias, SerialPurgable, Stable };
+    [[nodiscard]] PageAccess page_access(const AddressSpace64::Page& page,
+        bool purgable, bool shared) const;
     void publish_page(std::size_t index, const AddressSpace64::Page& page,
-        MemoryPermission permissions, bool written, bool purgable, bool shared);
+        MemoryPermission permissions, bool written, PageAccess access);
     void publish(std::uint64_t address, std::size_t size, bool written);
     void begin_slice();
     void clear();
     AddressSpace64& memory_;
     bool serial_ {};
-    bool retained_purgable_ {};
     std::weak_ptr<AddressSpace64::MappingState> read_mapping_;
     std::uint64_t read_page_table_generation_ {};
     std::uint64_t write_page_table_generation_ {};
-    std::uint64_t shared_write_tracking_epoch_ {};
     std::uint64_t purgable_discard_epoch_ {};
     std::optional<PageTables> tables_;
     std::uint64_t code_generation_ {};

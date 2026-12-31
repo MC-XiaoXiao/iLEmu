@@ -426,7 +426,19 @@ Arm64SpawnResult Arm64DarwinKernel::create_child(AddressSpace64& child_memory,
     child.membership =
         std::make_shared<ProcessMembership>(*process_->membership);
     child.execution_policy = std::make_shared<ProcessExecutionPolicy>();
-    child.execution_policy->inherit_darwin_background(*process_->execution_policy);
+    const auto& parent_policy = execution_policy();
+    child.execution_policy->inherit_darwin_background(parent_policy);
+    if (!attributes) {
+        // A fork inherits the current class, not the parent's live IPC
+        // assertions or watchports (XNU task_policy_task_create).
+        auto type = parent_policy.type();
+        if (type == DarwinProcessType::AdaptiveDaemon)
+            type = parent_policy.importance()->boosted()
+                ? DarwinProcessType::InteractiveDaemon : DarwinProcessType::BackgroundDaemon;
+        child.execution_policy->set_spawn_policy(type, parent_policy.qos_policy().clamp,
+            shared_state_->darwin_version);
+        child.execution_policy->importance()->inherit_traits_from(*parent_policy.importance());
+    }
     child.waiting_for_events = false;
     child.exited = false;
     child.exit_status = 0;
@@ -699,7 +711,18 @@ void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
 void Arm64DarwinKernel::update_process_image(const Arm64ProcessRequest& request)
 {
     working_directory_ = request.image.working_directory;
-    const auto type = request.attributes.process_type;
+    auto type = request.attributes.process_type;
+    // Some launchers supply no apptype. Keep an explicit guest policy
+    // authoritative, including an adaptive job with watchports.
+    if (type == DarwinProcessType::Unspecified &&
+        execution_policy().type() == DarwinProcessType::Unspecified) {
+        const auto& path = request.image.path;
+        const auto name = std::string_view { path }.substr(path.rfind('/') + 1);
+        if (name == "backboardd")
+            type = DarwinProcessType::InteractiveDaemon;
+        else if (name == "SpringBoard" || path.find(".app/") != std::string::npos)
+            type = DarwinProcessType::App;
+    }
     process_->execution_policy->set_spawn_policy(
         type, XnuQosTier::Unspecified, shared_state_->darwin_version);
     if (shared_state_->darwin_version == DarwinGeneration::Ios7 &&

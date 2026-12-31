@@ -89,6 +89,29 @@ namespace {
             }
         }
 
+        bool map_file(Range range, MemoryPermission permission, MemoryPermission maximum,
+            const MachOImage64& image, int descriptor, std::uint64_t offset,
+            std::uint64_t verified_size)
+        {
+            const auto& view = image.file_view();
+            // Private mappings retain the parsed container, including when
+            // mprotect later allows writes. An empty proof is data only.
+            auto source = std::make_shared<const GuestVerifiedCodeFile>(
+                GuestVerifiedCodeFile { view, offset, offset + verified_size });
+            ranges_.push_back(range);
+            if (memory_.map_file(range.start, range.size(), permission, view->backing_path(),
+                    offset, AddressSpace64::MappingMode::Exclusive, descriptor,
+                    { maximum }, source)) {
+                // The VM drops the proof on a descriptor fallback. Only
+                // accept authenticated mappings that retained our proof.
+                if (!verified_size || source.use_count() > 1)
+                    return true;
+                static_cast<void>(memory_.unmap(range.start, range.size()));
+            }
+            ranges_.pop_back();
+            return false;
+        }
+
         void commit() { ranges_.clear(); }
 
     private:
@@ -142,6 +165,8 @@ namespace {
     {
         std::optional<std::uint64_t> header;
         const auto bytes = image.bytes();
+        const auto source = image.file_view()
+            ? image.file_view()->acquire_read_only_descriptor() : nullptr;
         for (const auto& segment : image.segments()) {
             if (segment.vm_size == 0)
                 continue;
@@ -157,27 +182,34 @@ namespace {
                 continue;
             }
 
-            mappings.map(mapped_range(segment, slide),
-                vm_protection(segment.initial_protection),
-                vm_protection(segment.max_protection), segment.name);
-            if (segment.file_size == 0)
-                continue;
+            auto range = mapped_range(segment, slide);
             const auto address = checked_add(segment.vm_address, slide);
-            if (segment.file_offset == 0)
+            const auto initial = vm_protection(segment.initial_protection);
+            const auto maximum = vm_protection(segment.max_protection);
+            if (segment.file_size && segment.file_offset == 0)
                 header = address;
-            const auto data =
-                bytes.subspan(static_cast<std::size_t>(segment.file_offset),
-                    static_cast<std::size_t>(segment.file_size));
-            if (!memory.copy_in(address, data))
-                throw std::runtime_error { "cannot populate ARM64 segment " +
-                                           segment.name };
-            if (has_permission(vm_protection(segment.max_protection),
-                    MemoryPermission::Execute) && segment.file_offset < verified_file_size) {
-                const auto verified = std::min(segment.file_size,
-                    verified_file_size - segment.file_offset);
-                if (!memory.mark_verified_code(address, verified, segment.file_offset))
-                    throw std::runtime_error { "cannot record authenticated ARM64 code" };
-            }
+            const auto verified = has_permission(maximum, MemoryPermission::Execute) &&
+                    segment.file_offset < verified_file_size
+                ? std::min(segment.file_size, verified_file_size - segment.file_offset) : 0;
+            const auto offset = image.slice_offset() + segment.file_offset;
+            // Only complete pages can be faulted without exposing adjacent
+            // file data. Keep misaligned segments and the partial tail private.
+            auto mapped = segment.file_size & ~page_mask;
+            if (!source || !mapped || address != range.start || (offset & page_mask) ||
+                !mappings.map_file({ address, address + mapped }, initial, maximum,
+                    image, *source, offset, std::min(mapped, verified)))
+                mapped = 0;
+            range.start += mapped;
+            if (range.start < range.end)
+                mappings.map(range, initial, maximum, segment.name);
+            if (mapped == segment.file_size)
+                continue;
+            const auto data = bytes.subspan(segment.file_offset + mapped, segment.file_size - mapped);
+            if (!memory.copy_in(address + mapped, data))
+                throw std::runtime_error { "cannot populate ARM64 segment " + segment.name };
+            if (verified > mapped && !memory.mark_verified_code(address + mapped,
+                    verified - mapped, segment.file_offset + mapped))
+                throw std::runtime_error { "cannot record authenticated ARM64 code" };
         }
         if (!header)
             throw std::runtime_error { "cannot locate ARM64 Mach-O header" };
@@ -267,16 +299,17 @@ Arm64ProcessStart load_arm64_process(AddressSpace64& memory,
     const PlatformTrustCache* trust)
 {
     const RootfsPathResolver resolver { rootfs };
-    const auto executable = MachOImage::parse_arm64(
+    const auto main_image = MachOImage::cached_arm64(
         resolver.resolve(request.path, request.working_directory));
+    const auto& executable = *main_image;
     if (executable.file_type() != mh_execute || !executable.entry_point())
         throw std::runtime_error { "ARM64 executable has no entry point" };
 
-    std::optional<MachOImage64> dyld;
+    std::shared_ptr<const MachOImage64> dyld;
     if (const auto& linker = executable.dynamic_linker(); linker) {
         if (linker->empty() || linker->front() != '/')
             throw std::runtime_error { "invalid ARM64 dynamic linker path" };
-        dyld = MachOImage::parse_arm64(resolver.resolve(*linker));
+        dyld = MachOImage::cached_arm64(resolver.resolve(*linker));
         if (dyld->file_type() != mh_dylinker || !dyld->entry_point())
             throw std::runtime_error {
                 "ARM64 dynamic linker has no entry point"

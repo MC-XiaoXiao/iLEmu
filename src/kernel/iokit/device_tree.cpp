@@ -5,8 +5,10 @@
 #include "device_tree.hpp"
 
 #include "../mach/support.hpp"
+#include "foundation/content_identity.hpp"
 #include "foundation/display_geometry.hpp"
 #include "kernel/kernel_shared_state.hpp"
+#include "network/wifi_state.hpp"
 
 #include <algorithm>
 #include <array>
@@ -156,6 +158,36 @@ namespace {
         std::vector<DeviceTreeNode> nodes_;
     };
 
+    void publish_chosen_properties(
+        const KernelSharedState& state, DeviceTreeNode& node)
+    {
+        // Keep loader state private. Only fill slots reserved by this board,
+        // using the running virtual hardware even on a restored volume.
+        Properties visible;
+        visible.insert(node.properties.extract("name"));
+        if (node.path == "IODeviceTree:/chosen") {
+            const auto publish = [&](const char* key,
+                                     std::span<const std::byte> value) {
+                auto slot = node.properties.extract(key);
+                if (slot.empty() || slot.mapped().value.size() != value.size())
+                    return;
+                std::ranges::copy(value, slot.mapped().value.begin());
+                visible.insert(std::move(slot));
+            };
+            std::array<std::byte, 4> scale { };
+            mach_support::write_little_word(scale, 0,
+                display_scale_factor(
+                    state.display_geometry, state.user_interface_geometry));
+            publish("display-scale", scale);
+            publish("unique-chip-id", virtual_chip_id(state));
+            publish("mac-address-wifi0", wifi_interface_mac_address);
+            // MobileGestalt reads both addresses for UniqueDeviceID. A zero
+            // Bluetooth address describes the absent controller.
+            publish("mac-address-bluetooth0", std::array<std::byte, 6> { });
+        }
+        node.properties = std::move(visible);
+    }
+
     bool matches_device_tree_path(
         std::string_view stored, std::string_view requested)
     {
@@ -184,6 +216,16 @@ namespace {
     }
 }
 
+std::vector<std::byte> virtual_chip_id(const KernelSharedState& state)
+{
+    // The same board has the same eight-byte chip ID on either guest ABI.
+    const auto identity = "iLEmu-chip-v1/" + state.device_product_type + "/" +
+                          state.device_board_config + "/" +
+                          state.device_model_number;
+    const auto digest = sha256(std::as_bytes(std::span { identity })).digest;
+    return { digest.begin(), digest.begin() + 8 };
+}
+
 void publish_firmware_device_tree_locked(
     KernelSharedState& state, const std::filesystem::path& rootfs)
 {
@@ -202,20 +244,8 @@ void publish_firmware_device_tree_locked(
     objects.reserve(nodes.size());
     for (auto& node : nodes) {
         if (node.path == "IODeviceTree:/chosen" ||
-            node.path.starts_with("IODeviceTree:/chosen/")) {
-            auto scale = node.properties.extract("display-scale");
-            // Publish the running panel's scale in the property the restore
-            // tree reserves. The remaining loader state stays private.
-            std::erase_if(node.properties,
-                [](const auto& property) { return property.first != "name"; });
-            if (node.path == "IODeviceTree:/chosen" && !scale.empty() &&
-                scale.mapped().value.size() == sizeof(std::uint32_t)) {
-                mach_support::write_little_word(scale.mapped().value, 0,
-                    display_scale_factor(
-                        state.display_geometry, state.user_interface_geometry));
-                node.properties.insert(std::move(scale));
-            }
-        }
+            node.path.starts_with("IODeviceTree:/chosen/"))
+            publish_chosen_properties(state, node);
         const auto parent = objects.empty() ? state.iokit_registry_root_object
                                             : objects[node.parent];
         const auto object = state.allocate_mach_object();

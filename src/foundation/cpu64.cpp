@@ -13,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -103,15 +104,20 @@ struct SharedA64CodeCache::Impl {
     {
     }
 
+    static bool same_region(const AddressSpace64::ImmutableCodeRegion& a,
+        const AddressSpace64::ImmutableCodeRegion& b)
+    {
+        return a.start == b.start && a.end == b.end && a.file_offset == b.file_offset &&
+            a.content_identity == b.content_identity;
+    }
+
     std::uint64_t register_domain(const AddressSpace64::ImmutableCodeRegion& region)
     {
         const std::lock_guard lock { mutex };
         const auto found = domains.find(region.start);
         if (found != domains.end()) {
             const auto& [original, id] = found->second;
-            return original.end == region.end && original.file_offset == region.file_offset
-                    && original.content_identity == region.content_identity
-                ? id : 0;
+            return same_region(original, region) ? id : 0;
         }
         const auto id = domains.size() + 1;
         if (!slab->RegisterDomain(id, region.start, region.end))
@@ -160,6 +166,36 @@ public:
 
     Arm64State state;
 
+    const auto& code_cache() const noexcept { return cache_; }
+
+    std::unique_ptr<Impl> new_image(const std::shared_ptr<SharedA64CodeCache>& cache)
+    {
+        // Dynarmic binds the slab, dispatch links and callback addresses at
+        // construction. Nothing from the previous image may point into it.
+        auto next = std::make_unique<Impl>(memory_, counter_frequency_, execution_frequency_, cache);
+        next->execution_clock_ticks_ = execution_clock_ticks_;
+        next->counter_source_ = std::move(counter_source_);
+        return next;
+    }
+
+    Arm64State& inspect(bool writable) noexcept
+    {
+        if (registers_ == Registers::Jit) {
+            state.x = jit_.GetRegisters();
+            state.v = jit_.GetVectors();
+            state.sp = jit_.GetSP();
+            state.pc = jit_.GetPC();
+            state.pstate = jit_.GetPstate();
+            state.fpcr = live_fpcr_ = jit_.GetFpcr();
+            state.fpsr = live_fpsr_ = jit_.GetFpsr();
+            fp_exported_ = true;
+            registers_ = Registers::Synced;
+        }
+        if (writable)
+            registers_ = Registers::State;
+        return state;
+    }
+
     void set_counter_source(std::function<std::uint64_t()> source)
     {
         counter_source_ = std::move(source);
@@ -198,7 +234,7 @@ public:
     }
 
     Cpu64RunResult execute(std::uint64_t ticks, bool single_step,
-        std::uint64_t execution_origin)
+        std::uint64_t execution_origin, Cpu64Memory::Execution execution_mode)
     {
         result_ = { };
         execution_origin_ = execution_origin;
@@ -207,25 +243,14 @@ public:
         if (ticks == 0)
             return result_;
 
-        const Cpu64Memory::Slice slice { cpu_memory_, Cpu64Memory::Execution::Serial };
-        invalidate_changed_code();
-        if (cache_ && domains_generation_ != executable_generation_) {
-            // Registration can take the slab lock. Refresh outside native
-            // execution, including after writes that halted the last run.
-            domains_.clear();
-            domains_.reserve(cpu_memory_.immutable_code_regions().size());
-            for (const auto& region : cpu_memory_.immutable_code_regions()) {
-                if (auto id = cache_->impl_->register_domain(region))
-                    domains_.push_back({ region.start, region.end, id });
-            }
-            // The VM revokes overlapping domains before installing a new
-            // one. Registration order need not be guest address order.
-            std::ranges::sort(domains_, {}, &Domain::start);
-            domains_generation_ = executable_generation_;
-        }
+        const Cpu64Memory::Slice slice { cpu_memory_, execution_mode };
+        invalidate_changed_code(cpu_memory_.slice_code_generation());
+        if (cache_ && domains_generation_ != executable_generation_)
+            refresh_domains();
 
-        if (state.pc % instruction_size != 0) {
-            result_.fault = Cpu64MemoryFault { state.pc, instruction_size,
+        const auto pc = registers_ == Registers::Jit ? jit_.GetPC() : state.pc;
+        if (pc % instruction_size != 0) {
+            result_.fault = Cpu64MemoryFault { pc, instruction_size,
                 MemoryPermission::Execute };
             result_.reason = Dynarmic::HaltReason::MemoryAbort;
             return result_;
@@ -236,21 +261,24 @@ public:
         ticks_remaining_ =
             std::min(ticks, static_cast<std::uint64_t>(
                                 std::numeric_limits<std::int64_t>::max()));
-        jit_.SetRegisters(state.x);
-        jit_.SetVectors(state.v);
-        jit_.SetSP(state.sp);
-        jit_.SetPC(state.pc);
-        jit_.SetPstate(state.pstate);
-        // Only a completed export describes live JIT state. An exceptional
-        // exit must force a reload, including after a vector fallback.
-        if (!fp_exported_ || state.fpcr != live_fpcr_)
-            jit_.SetFpcr(state.fpcr);
-        if (!fp_exported_ || state.fpsr != live_fpsr_)
-            jit_.SetFpsr(state.fpsr);
+        if (registers_ == Registers::State) {
+            jit_.SetRegisters(state.x);
+            jit_.SetVectors(state.v);
+            jit_.SetSP(state.sp);
+            jit_.SetPC(state.pc);
+            jit_.SetPstate(state.pstate);
+            if (!fp_exported_ || state.fpcr != live_fpcr_)
+                jit_.SetFpcr(state.fpcr);
+            if (!fp_exported_ || state.fpsr != live_fpsr_)
+                jit_.SetFpsr(state.fpsr);
+        }
+        // TLS registers are backed by state itself. Everything else stays
+        // native across budget polls until the coordinator inspects it.
+        registers_ = Registers::Jit;
         fp_exported_ = false;
         translation_started_ = true;
 
-        if (next_fetch_bypass_ && *next_fetch_bypass_ == canonical_pc(state.pc) &&
+        if (next_fetch_bypass_ && *next_fetch_bypass_ == canonical_pc(pc) &&
             fetch_overrides_.contains(*next_fetch_bypass_)) {
             // Step has a distinct, private translation key. Keep the original
             // instruction there and leave the ordinary Run gate and callers
@@ -286,14 +314,6 @@ public:
                 break;
         }
 
-        state.x = jit_.GetRegisters();
-        state.v = jit_.GetVectors();
-        state.sp = jit_.GetSP();
-        state.pc = jit_.GetPC();
-        state.pstate = jit_.GetPstate();
-        state.fpcr = live_fpcr_ = jit_.GetFpcr();
-        state.fpsr = live_fpsr_ = jit_.GetFpsr();
-        fp_exported_ = true;
         if (result_.svc || result_.fault || result_.exception)
             clear_exclusive_state();
         return result_;
@@ -335,13 +355,17 @@ public:
             memory_.read32(address, MemoryPermission::Execute);
         if (!original)
             return false;
+        const auto existing = fetch_overrides_.find(address);
+        if (existing != fetch_overrides_.end() && existing->second.original == *original &&
+            existing->second.instruction == instruction)
+            return true;
         if (cache_)
             cache_->exclude_address(address);
         fetch_overrides_.insert_or_assign(
             address, FetchOverride { *original, instruction });
         override_pages_.set(override_bucket(address));
-        if (translation_started_)
-            invalidate_cache_range(address, instruction_size);
+        override_words_.set(override_word(address));
+        invalidate_fetch_override(address);
         return true;
     }
 
@@ -351,11 +375,13 @@ public:
         if (next_fetch_bypass_ == address)
             next_fetch_bypass_.reset();
         if (fetch_overrides_.erase(address) != 0) {
-            override_pages_.reset();
-            for (const auto& [pc, _] : fetch_overrides_)
-                override_pages_.set(override_bucket(pc));
-            if (translation_started_)
-                invalidate_cache_range(address, instruction_size);
+            // Both filters only reject misses. Leave colliding bits set
+            // until the last gate is gone instead of rebuilding on each erase.
+            if (fetch_overrides_.empty()) {
+                override_pages_.reset();
+                override_words_.reset();
+            }
+            invalidate_fetch_override(address);
         }
     }
 
@@ -365,13 +391,22 @@ public:
     }
 
 private:
+    void invalidate_fetch_override(std::uint64_t address)
+    {
+        // Dyld installs gates in newly mapped text in batches. No local
+        // block (including a Step or a fault) can contain an instruction
+        // outside the fetch envelope. Shared exclusions still apply above.
+        if (address >= first_code_ && address <= last_code_)
+            invalidate_cache_range(address, instruction_size);
+    }
+
     Dynarmic::HaltReason step_with_gates()
     {
         // A debugger stepping a gate must see the replacement, never the
         // cached original from a one-shot bypass. Do not leave the debugger
         // variant behind either. Normalize tagged PCs exactly as Step does.
         const auto pc = canonical_pc(jit_.GetPC());
-        if (!override_pages_[override_bucket(pc)] || !fetch_overrides_.contains(pc))
+        if (!may_have_override(pc) || !fetch_overrides_.contains(pc))
             return jit_.Step();
         invalidate_cache_range(pc, instruction_size);
         const auto reason = jit_.Step();
@@ -412,6 +447,9 @@ private:
         // within one guest page. Keep them on the checked callback path.
         config.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
         config.only_detect_misalignment_via_page_table_on_page_boundary = true;
+        // x64 fast compilation skips ConstProp through eight cycles. Keep
+        // register elimination on all blocks and folding on longer ones,
+        // including the hot paths shared by all JITs attached to this slab.
         config.fast_compilation = true;
         // The fallback executes one instruction at a time. Keep Dynarmic
         // from merging and charging adjacent instructions before they run.
@@ -424,23 +462,79 @@ private:
         return config;
     }
 
+    void refresh_domains()
+    {
+        // The slice pins the VM map. Slab registrations are permanent, even
+        // across code eviction. Private executable changes often leave the
+        // entire immutable prefix intact, and dyld can append more regions.
+        const auto& regions = cpu_memory_.immutable_code_regions();
+        const auto prefix = checked_regions_.size();
+        if (prefix > regions.size() ||
+            !std::equal(checked_regions_.begin(), checked_regions_.end(),
+                regions.begin(), SharedA64CodeCache::Impl::same_region)) {
+            checked_regions_.clear();
+            domains_.clear();
+            recent_domain_ = {};
+        }
+        if (checked_regions_.size() != regions.size()) {
+            recent_domain_ = {};
+            const auto first_new = checked_regions_.size();
+            if (domains_.empty())
+                domains_.reserve(regions.size());
+            bool sorted = true;
+            for (auto i = first_new; i < regions.size(); ++i) {
+                const auto& region = regions[i];
+                if (const auto id = cache_->impl_->register_domain(region)) {
+                    sorted &= domains_.empty() || domains_.back().start < region.start;
+                    domains_.push_back({ region.start, region.end, id });
+                }
+            }
+            if (!sorted)
+                std::ranges::sort(domains_, {}, &Domain::start);
+            // Different executables often occupy the same VA. A conflict
+            // with a permanent slab domain stays private for this identity.
+            // Remember the full prefix so an unrelated VM change doesn't
+            // retry every registration and sort all accepted regions again.
+            checked_regions_.insert(checked_regions_.end(),
+                regions.begin() + static_cast<std::ptrdiff_t>(first_new), regions.end());
+        }
+        // An exec can reset the fetch envelope even for identical mappings.
+        // Slab dispatch hits need coverage without a local instruction fetch.
+        if (!domains_.empty())
+            cover_code(domains_.front().start, domains_.back().end - 1);
+        domains_generation_ = executable_generation_;
+    }
+
     std::uint64_t CanUseSharedDomain(VAddr pc) const override
     {
         if (domains_generation_ != executable_generation_ || domains_.empty())
             return 0;
-        const auto next = std::ranges::upper_bound(domains_, pc, {}, &Domain::start);
-        if (next == domains_.begin())
+        // Translation, linking and dispatch tend to stay within dyld text.
+        if (pc >= recent_domain_.start && pc < recent_domain_.end)
+            return recent_domain_.id;
+        // Reject private images outside the shared extent before binary search.
+        if (pc < domains_.front().start || pc >= domains_.back().end)
             return 0;
+        const auto next = std::ranges::upper_bound(domains_, pc, {}, &Domain::start);
         const auto& domain = *std::prev(next);
-        return pc < domain.end ? domain.id : 0;
+        if (pc >= domain.end) {
+            recent_domain_ = { domain.end, next->start, 0 };
+            return 0;
+        }
+        recent_domain_ = domain;
+        return domain.id;
     }
 
     std::optional<std::uint32_t> MemoryReadCode(VAddr address) override
     {
+        // Include faults: a failed fetch may itself be cached by the JIT.
+        const auto last = address | (instruction_size - 1);
+        if (address < first_code_ || last > last_code_)
+            cover_code(address, last);
         const auto word = cpu_memory_.read_code(address);
         if (!word)
             return std::nullopt;
-        if (override_pages_[override_bucket(address)] && active_fetch_bypass_ != address) {
+        if (may_have_override(address) && active_fetch_bypass_ != address) {
             const auto found = fetch_overrides_.find(address);
             if (found != fetch_overrides_.end() && found->second.original == *word)
                 return found->second.instruction;
@@ -466,7 +560,7 @@ private:
             memory_fault(address, bytes.size(), MemoryPermission::Write);
             return;
         }
-        invalidate_changed_code();
+        invalidate_changed_code(cpu_memory_.executable_generation());
     }
 
     template <typename T>
@@ -482,13 +576,18 @@ private:
         }
         const bool written = cpu_memory_.write_exclusive(address, before, after);
         if (written)
-            invalidate_changed_code();
+            invalidate_changed_code(cpu_memory_.executable_generation());
         return written;
     }
 
-    void invalidate_changed_code()
+    void cover_code(std::uint64_t first, std::uint64_t last)
     {
-        const auto generation = cpu_memory_.executable_generation();
+        first_code_ = std::min(first_code_, first);
+        last_code_ = std::max(last_code_, last);
+    }
+
+    void invalidate_changed_code(std::uint64_t generation)
+    {
         if (generation == executable_generation_)
             return;
 
@@ -502,10 +601,21 @@ private:
             executable_generation_ = generation;
             return;
         }
-        if (const auto changes = cpu_memory_.executable_ranges_since(
+        // Exec deliberately breaks the old map's journal. A fork/exec
+        // trampoline often touched just a few instructions. Retire the
+        // entire old fetch envelope, including shared dispatch hints, while
+        // preserving the private emitter and its page-table fallbacks.
+        if (cpu_memory_.replaced_image_since(executable_generation_) &&
+            first_code_ <= last_code_ && last_code_ - first_code_ < std::numeric_limits<std::size_t>::max()) {
+            invalidate_cache_range(first_code_, static_cast<std::size_t>(last_code_ - first_code_ + 1));
+            first_code_ = UINT64_MAX;
+            last_code_ = 0;
+        } else if (const auto changes = cpu_memory_.executable_ranges_since(
                 executable_generation_, generation)) {
             for (std::size_t i = 0; i < changes->count; ++i) {
                 const auto& range = changes->ranges[i];
+                if (range.end <= first_code_ || range.start > last_code_)
+                    continue;
                 if (range.end - range.start > std::numeric_limits<std::size_t>::max()) {
                     clear_cache();
                     break;
@@ -732,13 +842,24 @@ private:
     struct Domain {
         std::uint64_t start, end, id;
     };
+    std::vector<AddressSpace64::ImmutableCodeRegion> checked_regions_;
     std::vector<Domain> domains_;
+    mutable Domain recent_domain_ {};
     std::uint64_t domains_generation_ { };
     struct FetchOverride {
         std::uint32_t original;
         std::uint32_t instruction;
     };
     std::bitset<4096> override_pages_;
+    std::bitset<4096> override_words_;
+    bool may_have_override(std::uint64_t address) const
+    {
+        return override_pages_[override_bucket(address)] && override_words_[override_word(address)];
+    }
+    static std::size_t override_word(std::uint64_t address)
+    {
+        return ((address / instruction_size) ^ (address / AddressSpace64::page_size)) % 4096;
+    }
     static std::size_t override_bucket(std::uint64_t address)
     {
         return (address / AddressSpace64::page_size) % 4096;
@@ -750,7 +871,10 @@ private:
     const std::uint32_t execution_frequency_;
     std::function<std::uint64_t()> counter_source_;
     std::uint64_t executable_generation_;
+    std::uint64_t first_code_ { UINT64_MAX }, last_code_ {};
     bool translation_started_ {};
+    enum class Registers { State, Synced, Jit };
+    Registers registers_ { Registers::State };
     bool fp_exported_ {};
     std::uint32_t live_fpcr_ {}, live_fpsr_ {};
     Dynarmic::ExclusiveMonitor monitor_ { 1 };
@@ -777,8 +901,26 @@ Cpu64::Cpu64(AddressSpace64& memory, std::uint32_t counter_frequency,
 
 Cpu64::~Cpu64() = default;
 
-Arm64State& Cpu64::state() noexcept { return impl_->state; }
-const Arm64State& Cpu64::state() const noexcept { return impl_->state; }
+const std::shared_ptr<SharedA64CodeCache>& Cpu64::code_cache() const noexcept
+{
+    return impl_->code_cache();
+}
+
+void Cpu64::select_code_cache_for_exec(const std::shared_ptr<SharedA64CodeCache>& cache)
+{
+    if (code_cache() == cache)
+        return;
+    try {
+        impl_ = impl_->new_image(cache);
+        prior_slice_ticks_ = 0;
+    } catch (const std::bad_alloc&) {
+        // Affinity is optional. Exec already replaced the map, and the old
+        // JIT will invalidate its image on entry. Admission uses its real slab.
+    }
+}
+
+Arm64State& Cpu64::state() noexcept { return impl_->inspect(true); }
+const Arm64State& Cpu64::state() const noexcept { return impl_->inspect(false); }
 void Cpu64::set_counter_source(std::function<std::uint64_t()> source)
 {
     impl_->set_counter_source(std::move(source));
@@ -822,13 +964,24 @@ Cpu64RunResult Cpu64::run(std::uint64_t ticks)
 Cpu64RunResult Cpu64::run_at(
     std::uint64_t ticks, std::uint64_t execution_origin, std::uint64_t prior_slice_ticks)
 {
+    const auto result = run_scheduled(ticks, execution_origin, prior_slice_ticks, Execution::Serial);
+    // Public callers may retain a mutable state reference across runs.
+    impl_->inspect(true);
+    return result;
+}
+Cpu64RunResult Cpu64::run_scheduled(std::uint64_t ticks, std::uint64_t execution_origin,
+    std::uint64_t prior_slice_ticks, Execution execution)
+{
     prior_slice_ticks_ = prior_slice_ticks;
-    return impl_->execute(ticks, false, execution_origin);
+    return impl_->execute(ticks, false, execution_origin, execution == Execution::Concurrent
+        ? Cpu64Memory::Execution::Concurrent : Cpu64Memory::Execution::Serial);
 }
 Cpu64RunResult Cpu64::step()
 {
     prior_slice_ticks_ = 0;
-    return impl_->execute(1, true, execution_clock_ticks());
+    const auto result = impl_->execute(1, true, execution_clock_ticks(), Cpu64Memory::Execution::Serial);
+    impl_->inspect(true);
+    return result;
 }
 void Cpu64::clear_cache() { impl_->clear_cache(); }
 void Cpu64::clear_exclusive_state() { impl_->clear_exclusive_state(); }

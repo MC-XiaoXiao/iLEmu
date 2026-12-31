@@ -50,7 +50,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::workqueue_open()
                 device_.processor.topology.logical_cpu_count, priority_count))
             return ReturnValue::failure(invalid_argument);
     }
-    output_.line("[pthread] arm64 workqueue open pid=" + std::to_string(pid()));
+    // An exec discards the previous runtime before the next open.
+    for (auto& bucket : dispatch_classes_) {
+        bucket.workers.clear();
+        bucket.constrained_requests = 0;
+    }
+    overcommit_requests_ = 0;
+    if (output_.verbose())
+        output_.line("[pthread] arm64 workqueue open pid=" + std::to_string(pid()));
     return { };
 }
 
@@ -84,8 +91,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::workqueue_return(
                 cpu.counter_frequency(), true);
             const auto now = cpu.counter_ticks();
             const auto deadline = std::min(now, UINT64_MAX - duration) + duration;
-            const auto position = std::ranges::upper_bound(workqueue_idle_threads_,
-                deadline, {}, &IdleWorkqueueThread::deadline);
+            const auto position = workqueue_idle_threads_.empty() ||
+                    workqueue_idle_threads_.back().deadline <= deadline
+                ? workqueue_idle_threads_.end()
+                : std::ranges::upper_bound(workqueue_idle_threads_,
+                      deadline, {}, &IdleWorkqueueThread::deadline);
             try {
                 workqueue_idle_threads_.insert(position, { deadline, current_thread_slot_ });
             } catch (const std::bad_alloc&) {
@@ -94,6 +104,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::workqueue_return(
         }
         signals_.reset_workqueue_thread(current_thread_slot_);
         ++wait_summary_revision_;
+        std::erase(dispatch_classes_[worker->thread_class].workers, current_thread_slot_);
         pthread_runtime_.park_worker(current_thread_slot_);
         thread_blocked_ = true;
         return { };
@@ -109,6 +120,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::workqueue_return(
     if (!pthread_runtime_.request_dispatch_threads(
             count, priority, (encoded & overcommit) != 0, priority))
         return ReturnValue::failure(no_memory);
+    if (encoded & overcommit)
+        overcommit_requests_ += count;
+    else
+        dispatch_classes_[priority].constrained_requests += count;
     ++wait_summary_revision_;
     // Dispatch can request work without parking its caller. Start eligible
     // workers at the slice boundary, before the session considers sleeping.
@@ -137,9 +152,20 @@ void Arm64DarwinKernel::expire_workqueue_idle_locked(std::uint64_t now)
 
 void Arm64DarwinKernel::cancel_workqueue_idle(std::uint32_t slot)
 {
-    if (std::erase_if(workqueue_idle_threads_,
-            [slot](const auto& thread) { return thread.slot == slot; }))
-        ++wait_summary_revision_;
+    // A parked worker has exactly one deadline. Reuse often removes the
+    // most recently appended entry without shifting any other workers.
+    if (workqueue_idle_threads_.empty())
+        return;
+    if (workqueue_idle_threads_.back().slot == slot) {
+        workqueue_idle_threads_.pop_back();
+    } else {
+        const auto entry = std::ranges::find(workqueue_idle_threads_, slot,
+            &IdleWorkqueueThread::slot);
+        if (entry == workqueue_idle_threads_.end())
+            return;
+        workqueue_idle_threads_.erase(entry);
+    }
+    ++wait_summary_revision_;
 }
 
 std::optional<Arm64ThreadStart> Arm64DarwinKernel::take_workqueue_start(
@@ -156,20 +182,69 @@ std::optional<Arm64ThreadStart> Arm64DarwinKernel::take_workqueue_start(
             return std::nullopt;
     }
 
+    // Only constrained requests can be blocked by class concurrency. If
+    // even counting every assigned worker cannot saturate a class, its
+    // runnable count cannot change take_workitem's admission decision.
+    std::size_t assigned = 0;
+    std::size_t candidates = 0;
+    for (std::uint32_t priority = 0; priority < priority_count; ++priority) {
+        const auto& bucket = dispatch_classes_[priority];
+        assigned += bucket.workers.size();
+        if (bucket.constrained_requests &&
+            bucket.workers.size() >= pthread_runtime_.target_concurrency(priority))
+            candidates += bucket.workers.size();
+    }
     DarwinPthreadRuntime::ActiveWorkers active;
-    for (const auto slot : pthread_runtime_.active_worker_processors()) {
-        const auto scheduling = scheduler.info({ pid(), slot });
-        if (scheduling && (scheduling->state == XnuThreadState::Runnable ||
-                           scheduling->state == XnuThreadState::Running)) {
-            const auto worker = pthread_runtime_.worker(slot);
-            ++active.classes[worker->thread_class];
+    const auto runnable = candidates ? scheduler.process_runnable_count(pid()) : 0U;
+    // For a mostly blocked pool use the task's ready index. Reserved and
+    // running threads are absent from that index, so require an exact count.
+    const bool sparse = runnable && runnable <= 8 && runnable < candidates;
+    if (sparse)
+        scheduler.queued_threads_by_age(pid(), queued_threads_);
+    const bool indexed = sparse && queued_threads_.size() == runnable;
+    if (indexed) {
+        for (const auto thread : queued_threads_) {
+            const auto worker = pthread_runtime_.worker(thread.thread);
+            if (worker && !worker->idle)
+                ++active.classes[worker->thread_class];
         }
     }
-    auto worker = pthread_runtime_.idle_worker();
+    bool eligible = overcommit_requests_ != 0;
+    for (std::uint32_t priority = 0; priority < priority_count; ++priority) {
+        const auto& bucket = dispatch_classes_[priority];
+        if (!bucket.constrained_requests)
+            continue;
+        // Admission only compares against target concurrency. Stop once the
+        // class is saturated, regardless of the number of overcommit workers.
+        const auto target = pthread_runtime_.target_concurrency(priority);
+        auto& count = active.classes[priority];
+        if (runnable && !indexed && bucket.workers.size() >= target) {
+            for (const auto slot : bucket.workers) {
+                const auto* info = scheduler.find_info({ pid(), slot });
+                if (info && (info->state == XnuThreadState::Running ||
+                                info->state == XnuThreadState::Runnable) &&
+                    ++count >= target)
+                    break;
+            }
+        }
+        eligible |= count < target;
+    }
+    // take_workitem also maintains the process-info limit flags.
+    if (!eligible && !pthread_runtime_.workqueue_limit_flags())
+        return std::nullopt;
+    std::optional<DarwinWorkqueueWorker> worker;
+    const auto workers = pthread_runtime_.workqueue_worker_count();
+    if (assigned != workers) {
+        // For a sole idle worker the expiry list gives the exact slot.
+        // Preserve the runtime's selection order when several are parked.
+        if (assigned + 1 == workers && workqueue_idle_threads_.size() == 1)
+            worker = pthread_runtime_.worker(workqueue_idle_threads_.front().slot);
+        if (!worker || !worker->idle)
+            worker = pthread_runtime_.idle_worker();
+    }
     const bool reuse = worker.has_value();
     if (!reuse && next_thread_slot_ == 0)
         return std::nullopt;
-    ++wait_summary_revision_;
     const auto item = pthread_runtime_.take_workitem(active, std::nullopt, !reuse);
     if (!item)
         return std::nullopt;
@@ -213,6 +288,14 @@ std::optional<Arm64ThreadStart> Arm64DarwinKernel::take_workqueue_start(
     Arm64ThreadStart start { .slot = slot, .state = { }, .reuse = reuse };
     if (!reuse || worker->thread_class != item->thread_class)
         start.workqueue_importance = workqueue_importance[item->thread_class];
+    ++wait_summary_revision_;
+    auto& bucket = dispatch_classes_[item->thread_class];
+    // Both newly allocated and idle slots are absent from the active list.
+    bucket.workers.push_back(slot);
+    if (item->overcommit)
+        --overcommit_requests_;
+    else
+        --bucket.constrained_requests;
     pthread_runtime_.mark_worker_running(
         slot, item->priority, item->overcommit, item->thread_class);
     start.state.pc = pthread_runtime_.registration()->workqueue_thread_start;
@@ -224,7 +307,7 @@ std::optional<Arm64ThreadStart> Arm64DarwinKernel::take_workqueue_start(
     start.state.x[4] = dispatch_spi | item->priority |
                        (item->overcommit ? overcommit : 0U) |
                        (reuse ? thread_reuse : 0U);
-    if (!reuse) {
+    if (!reuse && output_.verbose()) {
         output_.line("[pthread] arm64 workqueue create pid=" +
             std::to_string(pid()) + " slot=" + std::to_string(slot));
     }

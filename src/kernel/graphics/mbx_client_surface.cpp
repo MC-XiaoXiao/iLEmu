@@ -31,7 +31,7 @@ std::uint32_t Mbx2dHle::allocate_client_surface(
     const auto handle = next_surface_++;
     surfaces_.emplace(handle, Surface { handle, 0, false, false,
                                   SurfaceStore::Backing { 0, base,
-                                      allocation_size, width, 0, 0, 0, { } },
+                                      allocation_size, width, 0, 0, 0, { }, { } },
                                   { }, true });
     return handle;
 }
