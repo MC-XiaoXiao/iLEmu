@@ -385,23 +385,32 @@ DarwinPsynchRuntime::WakeOutcome DarwinPsynchRuntime::signal_condition_locked(
         generation_mask;
     const auto signal_sequence =
         (unlock_generation + generation_increment) & generation_mask;
-    auto waiter = std::find_if(queue.waiters.begin(), queue.waiters.end(),
-        [&](const auto& candidate) {
-            return candidate.kind == DarwinPsynchWaitKind::Condition &&
-                   (!target || candidate.thread == *target) &&
-                   sequence_not_after(candidate.sequence, upper_sequence) &&
-                   sequence_not_after(signal_sequence, candidate.sequence);
-        });
-    if (waiter == queue.waiters.end() && target) {
-        // Darwin converts a failed directed signal into a bounded broadcast to
-        // avoid starving a waiter whose thread port raced its queue insertion.
-        waiter = std::find_if(queue.waiters.begin(), queue.waiters.end(),
-            [&](const auto& candidate) {
-                return candidate.kind == DarwinPsynchWaitKind::Condition &&
-                       sequence_not_after(
-                           candidate.sequence, upper_sequence);
-            });
+    // L tickets are reserved in user space. Kernel arrival order can differ
+    // from ticket order, so prefer the earliest match starting at U + INC.
+    auto waiter = queue.waiters.end();
+    bool older_waiter = false;
+    bool any_eligible = false;
+    for (auto it = queue.waiters.begin(); it != queue.waiters.end(); ++it) {
+        if (it->kind != DarwinPsynchWaitKind::Condition ||
+            !sequence_not_after(it->sequence, upper_sequence))
+            continue;
+        any_eligible = true;
+        if (target && it->thread != *target)
+            continue;
+        if (!sequence_not_after(signal_sequence, it->sequence)) {
+            older_waiter = true;
+            continue;
+        }
+        if (waiter == queue.waiters.end() ||
+            sequence_not_after(it->sequence, waiter->sequence))
+            waiter = it;
+        if (it->sequence == signal_sequence || target)
+            break;
     }
+    // XNU psynch_cvsignal converts an older match or a missed directed
+    // signal with eligible waiters to a broadcast through L.
+    if (waiter == queue.waiters.end() && (older_waiter || (target && any_eligible)))
+        return broadcast_condition_locked(process_id, object, lock_and_signal_generation, flags);
     if (waiter != queue.waiters.end()) {
         complete_wait_locked(*waiter, 0, outcome.woken_threads);
         queue.waiters.erase(waiter);
@@ -464,6 +473,11 @@ DarwinPsynchRuntime::WakeOutcome DarwinPsynchRuntime::broadcast_condition_locked
         generation_mask;
     const auto outstanding =
         ((upper_sequence - signaled_sequence) & generation_mask) >> 8U;
+    // The broadcast covers earlier preposts in this range as well.
+    std::erase_if(queue.preposts, [&](const auto& prepost) {
+        return prepost.kind == DarwinPsynchWaitKind::Condition &&
+               sequence_not_after(prepost.sequence, upper_sequence);
+    });
     if (outstanding > outcome.woken_threads.size()) {
         queue.preposts.push_back(Prepost { upper_sequence,
             outstanding -

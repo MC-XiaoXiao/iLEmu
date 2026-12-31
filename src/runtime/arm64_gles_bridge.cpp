@@ -382,7 +382,10 @@ void Arm64GlesBridge::issue(AddressSpace64& memory, Arm64State& state,
 
 void Arm64GlesBridge::flush_shared_publications() const
 {
-    if (host_) {
+    // Installing gateways (including on fork) creates no contexts. Every
+    // lazy batch has a producer context, and Destroy publishes before erase.
+    // Avoid draining other processes' batches on an unused bridge's exit.
+    if (host_ && (!host_->contexts_.empty() || host_->pending_swap_)) {
         host_->finish_swap_on_teardown();
         static_cast<void>(Arm64HostGles::drain_lazy_shared());
     }

@@ -69,7 +69,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_information(
         if (output_size > path_info_max_size)
             return ReturnValue::failure(error::value_too_large);
 
-        std::string executable_path;
+        std::array<char, path_info_max_size> path;
+        std::size_t length;
         {
             const std::lock_guard lock { shared_state_->mach_mutex };
             const auto target = shared_state_->processes.find(pid);
@@ -80,13 +81,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_information(
                     process_->pid, { .operation = "process-info-pidinfo",
                         .signal_self = pid == process_->pid }))
                 return ReturnValue::failure(denied);
-            executable_path = target->second.executable_path;
+            const auto& executable = target->second.executable_path;
+            if (executable.size() >= output_size)
+                return ReturnValue::failure(error::no_space_on_device);
+            length = executable.size() + 1;
+            std::copy_n(executable.c_str(), length, path.begin());
         }
-        if (executable_path.size() >= output_size)
-            return ReturnValue::failure(error::no_space_on_device);
         // The syscall copies the terminated path. libproc computes its length.
-        const auto bytes = std::as_bytes(
-            std::span { executable_path.c_str(), executable_path.size() + 1 });
+        const auto bytes = std::as_bytes(std::span { path }.first(length));
         return memory_.copy_to_user(output_address, bytes)
             ? ReturnValue { } : ReturnValue::failure(error::bad_address);
     }
@@ -176,17 +178,26 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_workqueue_information(
         if (entry == shared_state_->arm64_workqueues.end() || !entry->second->workqueue_open())
             return ReturnValue::failure(error::no_such_process);
         const auto& queue = *entry->second;
-        const auto scheduled = queue.active_worker_processors();
         const auto is_running = [&](std::uint32_t slot) {
-            const auto thread = scheduler_ ? scheduler_->info({ target_pid, slot }) : std::nullopt;
+            const auto* thread = scheduler_ ? scheduler_->find_info({ target_pid, slot }) : nullptr;
             return thread && (thread->state == XnuThreadState::Runnable ||
                 thread->state == XnuThreadState::Running);
         };
-        const auto running = static_cast<std::uint32_t>(
-            std::ranges::count_if(scheduled, is_running));
+        std::size_t scheduled = 0;
+        std::size_t running = 0;
+        const auto count = [&](const auto& slots) {
+            scheduled += slots.size();
+            running += static_cast<std::size_t>(std::ranges::count_if(slots, is_running));
+        };
+        if (&queue == &pthread_runtime_) {
+            for (const auto& bucket : dispatch_classes_)
+                count(bucket.workers);
+        } else {
+            count(queue.active_worker_processors());
+        }
         words = { static_cast<std::uint32_t>(queue.workqueue_worker_count()),
-            running,
-            static_cast<std::uint32_t>(scheduled.size() - running),
+            static_cast<std::uint32_t>(running),
+            static_cast<std::uint32_t>(scheduled - running),
             queue.workqueue_limit_flags() };
     }
 

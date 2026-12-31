@@ -60,10 +60,11 @@ bool Arm64HostGles::sync_gles(AddressSpace64& memory, Arm64State& cpu,
             // in this GLES implementation. GLsync handles are independent.
             return reject(invalid_operation);
         }
-        if (!publish_context(context))
-            record_gpu_failure(context);
     }
     if (operation == Gl::Finish || operation == Gl::FinishObjectApple) {
+        // The completion captures the issuer ledger and finishes both GPU
+        // queues. A host wait before submitting it would serialize the FIFO.
+        // Leave unrelated IOSurface pixels under their CPU observation gates.
         wait_for_program(thread, context, [this, &context,
             ticket = std::shared_ptr<GlesWorkResult> { }]() mutable {
             if (!ticket)

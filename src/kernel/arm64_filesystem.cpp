@@ -89,16 +89,23 @@ namespace {
 
     // fstab describes available volumes. Only mounted entries are visible to
     // statfs and getfsstat64.
-    std::optional<KernelSharedState::MountEntry> mounted_volume_for_path(
-        KernelSharedState& state, std::string_view path)
+    const KernelSharedState::MountEntry* mounted_volume_locked(
+        const KernelSharedState& state, std::string_view path)
     {
-        const std::shared_lock lock { state.filesystem_mutex };
         const KernelSharedState::MountEntry* selected = nullptr;
         for (const auto& mount : state.mounts) {
             if (on_mount(path, mount.path) &&
                 (!selected || selected->path.size() < mount.path.size()))
                 selected = &mount;
         }
+        return selected;
+    }
+
+    std::optional<KernelSharedState::MountEntry> mounted_volume_for_path(
+        KernelSharedState& state, std::string_view path)
+    {
+        const std::shared_lock lock { state.filesystem_mutex };
+        const auto* selected = mounted_volume_locked(state, path);
         return selected ? std::optional { *selected } : std::nullopt;
     }
 
@@ -190,8 +197,22 @@ namespace {
 std::uint32_t Arm64DarwinKernel::mounted_device_for_path(
     const std::filesystem::path& host) const
 {
-    const auto mount =
-        mounted_volume_for_path(*shared_state_, guest_path_for(rootfs_, host));
+    // stat/fstat already resolved the vnode. Borrow its ordinary absolute
+    // suffix only for mount selection, never for resolution or access checks.
+    const std::string_view root = rootfs_.native();
+    const std::string_view text = host.native();
+    std::string normalized;
+    std::string_view guest;
+    if (rootfs_.is_absolute() && !root.ends_with('/') && text.starts_with(root) &&
+        text.size() > root.size() && text[root.size()] == '/' &&
+        text.find("/.", root.size()) == text.npos && text.find("//", root.size()) == text.npos) {
+        guest = text.substr(root.size());
+    } else {
+        normalized = guest_path_for(rootfs_, host);
+        guest = normalized;
+    }
+    const std::shared_lock lock { shared_state_->filesystem_mutex };
+    const auto* mount = mounted_volume_locked(*shared_state_, guest);
     const auto partition =
         mount ? bsd::hfs_disk::partition(mount->source) : std::nullopt;
     return partition ? partition->device() : hfs::filesystem_identifier;
@@ -292,12 +313,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getattrlist(
     const auto host = resolve_guest_path(*path, follow);
     if (host.empty())
         return ReturnValue::failure(permission_denied);
+    // Seatbelt also consumes the guest mode, even for a name-only query.
+    // Keep the packing bitmap unchanged while omitting unrelated xattrs,
+    // parent lookups and resource fork probes.
+    auto fields = request;
+    fields.common |= hfs::attribute::common_access_mask;
     auto metadata = hfs_metadata_.query(host, follow,
-        (request.directory & hfs::attribute::directory_entry_count) != 0);
+        (request.directory & hfs::attribute::directory_entry_count) != 0,
+        -1, hfs::MetadataQueryFields::All, &fields);
     if (!metadata)
         return ReturnValue::failure(no_entry);
 
-    const auto guest = guest_path_for(rootfs_, host);
+    const auto guest = request.volume || (request.common & hfs::attribute::common_full_path)
+        ? guest_path_for(rootfs_, host) : std::string {};
     const auto label = seatbelt_label();
     const auto mount = request.volume != 0
                            ? mounted_volume_for_path(*shared_state_, guest)
@@ -429,8 +457,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getdirentries64(
         return ReturnValue::failure(host_error());
     if (!S_ISDIR(status.st_mode))
         return ReturnValue::failure(invalid_argument);
-    {
-        const auto label = seatbelt_label();
+    if (const auto label = seatbelt_label()) {
         const std::shared_lock lock { shared_state_->filesystem_mutex };
         if (const auto denied = check_seatbelt_fd_locked(
                 label, "file-read-data", file->second))
@@ -455,12 +482,22 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getdirentries64(
         ::close(enumeration_fd);
         return ReturnValue::failure(error);
     }
-    ::seekdir(directory.get(), static_cast<long>(initial));
+    if (initial != 0)
+        ::seekdir(directory.get(), static_cast<long>(initial));
 
     const auto capacity = std::min(args[2], maximum_directory_buffer);
-    std::vector<std::byte> result;
+    // Reuse storage for ordinary reads, without retaining a guest-sized
+    // allocation after a large directory request.
+    thread_local std::vector<std::byte> scratch;
+    std::vector<std::byte> large;
+    auto& result = capacity <= 64U * 1024U ? scratch : large;
+    result.clear();
     auto position = initial;
     const auto& path = file->second.path;
+    const bool at_root = path == rootfs_;
+    // Reuse the parsed directory prefix for siblings. Dot entries refer to
+    // the directory itself or its guest parent, including at the root.
+    std::filesystem::path child, parent;
     while (result.size() < capacity) {
         errno = 0;
         const auto* entry = ::readdir(directory.get());
@@ -474,14 +511,21 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getdirentries64(
             return ReturnValue::failure(host_error());
 
         const std::string_view name(entry->d_name);
-        auto entry_path = path / name;
-        if (name == ".")
-            entry_path = path;
-        else if (name == "..")
-            entry_path = path == rootfs_ ? path : path.parent_path();
-        const bool hidden_hfs_record =
-            path == rootfs_ && (name == "[HFS+ Private Data]" ||
-                                   name == ".HFS+ Private Directory Data\r");
+        const auto& entry_path = [&]() -> const std::filesystem::path& {
+            if (name == "." || (name == ".." && at_root))
+                return path;
+            if (name == "..") {
+                parent = path.parent_path();
+                return parent;
+            }
+            if (child.empty())
+                child = path / name;
+            else
+                child.replace_filename(name);
+            return child;
+        }();
+        const bool hidden_hfs_record = at_root &&
+            (name == "[HFS+ Private Data]" || name == ".HFS+ Private Directory Data\r");
         if (hidden_hfs_record ||
             hfs::MetadataProvider::is_resource_sidecar(entry_path)) {
             position = next_position;
@@ -493,6 +537,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getdirentries64(
             position = next_position;
             continue;
         }
+        if (result.capacity() == 0)
+            result.reserve(std::min<std::uint64_t>(capacity, 8192));
         if (!hfs::append_directory_entry64(result, capacity, name,
                 metadata->catalog_id, static_cast<std::uint64_t>(next_position),
                 directory_entry_type(*entry, metadata->type))) {
@@ -537,7 +583,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
         for (std::size_t index = 0; index < count; ++index) {
             if (label) {
                 const auto host = rootfs_ / std::filesystem::path(mounts[index].path).relative_path();
-                const auto metadata = guest_vnode_metadata_locked(host, true);
+                const auto metadata = guest_vnode_metadata_locked(
+                    host, true, -1, hfs::MetadataQueryFields::Stat);
                 if (const auto denied = check_seatbelt_vnode(label, "file-read-metadata", host,
                         metadata ? std::optional { metadata->mode } : std::nullopt))
                     return ReturnValue::failure(denied);
@@ -549,7 +596,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
         return { .first = count };
     }
 
-    std::string guest;
+    std::string resolved;
+    std::string_view guest;
     if (number == 345) { // statfs64
         const auto path = memory_.read_c_string(args[0], pathname_size);
         if (!path)
@@ -559,7 +607,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
         const auto host = resolve_guest_path(*path);
         if (host.empty())
             return ReturnValue::failure(permission_denied);
-        guest = guest_path_for(rootfs_, host);
+        resolved = guest_path_for(rootfs_, host);
+        guest = resolved;
         struct stat status { };
         const auto disk = bsd::hfs_disk::partition(guest);
         if (!disk &&
@@ -567,7 +616,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
             return ReturnValue::failure(host_error());
         if (label) {
             const std::shared_lock lock { shared_state_->filesystem_mutex };
-            const auto metadata = disk ? std::nullopt : guest_vnode_metadata_locked(host, true);
+            const auto metadata = disk ? std::nullopt : guest_vnode_metadata_locked(
+                host, true, -1, hfs::MetadataQueryFields::Stat);
             const auto mode = disk ? bsd::hfs_disk::node_mode
                 : metadata ? metadata->mode : status.st_mode;
             if (const auto denied = check_seatbelt_vnode(label, "file-read-metadata", host, mode))
@@ -591,13 +641,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
         }
     }
 
-    const auto mount = mounted_volume_for_path(*shared_state_, guest);
-    if (!mount)
-        return ReturnValue::failure(no_entry);
-    const auto bytes = [&] {
+    std::array<std::byte, statfs64_size> bytes;
+    {
         const std::shared_lock lock { shared_state_->filesystem_mutex };
-        return mounted_statfs64(hfs_volumes_, *mount);
-    }();
+        const auto* mount = mounted_volume_locked(*shared_state_, guest);
+        if (!mount)
+            return ReturnValue::failure(no_entry);
+        bytes = mounted_statfs64(hfs_volumes_, *mount);
+    }
     if (!memory_.copy_to_user(args[1], bytes))
         return ReturnValue::failure(bad_address);
     return { };

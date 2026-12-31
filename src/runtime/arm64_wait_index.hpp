@@ -6,7 +6,7 @@
 
 #include <bit>
 #include <cstdint>
-#include <type_traits>
+#include <optional>
 #include <unordered_map>
 #include <array>
 #include <algorithm>
@@ -20,7 +20,7 @@ struct Arm64WaitIndex {
     DeadlineQueue<std::uint32_t, std::uint64_t> deadlines;
     struct Subscription {
         Arm64WaitSources interests;
-        std::size_t wake_index {};
+        std::size_t wake_index {}, port_position {};
     };
     std::unordered_map<std::uint32_t, Subscription> sources;
     std::unordered_map<std::uint32_t, std::uint64_t> last_deadline;
@@ -32,8 +32,9 @@ struct Arm64WaitIndex {
     std::vector<std::uint32_t> host_pids_, io_pids_, notes_pids_, vnode_pids_, mach_send_pids_, mach_port_pids_;
     std::array<std::vector<std::uint32_t>,
         Arm64WaitSources::Generation::bucket_count> mach_bucket_pids_;
-    std::vector<Wake> wake_scratch_;
-    std::unordered_map<std::uint32_t, std::size_t> port_positions_;
+    // PID allocation starts at one. The common case needs no hash lookup
+    // while merging queue, deadline, registration and direct wake reasons.
+    std::array<std::size_t, 256> small_wake_indices_ {};
     // A source installed after a snapshot cannot use that snapshot as
     // evidence of emptiness. Check it once even if generations stay still.
     std::vector<std::uint32_t> registered;
@@ -43,59 +44,65 @@ struct Arm64WaitIndex {
     };
     Snapshot observed {};
 
-    template<class Task>
-    static void append(std::vector<Task>& tasks, std::uint32_t pid, Arm64WakeMask mask)
+    // The Mach journal is atomic and detects racing overwrites. Only
+    // notification stamps and the targeted wake list require mach_mutex.
+    template<class Shared>
+    bool changed(const Shared& shared, bool broad = true) const
     {
-        if constexpr (std::is_same_v<Task, Wake>)
-            tasks.push_back({ pid, mask });
-        else
-            tasks.push_back(pid);
+        return ((!mach_send_pids_.empty() || !mach_port_pids_.empty()) &&
+                   shared.mach_queue_generation_snapshot() != observed.mach) ||
+            (broad && !io_pids_.empty() && shared.guest_io_event_generation_snapshot() != observed.io) ||
+            (broad && !vnode_pids_.empty() &&
+                shared.guest_file_generation_registry->mutation_generation() != observed.files);
     }
 
-    template<class Task>
-    void collect_registered(std::vector<Task>& tasks)
+    void add(std::vector<Wake>& tasks, std::uint32_t pid, Arm64WakeMask mask)
     {
-        for (const auto task : registered)
-            if (sources.contains(task))
-                append(tasks, task, Arm64WakeMask::All);
+        // A saved index is only valid if this PID occupies it in this batch.
+        // Direct and deadline-only targets need not have a subscription.
+        std::size_t* index = nullptr;
+        if (pid < small_wake_indices_.size())
+            index = &small_wake_indices_[pid];
+        else if (const auto it = sources.find(pid); it != sources.end())
+            index = &it->second.wake_index;
+        if (index) {
+            if (*index < tasks.size() && tasks[*index].pid == pid) {
+                tasks[*index].mask = tasks[*index].mask | mask;
+                return;
+            }
+            *index = tasks.size();
+        }
+        tasks.push_back({ pid, mask });
+    }
+
+    void collect_registered(std::vector<Wake>& tasks)
+    {
+        // update() removes retired subscriptions from registered.
+        for (const auto pid : registered)
+            add(tasks, pid, Arm64WakeMask::All);
         registered.clear();
     }
 
     // Build the batch before servicing any of its entries. A callback can
     // remove or replace any source, or publish new work for an earlier task.
-    template<class Task>
     void collect(Snapshot now, const Arm64WaitSources::Generation& queues,
-        bool probe_host, std::vector<Task>& tasks)
+        bool probe_host, std::vector<Wake>& tasks)
     {
-        if (registered.empty() && observed == now && !(probe_host && host_count))
+        if (!registered.empty())
+            collect_registered(tasks);
+        if (observed == now && !(probe_host && host_count))
             return;
-        wake_scratch_.clear();
-        auto add = [&](std::uint32_t pid, Arm64WakeMask mask) {
-            // An index from a previous batch is valid only if the same PID
-            // already occupies that slot in this batch.
-            auto& index = sources.at(pid).wake_index;
-            if (index < wake_scratch_.size() && wake_scratch_[index].pid == pid) {
-                auto& wake = wake_scratch_[index];
-                wake.mask = wake.mask | mask;
-                return;
-            }
-            index = wake_scratch_.size();
-            wake_scratch_.push_back({ pid, mask });
-        };
-        for (const auto pid : registered)
-            if (sources.contains(pid))
-                add(pid, Arm64WakeMask::All);
-        registered.clear();
         auto add_all = [&](const auto& pids, Arm64WakeMask mask) {
             for (const auto pid : pids)
-                add(pid, mask);
+                add(tasks, pid, mask);
         };
         if (probe_host) add_all(host_pids_, Arm64WakeMask::Host);
         if (observed.io != now.io) add_all(io_pids_, Arm64WakeMask::Io);
         if (observed.notes != now.notes) add_all(notes_pids_, Arm64WakeMask::Notes);
         if (observed.files != now.files) add_all(vnode_pids_, Arm64WakeMask::Files);
-        if (observed.mach != now.mach) {
+        if (observed.mach != now.mach && !mach_send_pids_.empty())
             add_all(mach_send_pids_, Arm64WakeMask::Mach);
+        if (observed.mach != now.mach && !mach_port_pids_.empty()) {
             std::array<std::uint16_t, 256> buckets;
             std::size_t count = 0;
             if (queues.collect_changed_buckets_since(observed.mach, buckets, count)) {
@@ -103,16 +110,15 @@ struct Arm64WaitIndex {
                     add_all(mach_bucket_pids_[buckets[i]], Arm64WakeMask::Mach);
             } else if (now.mach > observed.mach && now.mach - observed.mach > buckets.size() &&
                 queues.snapshot() == now.mach && !queues.topology_changed_since(observed.mach)) {
-                // The short journal wrapped, but the IPC lock still pins the
-                // latest stamp of every bucket, including overwritten events.
+                // Even after wrap, each bucket retains its latest stamp.
+                // Racing publications can only add work to this snapshot.
                 for (const auto pid : mach_port_pids_)
                     if (queues.latest(sources.at(pid).interests.ports) > observed.mach)
-                        add(pid, Arm64WakeMask::Mach);
+                        add(tasks, pid, Arm64WakeMask::Mach);
             } else {
                 add_all(mach_port_pids_, Arm64WakeMask::Mach);
             }
         }
-        for (const auto& wake : wake_scratch_) append(tasks, wake.pid, wake.mask);
         observed = now;
     }
 
@@ -147,15 +153,16 @@ struct Arm64WaitIndex {
                     change(mach_bucket_pids_[bucket], old.ports.test(bucket), current.ports.test(bucket));
                 }
             }
+            auto position = found == sources.end() ? 0U : found->second.port_position;
             if (old.ports.none() != current.ports.none()) {
                 if (current.ports.none()) {
-                    const auto pos = port_positions_.at(pid);
-                    mach_port_pids_[pos] = mach_port_pids_.back();
-                    port_positions_.at(mach_port_pids_[pos]) = pos;
+                    if (position + 1 != mach_port_pids_.size()) {
+                        mach_port_pids_[position] = mach_port_pids_.back();
+                        sources.at(mach_port_pids_[position]).port_position = position;
+                    }
                     mach_port_pids_.pop_back();
-                    port_positions_.erase(pid);
                 } else {
-                    port_positions_.emplace(pid, mach_port_pids_.size());
+                    position = mach_port_pids_.size();
                     mach_port_pids_.push_back(pid);
                 }
             }
@@ -163,9 +170,12 @@ struct Arm64WaitIndex {
                 if ((origin == Update::Guest || !current.is_subset_of(old)) &&
                     std::find(registered.begin(), registered.end(), pid) == registered.end())
                     registered.push_back(pid);
-                sources.insert_or_assign(pid, Subscription { current });
-                if (wake_scratch_.capacity() < sources.size())
-                    wake_scratch_.reserve(2 * sources.size());
+                if (found == sources.end())
+                    sources.emplace(pid, Subscription { current, 0, position });
+                else {
+                    found->second.interests = current;
+                    found->second.port_position = position;
+                }
             } else {
                 sources.erase(found);
                 std::erase(registered, pid);

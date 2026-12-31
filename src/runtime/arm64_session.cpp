@@ -4,6 +4,7 @@
 
 #include "arm64_session.hpp"
 
+#include "arm64_async_lanes.hpp"
 #include "arm64_execution_round.hpp"
 #include "arm64_wait_index.hpp"
 #include "arm64_gles_bridge.hpp"
@@ -55,7 +56,9 @@
 #include "storage/lockdown_hle64.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -66,6 +69,7 @@
 #include <new>
 #include <optional>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -100,7 +104,7 @@ namespace {
         return device;
     }
 
-    constexpr auto slice_local_window = std::chrono::microseconds { 200 };
+    constexpr auto slice_local_window = std::chrono::microseconds { 400 };
     constexpr auto control_interval = std::chrono::microseconds { 900 };
     constexpr auto busy_input_interval = std::chrono::microseconds { 3'000 };
     constexpr auto host_poll_interval = std::chrono::milliseconds { 1 };
@@ -231,17 +235,29 @@ namespace {
         Arm64Process(XnuScheduler& scheduler, std::uint32_t pid,
             std::unique_ptr<AddressSpace64> address_space,
             const Arm64State& state, std::uint32_t execution_frequency,
-            const std::shared_ptr<SharedA64CodeCache>& cache)
+            Arm64AsyncLanes::Placement placement)
             : memory { std::move(address_space) }
-            , cpu { *memory, counter_frequency, execution_frequency, cache }
+            , cpu { *memory, counter_frequency, execution_frequency, std::move(placement.cache) }
             , threads { scheduler, pid, state }
+            , fork_family { pid }
+            , ui_image { placement.ui }
         {
         }
 
         std::unique_ptr<AddressSpace64> memory;
         Cpu64 cpu;
         Arm64ThreadContexts threads;
+        // Keep vfork facades and fork COW siblings in separate batches
+        // until exec has installed an independent image.
+        std::uint32_t fork_family;
+        bool ui_image;
+        bool interactive_ui {};
+        bool boosted {};
+        std::int32_t base_priority { xnu::scheduler::default_base_priority };
+        std::int32_t applied_priority { xnu::scheduler::default_base_priority };
+        std::optional<std::size_t> last_processor;
         Arm64GlesBridge gles;
+        std::optional<std::uint32_t> last_gles_thread;
         std::uint64_t observed_wait_revision {};
         std::unique_ptr<UserlandHleRegistry64> public_api;
         std::set<std::pair<PublicStateReadSource, std::string_view>>
@@ -253,8 +269,7 @@ namespace {
     };
 
     struct Arm64RunProgress {
-        Arm64Process* active { };
-        std::size_t processor { };
+        std::span<const XnuScheduledSlice> pending_commits {};
         std::uint64_t ticks { };
         std::optional<XnuThreadId> preferred { };
         std::optional<Arm64ShutdownRequest> shutdown { };
@@ -298,8 +313,15 @@ namespace {
         void run();
 
     private:
-        std::chrono::steady_clock::time_point execute_slice(const XnuScheduledSlice& slice,
-            std::uint64_t origin, Arm64RunProgress& progress, std::chrono::steady_clock::time_point round_start);
+        std::uint64_t prepare_slice(const XnuScheduledSlice& slice, const Arm64RunProgress& progress);
+        Arm64SliceRun execute_slice(const XnuScheduledSlice& slice, std::uint64_t quantum,
+            std::uint64_t origin, const Arm64RunProgress& progress,
+            std::chrono::steady_clock::time_point round_start, Cpu64::Execution execution,
+            std::optional<std::chrono::steady_clock::time_point> local_deadline = std::nullopt);
+        void execute_parallel(std::span<const XnuScheduledSlice> slices, std::uint64_t origin,
+            Arm64RunProgress& progress, std::chrono::steady_clock::time_point round_start);
+        void commit_slice(const XnuScheduledSlice& slice, std::uint64_t slice_started_at,
+            Arm64RunProgress& progress, const Arm64SliceRun& run);
         void fork(Arm64Process& parent, XnuThreadId caller, Arm64ForkKind kind);
         void release_vfork_caller(Arm64Process& child);
         void retire_exited_process(std::uint32_t pid, Arm64Process& process);
@@ -326,6 +348,12 @@ namespace {
         std::size_t resident_guest_pages() const;
         void update_vm_pressure_locked(std::uint64_t now);
         void configure_kernel(Arm64Process& process);
+        void install_task_policy(Arm64Process& process, std::uint32_t slot);
+        void sync_task_policy(Arm64Process& process);
+        void sync_dirty_policies();
+        void apply_legacy_background(Arm64Process& process, std::uint32_t slot);
+        std::chrono::steady_clock::time_point continuation_limit(
+            std::chrono::steady_clock::time_point round_start) const;
         void install_gles(Arm64Process& process, std::uint32_t slide);
         void install_public_api(Arm64Process& process, std::uint32_t slide);
         void register_host_io_wake();
@@ -352,7 +380,9 @@ namespace {
         bool use_host_gles_ { };
         const std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
         std::optional<Arm64PerfWindow> perf_;
-        std::uint64_t perf_shared_clears_ {};
+        SharedA64CodeCache::Stats perf_shared_start_ {};
+        std::chrono::steady_clock::duration perf_join_start_ {};
+        std::uint64_t perf_ui_slices_ {}, perf_boosted_slices_ {};
         std::optional<DisplayFrame> pending_frame_;
         DisplayPresenter* display_presenter_;
         std::unique_ptr<FrameFilePresenter> frame_file_presenter_;
@@ -366,9 +396,14 @@ namespace {
             execution_frequency_ / xnu::scheduler::scheduler_ticks_per_second,
             device_.processor.topology.logical_cpu_count, execution_frequency_,
             arm64_minimum_user_base_priority };
-        std::shared_ptr<SharedA64CodeCache> code_cache_ = std::make_shared<SharedA64CodeCache>();
+        Arm64AsyncLanes lanes_ { options_.ticks ? 1 : scheduler_.processor_count() };
+        std::vector<std::uint32_t> processor_owners_ =
+            std::vector<std::uint32_t>(scheduler_.processor_count());
         std::map<std::uint32_t, std::unique_ptr<Arm64Process>> processes_;
         std::array<Arm64Process*, 256> small_pids_ {};
+        std::shared_ptr<std::atomic_bool> policy_dirty_ { std::make_shared<std::atomic_bool>(false) };
+        std::shared_ptr<std::atomic_bool> boost_dirty_ { std::make_shared<std::atomic_bool>(false) };
+        std::vector<Arm64Process*> importance_receivers_;
         Arm64Process* lookup_process(std::uint32_t pid) const
         {
             if (pid < small_pids_.size())
@@ -378,6 +413,7 @@ namespace {
         }
         void erase_process(std::uint32_t pid)
         {
+            std::erase(importance_receivers_, lookup_process(pid));
             if (pid < small_pids_.size())
                 small_pids_[pid] = nullptr;
             processes_.erase(pid);
@@ -396,9 +432,16 @@ namespace {
         Arm64WaitIndex waits_;
         std::vector<Arm64ThreadWake> wake_buffer_;
         std::chrono::steady_clock::time_point next_wait_refresh_ {};
+        std::uint64_t next_guest_refresh_ {};
+        std::uint64_t next_guest_probe_ {};
+        std::uint64_t next_guest_device_ {};
+        std::uint64_t ambient_schedule_ {};
+        std::chrono::steady_clock::time_point next_broad_probe_ {};
         std::chrono::steady_clock::time_point next_input_ {};
         std::chrono::steady_clock::time_point next_control_ {};
         std::chrono::steady_clock::time_point next_device_ {};
+        std::chrono::steady_clock::time_point next_fair_check_ {};
+        std::chrono::steady_clock::time_point frame_active_until_ {};
         std::uint64_t observed_gles_completion_ { };
         // Retain a task until its ticket completes, even if its thread exits.
         std::vector<std::uint32_t> gles_waiting_tasks_;
@@ -442,7 +485,9 @@ namespace {
                 return pacer.allowed_device_monotonic_time();
             });
             next_wait_poll_.emplace();
-            pending_task_wakes_ = std::make_shared<PendingTaskWakes>();
+        }
+        pending_task_wakes_ = std::make_shared<PendingTaskWakes>();
+        {
             const std::lock_guard lock { shared_->mach_mutex };
             shared_->task_wait_handler = [targets = pending_task_wakes_](std::uint32_t task) {
                 targets->note(task);
@@ -471,9 +516,14 @@ namespace {
         initialize_arm64_commpage(*memory, device_);
         auto process = std::make_unique<Arm64Process>(
             scheduler_, initial_pid, std::move(memory), initial_state(mapped),
-            execution_frequency_, code_cache_);
+            execution_frequency_, lanes_.placement(options.binary));
         process->kernel = std::make_unique<Arm64DarwinKernel>(*process->memory,
             output, options.rootfs, shared_, ProcessContext { }, device_, nullptr, options_.network);
+        // The initial image has no posix_spawn attributes. It must be
+        // able to donate to the bootstrap services it launches.
+        process->kernel->execution_policy().set_spawn_policy(
+            process->ui_image ? DarwinProcessType::App : DarwinProcessType::StandardDaemon,
+            XnuQosTier::Unspecified, shared_->darwin_version);
         configure_kernel(*process);
         auto& record = shared_->processes.at(initial_pid);
         record.command =
@@ -495,16 +545,18 @@ namespace {
         }
 
         const auto cores = std::to_string(scheduler_.processor_count());
+        const auto execution = lanes_.size() == 1 ? std::string { " execution=serial" }
+            : " execution=parallel-cross-process lanes=" + std::to_string(lanes_.size());
         if (options.cores) {
             output_.line("[cpu] mode=stress/dev cores=" + cores +
                 " profile-cores=" +
                 std::to_string(options.device.processor.topology.logical_cpu_count) +
-                " execution=serial warning=\"--cores overrides the device topology\"");
+                execution + " warning=\"--cores overrides the device topology\"");
         } else {
             output_.line("[cpu] mode=faithful guest-cores=" + cores +
                 " physical-cores=" +
                 std::to_string(device_.processor.topology.physical_core_count) +
-                " execution=serial");
+                execution);
         }
         std::ostringstream startup;
         startup << "[boot] architecture=arm64 product="
@@ -599,8 +651,7 @@ namespace {
 
     bool Arm64Session::has_pending_task_wakes() const
     {
-        return pending_task_wakes_ &&
-            pending_task_wakes_->pending.load(std::memory_order_acquire);
+        return pending_task_wakes_->pending.load(std::memory_order_acquire);
     }
 
     bool Arm64Session::wake_threads(std::chrono::steady_clock::time_point now, bool coalesce,
@@ -629,29 +680,51 @@ namespace {
         }
         if (file_sync_.pending())
             wake_file_sync();
-        const bool periodic = !next_wait_poll_ || now >= *next_wait_poll_;
         const auto timestamp = realtime_pacer_
             ? VirtualClock::scale_ticks(device_now, nanoseconds_per_second, counter_frequency)
             : counter_ticks();
+        const bool periodic = next_wait_poll_ ? now >= *next_wait_poll_
+            : !coalesce || ((waits_.host_count || !gles_waiting_tasks_.empty()) && timestamp >= next_guest_probe_);
+        if (periodic && !realtime_pacer_)
+            next_guest_probe_ = timestamp + counter_frequency / 1000;
         const auto earliest = waits_.deadlines.next_deadline();
         const bool due = earliest && timestamp >= *earliest;
-        if (gles_waiting_tasks_.empty()) {
+        const bool deliver = !coalesce ||
+            (realtime_pacer_ ? now >= next_device_ : device_now >= next_guest_device_);
+        bool scan_all = realtime_pacer_ ? now >= next_wait_refresh_ : timestamp >= next_guest_refresh_;
+        if (gles_waiting_tasks_.empty())
             graphics_deadline_ = std::chrono::steady_clock::time_point::max();
-        } else {
-            const auto epoch = gles_completion_generation();
-            if (periodic || epoch != observed_gles_completion_ || now >= graphics_deadline_) {
-                graphics_deadline_ = std::chrono::steady_clock::time_point::max();
-                observed_gles_completion_ = epoch;
-                std::erase_if(gles_waiting_tasks_, [&](std::uint32_t pid) {
-                    auto* process = lookup_process(pid);
-                    return !process || !poll_host_graphics(pid, *process);
-                });
-            }
+        else if (next_wait_poll_)
+            *next_wait_poll_ = std::min(*next_wait_poll_, now + host_poll_interval);
+        const auto epoch = gles_waiting_tasks_.empty() ? observed_gles_completion_ : gles_completion_generation();
+        const bool graphics = !gles_waiting_tasks_.empty() &&
+            (periodic || epoch != observed_gles_completion_ || now >= graphics_deadline_);
+        // Preserve scheduler time and ledger charging even when no event
+        // source needs service. All samples outside mach_mutex are atomic.
+        // A burst of global file/IO mutations (e.g. dyld closes) would
+        // otherwise rescan every descriptor subscriber after every trap.
+        // Leave deferred stamps unacknowledged. Direct IPC, registrations,
+        // deadlines, and the final probe before idle always run immediately.
+        const bool broad = !coalesce || !realtime_pacer_ || now >= next_broad_probe_ ||
+            !scheduler_.runnable_count() || due || periodic || scan_all;
+        const bool changed = waits_.changed(*shared_, broad);
+        if (!deliver && !scan_all && !periodic && !graphics && !due && !preferred &&
+            !changed && waits_.registered.empty() && !has_pending_task_wakes() && !pending_frame_)
+            return false;
+        if (graphics) {
+            graphics_deadline_ = std::chrono::steady_clock::time_point::max();
+            observed_gles_completion_ = epoch;
+            std::erase_if(gles_waiting_tasks_, [&](std::uint32_t pid) {
+                auto* process = lookup_process(pid);
+                return !process || !poll_host_graphics(pid, *process);
+            });
         }
-        const bool deliver = !realtime_pacer_ || now >= next_device_ || !coalesce;
         // Publish socket events before the readiness snapshot, outside the IPC lock.
-        if (deliver)
+        if (deliver) {
             kernel_network::deliver_due_arm64_wifi_scan(*shared_, device_now);
+            if (!realtime_pacer_)
+                next_guest_device_ = kernel_network::next_arm64_wifi_scan_deadline(*shared_).value_or(UINT64_MAX);
+        }
         std::unique_lock lock { shared_->mach_mutex, std::defer_lock };
         if (deliver) {
             lock.lock();
@@ -668,79 +741,94 @@ namespace {
                     return process ? process->memory.get() : nullptr;
                 });
             update_vm_pressure_locked(scheduler_now);
-            if (realtime_pacer_) {
+            if (realtime_pacer_)
                 next_device_ = now + fallback_poll_interval;
-                const auto consider = [&](std::optional<std::uint64_t> deadline) {
-                    if (deadline)
-                        next_device_ = std::min(next_device_,
-                            realtime_pacer_->host_deadline_for(*deadline));
-                };
-                consider(shared_->mach_timer_deadlines.next_deadline());
-                consider(next_clock_alarm_deadline_locked(*shared_));
-                if (!shared_->iokit_display_vsync_deadlines.empty())
-                    consider(shared_->iokit_display_vsync_deadlines.begin()->first);
-                consider(kernel_iokit::display::next_arm64_swap_wait_deadline_locked(*shared_));
-                consider(shared_->ambient_light_input.next_deadline());
+            const auto consider = [&](std::optional<std::uint64_t> deadline) {
+                if (!deadline)
+                    return;
+                if (realtime_pacer_)
+                    next_device_ = std::min(next_device_, realtime_pacer_->host_deadline_for(*deadline));
+                else
+                    next_guest_device_ = std::min(next_guest_device_, *deadline);
+            };
+            consider(shared_->mach_timer_deadlines.next_deadline());
+            consider(next_clock_alarm_deadline_locked(*shared_));
+            if (!shared_->iokit_display_vsync_deadlines.empty())
+                consider(shared_->iokit_display_vsync_deadlines.begin()->first);
+            consider(kernel_iokit::display::next_arm64_swap_wait_deadline_locked(*shared_));
+            ambient_schedule_ = shared_->ambient_light_input.schedule_generation();
+            consider(shared_->ambient_light_input.next_deadline());
+            if (!realtime_pacer_) {
+                const auto pressure = VirtualClock::scale_ticks(vm_pressure_sample_at_,
+                    execution_frequency_, nanoseconds_per_second, true);
+                next_guest_device_ = std::min(next_guest_device_, pressure);
             }
         }
-        // Recovery must include direct-only and unindexed waits. A sweep of
-        // sources alone cannot repair a missing registration.
-        bool scan_all = !realtime_pacer_ || now >= next_wait_refresh_;
         ready_tasks_.clear();
         const bool targeted = has_pending_task_wakes();
-        const bool snapshot_due = realtime_pacer_ && (scan_all || periodic || deliver ||
-            shared_->mach_queue_generation_snapshot() != waits_.observed.mach);
-        if (targeted || snapshot_due) {
+        const bool snapshot_due = scan_all || periodic || deliver || graphics || changed;
+        if (targeted || (snapshot_due && !waits_.notes_pids_.empty())) {
             if (!lock.owns_lock())
                 lock.lock();
-            if (targeted) {
-                targeted_tasks_.clear();
-                scan_all |= pending_task_wakes_->take(targeted_tasks_);
-                if (!scan_all) {
-                    for (const auto pid : targeted_tasks_)
-                        ready_tasks_.push_back({ pid, Arm64WakeMask::All });
-                }
-            }
-            // A handoff and the queue mutation that caused it can use one
-            // lock acquisition. Snapshot before any task can publish again.
+        }
+        if (targeted) {
+            targeted_tasks_.clear();
+            scan_all |= pending_task_wakes_->take(targeted_tasks_);
+        }
+        const auto notes = lock.owns_lock() && shared_->kevent_notifications
+            ? shared_->kevent_notifications->generation() : waits_.observed.notes;
+        if (lock.owns_lock())
+            lock.unlock();
+        if (targeted && !scan_all) {
+            for (const auto pid : targeted_tasks_)
+                waits_.add(ready_tasks_, pid, Arm64WakeMask::All);
+        }
+        if (targeted || snapshot_due) {
             const Arm64WaitIndex::Snapshot snapshot {
-                shared_->guest_io_event_generation_snapshot(),
-                shared_->mach_queue_generation_snapshot(),
-                shared_->kevent_notifications ? shared_->kevent_notifications->generation() : 0,
-                shared_->guest_file_generation_registry->mutation_generation()
+                broad || scan_all ? shared_->guest_io_event_generation_snapshot() : waits_.observed.io,
+                shared_->mach_queue_generation_snapshot(), notes,
+                broad || scan_all ? shared_->guest_file_generation_registry->mutation_generation()
+                                  : waits_.observed.files
             };
             if (scan_all) {
                 waits_.observed = snapshot;
                 waits_.registered.clear();
-            } else if (snapshot_due || snapshot.mach != waits_.observed.mach) {
-                waits_.collect(snapshot, shared_->mach_queue_generation, periodic, ready_tasks_);
             } else {
-                waits_.collect_registered(ready_tasks_);
+                if (realtime_pacer_ &&
+                    ((snapshot.io != waits_.observed.io && waits_.io_pids_.size() > 1) ||
+                        (snapshot.files != waits_.observed.files && waits_.vnode_pids_.size() > 1))) {
+                    // During presentation, coalesce bursts of global stamps
+                    // for up to 200 us. Direct wakes, new waits, deadlines
+                    // and the last probe before idle still bypass this gate.
+                    next_broad_probe_ = now + std::chrono::microseconds { now < frame_active_until_ ? 200 : 100 };
+                }
+                waits_.collect(snapshot, shared_->mach_queue_generation, periodic, ready_tasks_);
             }
         } else if (!waits_.registered.empty()) {
-            // New guest waits need a first probe even between snapshots.
-            // Draining the session-owned list requires no IPC lock.
             waits_.collect_registered(ready_tasks_);
         }
-        if (lock.owns_lock())
-            lock.unlock();
+        present_frame();
         if (scan_all) {
+            // Recover direct-only waits as well. Deterministic sessions
+            // pace recovery by guest ticks, independent of host throughput.
             next_wait_refresh_ = now + std::chrono::milliseconds { 64 };
+            next_guest_refresh_ = timestamp + counter_frequency * 64ULL / 1000;
             for (auto& [pid, process] : processes_)
                 wake_process(pid, *process, timestamp, Arm64WakeMask::All);
         } else if (due || preferred || !ready_tasks_.empty()) {
             if (due) {
                 waits_.deadlines.for_each_due(timestamp, [&](auto pid) {
-                    ready_tasks_.push_back({ pid, Arm64WakeMask::Deadline });
+                    waits_.add(ready_tasks_, pid, Arm64WakeMask::Deadline);
                 });
             }
             if (preferred)
-                ready_tasks_.push_back({ preferred->process, Arm64WakeMask::All });
-            // Preserve PID order and fold all reasons before any callback.
+                waits_.add(ready_tasks_, preferred->process, Arm64WakeMask::All);
+            // Most direct handoffs have exactly one recipient.
             if (ready_tasks_.size() == 2) {
                 if (ready_tasks_[1].pid < ready_tasks_[0].pid)
                     std::swap(ready_tasks_[0], ready_tasks_[1]);
-            } else if (ready_tasks_.size() > 2) {
+            } else if (ready_tasks_.size() > 2 &&
+                !std::ranges::is_sorted(ready_tasks_, {}, &Arm64WaitIndex::Wake::pid)) {
                 std::ranges::sort(ready_tasks_, {}, &Arm64WaitIndex::Wake::pid);
             }
             for (std::size_t i = 0; i < ready_tasks_.size();) {
@@ -759,13 +847,16 @@ namespace {
             if (waits_.host_count || !gles_waiting_tasks_.empty())
                 *next_wait_poll_ = std::min(*next_wait_poll_, now + host_poll_interval);
         }
-        return scan_all || !ready_tasks_.empty() || deliver;
+        return scan_all || !ready_tasks_.empty() || deliver || graphics;
     }
 
     bool Arm64Session::poll_host_graphics(std::uint32_t pid, Arm64Process& process)
     {
         for (const auto slot : process.gles.complete_host_calls())
             static_cast<void>(scheduler_.make_runnable({ pid, slot }));
+        // Completion can publish the last frame before the guest sleeps.
+        // complete_host_calls has released all kernel and graphics locks.
+        present_frame();
         graphics_deadline_ = std::min(graphics_deadline_, process.gles.host_wait_deadline());
         return process.gles.has_pending_host_call() || process.gles.has_pipelined_work();
     }
@@ -788,9 +879,6 @@ namespace {
         std::uint64_t timestamp, Arm64WakeMask mask)
     {
         const Arm64PollSample sample { &Arm64PerfStats::waiter_collection };
-        if (!realtime_pacer_ && (process.gles.has_pending_host_call() || process.gles.has_pipelined_work()) &&
-            !poll_host_graphics(pid, process))
-            std::erase(gles_waiting_tasks_, pid);
         process.kernel->collect_ready_threads(timestamp, mask, wake_buffer_);
         for (const auto& wake : wake_buffer_) {
             const XnuThreadId thread { pid, wake.slot };
@@ -801,12 +889,20 @@ namespace {
             static_cast<void>(scheduler_.wake_thread(thread));
         }
         while (const auto start = process.kernel->take_workqueue_start(scheduler_)) {
-            if (start->reuse)
+            if (start->reuse) {
                 process.threads.restart(*start, process.cpu);
-            else
+                if (start->workqueue_importance &&
+                    process.kernel->execution_policy().type() == DarwinProcessType::LegacyAppleDaemon) {
+                    const XnuThreadId thread { pid, start->slot };
+                    scheduler_.save_legacy_daemon_importance(thread, *start->workqueue_importance);
+                    scheduler_.set_precedence(thread, process.applied_priority, INT32_MIN);
+                }
+            } else {
                 process.threads.add(*start);
+                apply_legacy_background(process, start->slot);
+            }
         }
-        if (realtime_pacer_) {
+        if (process.observed_wait_revision != process.kernel->wait_summary_revision()) {
             waits_.update(pid, process.kernel->wait_sources(),
                 process.kernel->next_thread_deadline(), Arm64WaitIndex::Update::AfterProbe);
             process.observed_wait_revision = process.kernel->wait_summary_revision();
@@ -857,8 +953,13 @@ namespace {
 
     void Arm64Session::configure_kernel(Arm64Process& process)
     {
-        if (realtime_pacer_)
-            process.cpu.set_counter_source([this] { return counter_ticks(); });
+        if (realtime_pacer_) {
+            // Both the JIT counter read and the worker time trap use only
+            // the virtual clock's atomic monotonic floor.
+            process.cpu.set_counter_source([clock = &shared_->clock] {
+                return VirtualClock::scale_ticks(clock->now(), nanoseconds_per_second, counter_frequency);
+            });
+        }
         auto& kernel = *process.kernel;
         kernel.attach_scheduler(scheduler_);
         kernel.set_thread_state_query([&process](std::uint32_t slot) {
@@ -872,7 +973,8 @@ namespace {
                 return std::nullopt;
             const auto& task = *entry->second;
             return Arm64DarwinKernel::DiagnosticTask {
-                task.threads.saved_state(slot), task.dyld_image_info };
+                task.threads.active_slot() == slot ? &task.cpu.state() : task.threads.saved_state(slot),
+                task.dyld_image_info };
         });
         kernel.set_thread_cpu_limit_handler(
             [this, &process](std::uint32_t slot, std::uint32_t percent,
@@ -907,12 +1009,115 @@ namespace {
         });
         kernel.set_task_priority_handler(
             [this](std::uint32_t pid, std::int32_t priority) {
-                const auto target = processes_.find(pid);
-                if (target != processes_.end())
-                    target->second->threads.set_task_priority(priority);
+                if (auto* target = lookup_process(pid)) {
+                    target->base_priority = priority;
+                    sync_task_policy(*target);
+                }
             });
-        process.threads.set_task_priority(kernel.task_base_priority());
-        scheduler_.set_task_background(kernel.pid(), kernel.task_backgrounded());
+        kernel.set_task_policy_lookup([this](std::uint32_t pid) {
+            auto* target = lookup_process(pid);
+            return target ? target->kernel.get() : nullptr;
+        }, policy_dirty_);
+        install_task_policy(process, 0);
+    }
+
+    void Arm64Session::apply_legacy_background(Arm64Process& process, std::uint32_t slot)
+    {
+        if (process.kernel->execution_policy().type() == DarwinProcessType::LegacyAppleDaemon)
+            scheduler_.set_legacy_daemon_background({ process.kernel->pid(), slot },
+                process.applied_priority, true);
+    }
+
+    void Arm64Session::install_task_policy(Arm64Process& process, std::uint32_t slot)
+    {
+        auto& kernel = *process.kernel;
+        const auto& importance = kernel.execution_policy().importance();
+        // Exec can change both receiver eligibility and the boost dirty flag.
+        std::erase(importance_receivers_, &process);
+        if (importance->accepts()) {
+            importance_receivers_.push_back(&process);
+            importance->set_boost_dirty_flag(boost_dirty_);
+        }
+        process.base_priority = kernel.task_base_priority();
+        process.applied_priority = process.base_priority;
+        process.threads.set_task_priority(process.base_priority);
+        sync_task_policy(process);
+        apply_legacy_background(process, slot);
+    }
+
+    void Arm64Session::sync_task_policy(Arm64Process& process)
+    {
+        const auto& kernel = *process.kernel;
+        const auto& policy = kernel.execution_policy();
+        const auto& task = kernel.task_policy();
+        const auto role = policy.role();
+        auto qos = policy.qos_policy();
+        process.boosted = policy.importance()->boosted();
+        // Use the same assertion sample for both priority and the ceiling.
+        if (policy.type() == DarwinProcessType::AdaptiveDaemon)
+            qos.background = !process.boosted;
+        qos.background |= policy.darwin_backgrounded() ||
+            (task.low_priority && !process.boosted) ||
+            (policy.type() == DarwinProcessType::TalApp && role == DarwinProcessRole::NonUi);
+        // iOS 7 images can run without an explicit role. Respect subsequent
+        // demotion, background policy and the guest's separate QoS clamp.
+        process.interactive_ui = !qos.background && !task.suppressed &&
+            (role == DarwinProcessRole::FocalUi || role == DarwinProcessRole::Ui ||
+                (role == DarwinProcessRole::Default && process.ui_image));
+        if (realtime_pacer_ && process.interactive_ui)
+            qos.ceiling = XnuQosTier::UserInteractive;
+        scheduler_.set_task_qos_policy(kernel.pid(), qos);
+
+        // N51 runs legacy threads with unspecified pthread QoS. A ceiling
+        // alone cannot raise their priority. Preserve nice and per-thread
+        // precedence, including workqueue importance and realtime policy.
+        auto priority = process.base_priority;
+        if (task.suppressed && !process.boosted) {
+            priority = 28; // MAXPRI_SUPPRESSED
+        } else if (role == DarwinProcessRole::FocalUi) {
+            priority += 16; // BASEPRI_FOREGROUND
+        } else if (role == DarwinProcessRole::ThrottledLaunch) {
+            priority = std::min(priority, XnuThreadQosPolicy { XnuQosTier::Utility }.priority());
+        } else if (realtime_pacer_ && process.interactive_ui) {
+            priority += XnuThreadQosPolicy { XnuQosTier::UserInteractive }.priority() -
+                xnu::scheduler::default_base_priority;
+        } else if (process.boosted || kernel.pid() == initial_pid ||
+            policy.visible().value_or(process.ui_image)) {
+            // Keep launchd and asserted IPC receivers ahead of ordinary
+            // daemons, below the interactive tier.
+            priority += XnuThreadQosPolicy { XnuQosTier::UserInitiated }.priority() -
+                xnu::scheduler::default_base_priority;
+        }
+        if (priority != process.applied_priority) {
+            process.threads.set_task_priority(priority);
+            process.applied_priority = priority;
+        }
+    }
+
+    void Arm64Session::sync_dirty_policies()
+    {
+        // The coordinator owns the task table. Importance transitions can
+        // arrive from IPC producers even while the recipient is runnable.
+        if (policy_dirty_->load(std::memory_order_acquire)) {
+            policy_dirty_->exchange(false, std::memory_order_acq_rel);
+            // The full pass samples importance too. Consume only boosts
+            // published before it begins, leaving later changes pending.
+            boost_dirty_->exchange(false, std::memory_order_acq_rel);
+            for (auto& [pid, process] : processes_)
+                sync_task_policy(*process);
+        }
+        if (boost_dirty_->load(std::memory_order_acquire)) {
+            boost_dirty_->exchange(false, std::memory_order_acq_rel);
+            for (auto* process : importance_receivers_) {
+                const auto& policy = process->kernel->execution_policy();
+                // The kernel's receive path also sets adaptive background
+                // state. A grant and drop within one round can cancel out
+                // in the cached sample while still changing the scheduler.
+                if (policy.type() == DarwinProcessType::AdaptiveDaemon ||
+                    process->boosted != policy.importance()->boosted())
+                    sync_task_policy(*process);
+            }
+        }
     }
 
     void Arm64Session::register_host_io_wake()
@@ -1035,12 +1240,53 @@ namespace {
                 output_.marker("[control] snapshot=" + command.path.string());
             }
             break;
+        case LiveControlCommandKind::Processes: {
+            const auto& filter = command.message;
+            const bool numeric = !filter.empty() && filter.find_first_not_of("0123456789") == std::string::npos;
+            std::uint32_t requested {};
+            if (numeric && std::from_chars(filter.data(), filter.data() + filter.size(), requested).ec != std::errc {})
+                requested = 0;
+            std::ostringstream reply;
+            reply << "[control] processes filter=" << std::quoted(filter);
+            std::size_t matches = 0;
+            {
+                const std::lock_guard lock { shared_->mach_mutex };
+                for (const auto& [pid, record] : shared_->processes) {
+                    if (numeric ? pid != requested : record.command.find(filter) == std::string::npos &&
+                            record.executable_path.find(filter) == std::string::npos)
+                        continue;
+                    const auto runnable = scheduler_.process_runnable_count(pid);
+                    const auto state = record.exited ? "exited" : record.signal_stopped ? "signal-stopped"
+                        : record.pid_suspended ? "suspended" : runnable ? "runnable" : "waiting";
+                    reply << "\n[control] process pid=" << pid << " ppid=" << record.parent_pid
+                          << " state=" << state << " runnable=" << runnable
+                          << " pid-suspended=" << record.pid_suspended << " signal-stopped=" << record.signal_stopped
+                          << " exit=" << record.exit_status << " signal=" << record.termination_signal
+                          << " name=" << std::quoted(record.command) << " path=" << std::quoted(record.executable_path);
+                    const auto& policy = *record.execution_policy;
+                    reply << " type=" << static_cast<unsigned>(policy.type())
+                          << " role=" << static_cast<int>(policy.role())
+                          << " boosted=" << policy.importance()->boosted();
+                    if (const auto thread = scheduler_.highest_priority_runnable_thread(pid)) {
+                        if (const auto* info = scheduler_.find_info(*thread))
+                            reply << " effective_base=" << info->effective_base_priority
+                                  << " scheduled=" << info->scheduled_priority;
+                    }
+                    ++matches;
+                }
+            }
+            reply << "\n[control] processes matches=" << matches;
+            output_.marker(reply.str());
+            break;
+        }
         case LiveControlCommandKind::Status: {
             const auto frames = shared_->arm64_display->display().presented_frames();
             const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - started_;
-            const auto shared = code_cache_->stats();
+            const auto shared = lanes_.stats();
             std::ostringstream status;
             status << "[control] arm64 processes=" << processes_.size() << " frames=" << frames
+                   << " parallel_batches=" << lanes_.parallel_batches()
+                   << " parallel_slices=" << lanes_.parallel_slices()
                    << " shared_hits=" << shared.hits << " shared_misses=" << shared.misses
                    << " shared_domains=" << shared.domains_registered
                    << " shared_mib=" << std::fixed << std::setprecision(2)
@@ -1056,7 +1302,9 @@ namespace {
                 output_.marker("[control] error: perf window already active");
             } else {
                 perf_.emplace(command.message);
-                perf_shared_clears_ = code_cache_->stats().clears;
+                perf_shared_start_ = lanes_.stats();
+                perf_join_start_ = lanes_.profiled_join_time();
+                perf_ui_slices_ = perf_boosted_slices_ = 0;
                 if (!options_.windowed && !options_.frame_output)
                     shared_->arm64_display->display().set_headless_observer([this] { perf_->frame(); });
                 output_.marker("[control] perf-begin label=" + command.message);
@@ -1068,10 +1316,18 @@ namespace {
             } else {
                 if (!options_.windowed && !options_.frame_output)
                     shared_->arm64_display->display().set_headless_observer({});
-                arm64_perf_detail->shared_clears = code_cache_->stats().clears - perf_shared_clears_;
-                const auto report = perf_->finish();
+                const auto shared = lanes_.stats();
+                arm64_perf_detail->shared_clears = shared.clears - perf_shared_start_.clears;
+                const auto join = lanes_.profiled_join_time() - perf_join_start_;
+                // Join is a subset of cpu_exec, including worker accounting.
+                std::ostringstream report;
+                report << perf_->finish()
+                       << "\n[perf] worker_join_us=" << std::chrono::duration_cast<std::chrono::microseconds>(join).count()
+                       << " ui_slices=" << perf_ui_slices_ << " boosted_slices=" << perf_boosted_slices_
+                       << " shared_hits=" << shared.hits - perf_shared_start_.hits
+                       << " shared_misses=" << shared.misses - perf_shared_start_.misses;
                 perf_.reset();
-                output_.marker(report);
+                output_.marker(report.str());
             }
             break;
         case LiveControlCommandKind::Sensor:
@@ -1080,8 +1336,8 @@ namespace {
         case LiveControlCommandKind::Help:
             output_.marker(
                 "[control] touch, tap, drag/swipe x1 y1 x2 y2 [duration-ms] [steps], button, home, lock, "
-                "volume-up, volume-down, unlock, sensor ambient LUX, "
-                "snapshot, status, perf-begin [label], perf-end, quit");
+                "click BUTTON COUNT, volume-up, volume-down, unlock, sensor ambient LUX, "
+                "snapshot, status, ps [pid|name], perf-begin [label], perf-end, quit");
             break;
         case LiveControlCommandKind::Quit:
             control_quit_ = true;
@@ -1138,6 +1394,7 @@ namespace {
     bool Arm64Session::wait_for_host_input(
         std::optional<std::uint64_t> guest_deadline)
     {
+        present_frame();
         // The main-thread event pump moves one queued frame per poll. Keep
         // draining the mailbox before blocking for a new event or deadline.
         if (display_presenter_ && display_presenter_->has_pending_presentation())
@@ -1145,7 +1402,7 @@ namespace {
 
         const bool control_open = control_ && !control_->closed();
         const auto graphics_epoch = gles_completion_generation();
-        const bool graphics_wait = scheduler_.host_await_count() != 0;
+        const bool graphics_wait = !gles_waiting_tasks_.empty() || scheduler_.host_await_count() != 0;
         const auto file_epoch = file_sync_.generation();
         const auto now = std::chrono::steady_clock::now();
         const bool socket_wait = !options_.ticks && !control_open && !display_presenter_ &&
@@ -1157,7 +1414,9 @@ namespace {
             if (socket_wait && next_wait_poll_)
                 *next_wait_poll_ = now;
             wake_threads(now);
-            if (scheduler_.runnable_count() || has_pending_task_wakes())
+            if (scheduler_.runnable_count() || has_pending_task_wakes() || !waits_.registered.empty() ||
+                waits_.changed(*shared_) ||
+                (display_presenter_ && display_presenter_->has_pending_presentation()))
                 return true;
         }
         const auto wait_start = probe ? std::chrono::steady_clock::now() : now;
@@ -1297,7 +1556,8 @@ namespace {
         wake_threads();
         // Finishing a blocked send can select a receive for a process the
         // sweep already visited. Service it on the next loop before sleeping.
-        if (scheduler_.runnable_count() != 0 || has_pending_task_wakes())
+        if (scheduler_.runnable_count() != 0 || has_pending_task_wakes() ||
+            !waits_.registered.empty() || waits_.changed(*shared_))
             return true;
 
         std::optional<std::uint64_t> earliest_counter;
@@ -1323,15 +1583,8 @@ namespace {
         if (const auto scan = kernel_network::next_arm64_wifi_scan_deadline(*shared_))
             consider_counter(VirtualClock::scale_ticks(
                 *scan, nanoseconds_per_second, counter_frequency, true));
-        if (realtime_pacer_) {
-            if (const auto deadline = waits_.deadlines.next_deadline())
-                consider_counter(*deadline);
-        } else {
-            for (const auto& [pid, process] : processes_) {
-                if (const auto deadline = process->kernel->next_thread_deadline())
-                    consider_counter(*deadline);
-            }
-        }
+        if (const auto deadline = waits_.deadlines.next_deadline())
+            consider_counter(*deadline);
         std::optional<std::uint64_t> earliest;
         if (earliest_counter)
             earliest = VirtualClock::scale_ticks(*earliest_counter,
@@ -1371,7 +1624,7 @@ namespace {
             const auto entry = processes_.try_emplace(pid).first;
             entry->second = std::make_unique<Arm64Process>(
                 scheduler_, pid, std::move(memory), initial_state(mapped),
-                execution_frequency_, code_cache_);
+                execution_frequency_, lanes_.placement(request.image.path));
             if (pid < small_pids_.size())
                 small_pids_[pid] = entry->second.get();
             if (request.start_suspended)
@@ -1430,10 +1683,12 @@ namespace {
                                 : parent.memory->clone();
             const auto entry = processes_.try_emplace(pid).first;
             entry->second = std::make_unique<Arm64Process>(
-                scheduler_, pid, std::move(memory), state, execution_frequency_, code_cache_);
+                scheduler_, pid, std::move(memory), state, execution_frequency_,
+                Arm64AsyncLanes::Placement { parent.cpu.code_cache(), parent.ui_image });
             if (pid < small_pids_.size())
                 small_pids_[pid] = entry->second.get();
             auto& child = *entry->second;
+            child.fork_family = parent.fork_family;
             auto inherited = parent.kernel->fork_process(*child.memory, pid, kind);
             if (inherited.error != 0) {
                 discard(inherited.error);
@@ -1501,6 +1756,7 @@ namespace {
     {
         std::unique_ptr<AddressSpace64> memory;
         Arm64ProcessStart mapped;
+        Arm64AsyncLanes::Placement placement {};
         try {
             const auto host_path =
                 RootfsPathResolver { options_.rootfs }.resolve(
@@ -1522,6 +1778,9 @@ namespace {
             mapped = load_arm64_process(*memory, options_.rootfs, request.image,
                 std::addressof(*shared_->platform_trust_cache));
             initialize_arm64_commpage(*memory, device_);
+            // Allocate a cold slab while the original image is still intact.
+            if (request.replace)
+                placement = lanes_.placement(request.image.path);
         } catch (const std::bad_alloc&) {
             return darwin::error::no_memory;
         } catch (const std::runtime_error& error) {
@@ -1544,7 +1803,11 @@ namespace {
         parent.public_read_sources.clear();
         parent.gles.flush_shared_publications();
         parent.gles.reset(parent.cpu);
+        parent.last_gles_thread.reset();
         parent.memory->replace_contents(*memory);
+        parent.cpu.select_code_cache_for_exec(placement.cache);
+        parent.ui_image = placement.ui;
+        parent.fork_family = caller.process;
         std::erase(gles_waiting_tasks_, caller.process);
         shared_->arm64_display->retire_process(caller.process);
         kernel_iokit::hid::retire_arm64_input(*shared_, caller.process);
@@ -1553,10 +1816,10 @@ namespace {
         publish_executable_metadata(*shared_, caller.process, mapped);
         scheduler_.replace_process_threads(
             caller, parent.kernel->task_base_priority());
-        scheduler_.set_task_background(caller.process, parent.kernel->task_backgrounded());
         clear_cpu_limits(caller.process);
         parent.threads.reset_after_exec(
             caller.thread, parent.cpu, initial_state(mapped));
+        install_task_policy(parent, caller.thread);
         parent.last_svc.reset();
         if (request.start_suspended)
             scheduler_.suspend_process(caller.process);
@@ -1567,35 +1830,25 @@ namespace {
         return 0;
     }
 
-    std::chrono::steady_clock::time_point Arm64Session::execute_slice(const XnuScheduledSlice& slice,
-        std::uint64_t origin, Arm64RunProgress& progress, std::chrono::steady_clock::time_point round_start)
+    std::uint64_t Arm64Session::prepare_slice(const XnuScheduledSlice& slice, const Arm64RunProgress& progress)
     {
         const auto [pid, slot] = slice.thread;
         auto& process = *lookup_process(pid);
-        if (progress.active && progress.active != &process)
-            progress.active->threads.deactivate(progress.active->cpu);
-        else if (progress.processor != slice.processor)
-            process.cpu.clear_exclusive_state();
-        progress.active = &process;
-        progress.processor = slice.processor;
         auto& cpu = process.cpu;
-        auto& kernel = *process.kernel;
-        auto& state = cpu.state();
+        // Keep each VM's current register file resident. A CPU migration
+        // or intervening owner still loses the local exclusive reservation.
+        auto& owner = processor_owners_[slice.processor];
         if (process.threads.active_slot() != slot)
             process.threads.activate(slot, cpu);
-        kernel.select_thread(slot);
-        const auto slice_started_at = execution_clock_;
-        // Each logical processor begins at the round origin. The serialized
-        // host publishes each lane's progress monotonically, so the wall
-        // clock reaches the longest lane and CPU usage still charges them all.
-        cpu.advance_execution_clock_to(slice_started_at);
+        else if (owner != pid || process.last_processor != slice.processor)
+            cpu.clear_exclusive_state();
+        owner = pid;
+        process.last_processor = slice.processor;
+        process.kernel->select_thread(slot);
+        cpu.advance_execution_clock_to(execution_clock_);
 
         auto slice_limit = std::min(arm64_run_quantum(realtime_pacer_.has_value()), slice.tick_budget);
-        // A sysctl may insert or replace a ledger during dispatch. Map
-        // iterators survive both operations, but a previous miss needs a
-        // fresh lookup if the syscall installed this thread's first limit.
-        const auto limit_count = cpu_limits_.size();
-        auto ledger = cpu_limits_.find(slice.thread);
+        const auto ledger = cpu_limits_.find(slice.thread);
         if (ledger != cpu_limits_.end()) {
             const auto& limit = ledger->second;
             slice_limit = std::min(slice_limit, limit.allowance - limit.charged);
@@ -1607,52 +1860,84 @@ namespace {
         const auto quantum =
             options_.ticks ? std::min(slice_limit, *options_.ticks - progress.ticks)
                            : slice_limit;
+        process.kernel->prepare_signal_delivery(cpu);
+        if (process.public_api)
+            process.public_api->prepare_thread(slot);
+        return quantum;
+    }
+
+    std::chrono::steady_clock::time_point Arm64Session::continuation_limit(
+        std::chrono::steady_clock::time_point round_start) const
+    {
+        auto limit = std::min({ graphics_deadline_, *next_wait_poll_, next_wait_refresh_,
+            next_input_, next_control_, next_device_, round_start + slice_local_window });
+        // The selected lanes are already off the run queues. Preserve the
+        // age-grant check when other runnable threads are still waiting.
+        if (scheduler_.runnable_count())
+            limit = std::min(limit, next_fair_check_);
+        if (next_broad_probe_ > round_start && waits_.changed(*shared_))
+            limit = std::min(limit, next_broad_probe_);
+        if (const auto touch = touch_scheduler_.next_deadline())
+            limit = std::min(limit, *touch);
+        if (const auto button = button_scheduler_.next_deadline())
+            limit = std::min(limit, *button);
+        if (const auto deadline = waits_.deadlines.next_deadline())
+            limit = std::min(limit,
+                realtime_pacer_->host_deadline_for(counter_nanoseconds(*deadline)));
+        return limit;
+    }
+
+    Arm64SliceRun Arm64Session::execute_slice(const XnuScheduledSlice& slice, std::uint64_t quantum,
+        std::uint64_t origin, const Arm64RunProgress& progress,
+        std::chrono::steady_clock::time_point round_start, Cpu64::Execution execution,
+        std::optional<std::chrono::steady_clock::time_point> local_deadline)
+    {
+        const auto [pid, slot] = slice.thread;
+        auto& process = *lookup_process(pid);
+        auto& cpu = process.cpu;
+        auto& kernel = *process.kernel;
         // Deterministic execution keeps every original scheduling boundary.
         const bool allow_local = realtime_pacer_ && !progress.preferred;
-        // The session owns these queues. Nothing publishes new deadlines
-        // before the first continuation guard, so skip this work for slices
-        // that leave through an ordinary trap, fault or exhausted quantum.
-        std::optional<std::chrono::steady_clock::time_point> local_deadline;
+        // Reuse the parallel batch's snapshot. Serial slices need no
+        // deadline lookup until they actually attempt a continuation.
         const auto continuation_deadline = [&] {
-            if (local_deadline)
-                return *local_deadline;
-            auto limit = std::min({ graphics_deadline_, *next_wait_poll_, next_input_, next_control_, next_device_,
-                round_start + slice_local_window });
-            if (const auto touch = touch_scheduler_.next_deadline())
-                limit = std::min(limit, *touch);
-            if (const auto button = button_scheduler_.next_deadline())
-                limit = std::min(limit, *button);
-            if (const auto deadline = waits_.deadlines.next_deadline())
-                limit = std::min(limit,
-                    realtime_pacer_->host_deadline_for(counter_nanoseconds(*deadline)));
-            local_deadline = limit;
-            return limit;
+            if (!local_deadline)
+                local_deadline = continuation_limit(round_start);
+            return *local_deadline;
         };
         unsigned local_calls = 0;
         unsigned local_gl = 0;
         bool check_time_next = false;
         bool gles_dispatched = false;
         bool tried_leaf = false;
-        bool first_run = true;
         auto guard_epoch = observed_gles_completion_;
         const auto graphics_changed = [&] {
             const auto before = guard_epoch;
-            const bool progress = arm64_graphics_may_progress(guard_epoch,
+            const bool may_progress = arm64_graphics_may_progress(guard_epoch,
                 gles_completion_generation(), gles_waiting_tasks_, [&](std::uint32_t task) {
                     auto* owner = lookup_process(task);
                     return !owner || owner->gles.host_call_may_progress();
                 });
             if (arm64_perf_detail && guard_epoch != before)
                 ++arm64_perf_detail->guard_graphics_filtered;
-            return progress;
+            return may_progress;
         };
+        bool checked_preemption = false;
         bool equal_peer = false;
+        const auto preempt = [&] {
+            // Only the coordinator mutates the run queues. Local traps and
+            // leaves cannot change them. Reuse the first successful check
+            // until commit, but still poll asynchronous sources every time.
+            if (checked_preemption)
+                return false;
+            checked_preemption = true;
+            return scheduler_.preemption_for(slice.thread, slice.processor,
+                progress.continued_lanes, &equal_peer) != XnuPreemption::None;
+        };
         const auto guard = [&](bool check_time) {
             const bool waiter = !gles_waiting_tasks_.empty() && scheduler_.host_await_count() != 0;
             const auto reason = arm64_slice_guard(has_pending_task_wakes(), host_.stop_requested(),
-                waiter, graphics_changed,
-                [&] { return scheduler_.preemption_for(slice.thread, slice.processor,
-                    progress.continued_lanes, &equal_peer) != XnuPreemption::None; },
+                waiter, graphics_changed, preempt,
                 [&] {
                     // round_start is already a lower bound for this sample.
                     const auto deadline = continuation_deadline();
@@ -1676,20 +1961,20 @@ namespace {
         };
         std::uint64_t prior_slice_ticks = 0;
         const auto run = [&](std::uint64_t remaining, std::uint64_t lane_origin) {
-            kernel.prepare_signal_delivery(cpu);
-            // Cpu64 consumes the one-shot fetch bypass on entry. Public HLE
-            // must leave this slice before it can install another one.
-            if (first_run && process.public_api)
-                process.public_api->prepare_thread(slot);
-            first_run = false;
-            const Arm64Timer cpu_timer { Arm64Phase::Cpu };
+            // The one-shot HLE fetch bypass is installed only on entry.
+            if (prior_slice_ticks)
+                kernel.prepare_signal_delivery(cpu);
+            // Parallel execution is already inside the batch's CPU timer.
+            std::optional<Arm64Timer> cpu_timer;
+            if (execution == Cpu64::Execution::Serial && arm64_perf)
+                cpu_timer.emplace(Arm64Phase::Cpu);
             if (kernel.exited())
                 return Cpu64RunResult {};
-            auto stop = cpu.run_at(remaining, lane_origin, prior_slice_ticks);
+            auto stop = cpu.run_scheduled(remaining, lane_origin, prior_slice_ticks, execution);
             prior_slice_ticks += stop.ticks_consumed;
             return stop;
         };
-        const auto [result, consumed] = run_arm64_slice(quantum, origin, run,
+        auto outcome = run_arm64_slice(quantum, origin, run,
             [&](std::uint32_t svc) {
                 if (!allow_local || local_calls >= maximum_slice_local_calls) {
                     if (arm64_perf_detail && local_calls >= maximum_slice_local_calls)
@@ -1698,13 +1983,14 @@ namespace {
                 }
                 // Reject ineligible traps before querying the scheduler or
                 // sampling the clock. Every continuation still passes both.
+                auto& state = cpu.state();
                 const bool eligible = svc == Arm64HostGles::gateway_svc ||
                     (svc == UserlandHleRegistry64::call_svc && process.public_api) ||
                     (svc == 0x80U && arm64_slice_local_syscall(state));
                 if (!eligible)
                     return false;
                 if (!guard(std::exchange(check_time_next, false) ||
-                        (local_calls == 0 && (prior_slice_ticks >= 16384 ||
+                        (local_calls == 0 && (prior_slice_ticks >= arm64_poll_quantum ||
                             continuation_deadline() - round_start < std::chrono::microseconds { 150 })) ||
                         (local_calls & 7U) == 7U))
                     return false;
@@ -1763,22 +2049,124 @@ namespace {
                     ++arm64_perf_detail->budget_continuations;
                 return true;
             });
+        outcome.local_gl = local_gl;
+        outcome.gles_dispatched = gles_dispatched;
+        outcome.tried_leaf = tried_leaf;
+        return outcome;
+    }
+
+    void Arm64Session::execute_parallel(std::span<const XnuScheduledSlice> slices,
+        std::uint64_t origin, Arm64RunProgress& progress, std::chrono::steady_clock::time_point round_start)
+    {
+        const auto started = execution_clock_;
+        std::array<Arm64AsyncLanes::Job, Arm64AsyncLanes::maximum> jobs;
+        std::size_t coordinator = 0;
+        int priority = -1;
+        for (std::size_t i = 0; i < slices.size(); ++i) {
+            const auto& slice = slices[i];
+            auto& process = *lookup_process(slice.thread.process);
+            jobs[i].budget = prepare_slice(slice, progress);
+            jobs[i].origin = origin;
+            if (process.kernel->exited())
+                continue;
+            jobs[i].cpu = &process.cpu;
+            jobs[i].leaves = process.public_api.get();
+            // A renderer often has no outstanding ticket between draws.
+            // Prefer its actual issuing thread over another thread in the task.
+            const int score = process.gles.has_pending_host_call() ? 0
+                : process.last_gles_thread == slice.thread.thread ? 4
+                : process.gles.has_pipelined_work() ? 3
+                : process.last_gles_thread ? 2 : process.interactive_ui ? 1 : 0;
+            if (score > priority) {
+                coordinator = i;
+                priority = score;
+            }
+        }
+        // Snapshot scheduling decisions before publishing any job. No
+        // worker accesses live scheduler, signal, host or graphics queues.
+        std::optional<std::chrono::steady_clock::time_point> local_deadline;
+        if (realtime_pacer_) {
+            if (!progress.preferred && !has_pending_task_wakes() &&
+                (!scheduler_.host_await_count() || gles_completion_generation() == observed_gles_completion_))
+                local_deadline = continuation_limit(round_start);
+            const auto* leader = priority > 0 ? scheduler_.find_info(slices[coordinator].thread) : nullptr;
+            for (std::size_t i = 0; i < slices.size(); ++i) {
+                if (i == coordinator || !jobs[i].cpu)
+                    continue;
+                jobs[i].realtime = true;
+                const auto& peer = *lookup_process(slices[i].thread.process);
+                // Keep the existing background cap independent of the
+                // cooperative checks inside each worker's native poll.
+                bool background = false;
+                if (leader && !peer.interactive_ui && !peer.boosted) {
+                    const auto* info = scheduler_.find_info(slices[i].thread);
+                    background = info && info->scheduled_priority < leader->scheduled_priority;
+                    if (background)
+                        jobs[i].budget = std::min(jobs[i].budget, arm64_poll_quantum / 2);
+                }
+                if (!local_deadline || peer.kernel->pending_signal_delivery())
+                    continue;
+                bool equal_peer = false;
+                if (scheduler_.preemption_for(slices[i].thread, slices[i].processor,
+                        progress.continued_lanes, &equal_peer) == XnuPreemption::None) {
+                    jobs[i].deadline = *local_deadline;
+                    jobs[i].continue_budget = !background && !equal_peer;
+                }
+            }
+        }
+        // Only move the jobs. Keep prepare and commit in reservation order.
+        // General HLE, kernel calls and GL dispatch remain on the coordinator.
+        if (coordinator)
+            std::swap(jobs[0], jobs[coordinator]);
+        lanes_.run(std::span { jobs }.first(slices.size()), [&](std::uint64_t quantum) {
+            return execute_slice(slices[coordinator], quantum, origin, progress, round_start,
+                Cpu64::Execution::Concurrent, local_deadline);
+        });
+        if (coordinator)
+            std::swap(jobs[0].result, jobs[coordinator].result);
+        for (std::size_t i = 0; i < slices.size(); ++i) {
+            progress.pending_commits = slices.subspan(i + 1);
+            commit_slice(slices[i], started, progress, jobs[i].result);
+        }
+    }
+
+    void Arm64Session::commit_slice(const XnuScheduledSlice& slice, std::uint64_t slice_started_at,
+        Arm64RunProgress& progress, const Arm64SliceRun& run)
+    {
+        const auto [pid, slot] = slice.thread;
+        auto& process = *lookup_process(pid);
+        auto& cpu = process.cpu;
+        auto& kernel = *process.kernel;
+        const auto& [result, consumed, local_gl, gles_dispatched, tried_leaf] = run;
+        if (local_gl || result.svc == Arm64HostGles::gateway_svc)
+            process.last_gles_thread = slot;
         if (arm64_perf) {
             ++arm64_perf->slices;
+            perf_ui_slices_ += process.interactive_ui;
+            perf_boosted_slices_ += process.boosted;
             arm64_perf->local_gl += local_gl;
             arm64_perf->faults += result.fault.has_value();
             if (!result.svc)
                 ++arm64_perf_detail->no_svc;
             else if (*result.svc == Arm64HostGles::gateway_svc)
                 ++arm64_perf_detail->gl_exits;
-            else if (*result.svc == UserlandHleRegistry64::call_svc)
-                arm64_perf_detail->hle_call(state.pc - 4U, false);
-            else
-                arm64_perf_detail->syscall(static_cast<std::int32_t>(state.x[16]),
-                    state.x[0], state.x[3], false);
+            else {
+                const auto& state = std::as_const(cpu).state();
+                if (*result.svc == UserlandHleRegistry64::call_svc)
+                    arm64_perf_detail->hle_call(state.pc - 4U, false);
+                else
+                    arm64_perf_detail->syscall(static_cast<std::int32_t>(state.x[16]),
+                        state.x[0], state.x[3], false);
+            }
         }
         progress.ticks += consumed;
+        cpu.advance_execution_clock_to(execution_clock_);
         execution_clock_ = cpu.execution_clock_ticks();
+        if (progress.shutdown) {
+            scheduler_.complete_slice(slice.thread, consumed,
+                XnuSliceCompletion::Continue, XnuTimeAccounting::Deferred);
+            return;
+        }
         if (!realtime_pacer_)
             shared_->clock.advance_to(counter_nanoseconds(cpu.counter_ticks()));
         else if (result.svc)
@@ -1786,7 +2174,7 @@ namespace {
         if ((result.fault || result.exception || (!result.svc && result.ticks_consumed == 0)) &&
             !kernel.exited()) {
             const auto error = describe_cpu_error(
-                slice.thread, state, result, process.last_svc);
+                slice.thread, std::as_const(cpu).state(), result, process.last_svc);
             output_.marker("[cpu] fatal " + error);
             if (pid == initial_pid)
                 throw std::runtime_error { error };
@@ -1808,6 +2196,7 @@ namespace {
         std::optional<Arm64ProcessRequest> request;
         std::optional<Arm64ThreadSchedule> schedule_request;
         if (result.svc && !gles_dispatched && !kernel.exited()) {
+            auto& state = cpu.state();
             const Arm64Timer svc { Arm64Phase::Svc };
             // Darwin SVCs cannot match either userland gateway. Avoid the
             // graphics policy query and both dispatchers on the common path.
@@ -1838,13 +2227,19 @@ namespace {
                         install_gles(process, *slide);
                     }
                 }
-                if (realtime_pacer_ && (number == -31 || number == -32 || number == -93))
-                    next_device_ = {};
+                if (!realtime_pacer_)
+                    next_guest_device_ = 0; // Traps can install new device deadlines.
+                else if (number == -31 || number == -32 || number == -93) {
+                    if (const auto deadline = kernel.mach_device_deadline())
+                        next_device_ = std::min(next_device_, realtime_pacer_->host_deadline_for(*deadline));
+                    if (shared_->ambient_light_input.schedule_generation() != ambient_schedule_)
+                        next_device_ = {};
+                }
                 progress.shutdown = kernel.take_shutdown_request();
-                if (pending_frame_)
-                    present_frame();
-                if (const auto started = kernel.take_started_thread())
+                if (const auto started = kernel.take_started_thread()) {
                     process.threads.add(*started);
+                    apply_legacy_background(process, started->slot);
+                }
                 thread_exited = kernel.take_thread_termination();
                 thread_blocked = kernel.take_thread_block();
                 fork_request = kernel.take_fork_request();
@@ -1854,7 +2249,7 @@ namespace {
                 // Blocking calls install a new wait. Nonblocking Mach traps
                 // publish completions through the target list or IPC journal.
                 // BSD calls can also change another thread's descriptors.
-                if (realtime_pacer_ && !kernel.exited() &&
+                if (!kernel.exited() &&
                     (thread_blocked || thread_exited ||
                         process.observed_wait_revision != kernel.wait_summary_revision() ||
                         kernel.has_pending_workitems())) {
@@ -1863,6 +2258,7 @@ namespace {
                 }
             }
         }
+        present_frame();
         const auto terminate = thread_exited || kernel.exited();
         if (schedule_request && !terminate && !thread_blocked) {
             if (const auto duration = schedule_request->depression_ticks) {
@@ -1890,8 +2286,8 @@ namespace {
             progress.continued_lanes.push_back(slice);
         // The first poll of a GL continuation submits its worker ticket.
         // Start it as soon as the guest thread is parked.
-        if (realtime_pacer_ && (completion == XnuSliceCompletion::HostAwait ||
-                ((result.svc == Arm64HostGles::gateway_svc || local_gl != 0) && process.gles.has_pipelined_work()))) {
+        if (completion == XnuSliceCompletion::HostAwait ||
+            ((result.svc == Arm64HostGles::gateway_svc || local_gl != 0) && process.gles.has_pipelined_work())) {
             // Keep the same task order as a full scan when several calls finish.
             const auto pending = std::ranges::lower_bound(gles_waiting_tasks_, pid);
             const bool tracked = pending != gles_waiting_tasks_.end() && *pending == pid;
@@ -1909,14 +2305,16 @@ namespace {
         }
         if (multicore && !realtime_pacer_)
             scheduler_.synchronize_time(execution_clock_);
-        if (ledger == cpu_limits_.end() && cpu_limits_.size() != limit_count)
-            ledger = cpu_limits_.find(slice.thread);
+        // Dispatch may have installed or replaced this thread's ledger.
+        const auto ledger = cpu_limits_.find(slice.thread);
         if (thread_exited) {
             if (file_sync_.pending())
                 file_sync_.abandon_thread(pid, slot);
             if (ledger != cpu_limits_.end())
                 cpu_limits_.erase(ledger);
             process.gles.forget_thread(slot);
+            if (process.last_gles_thread == slot)
+                process.last_gles_thread.reset();
             if (process.public_api)
                 process.public_api->forget_thread(slot);
             process.threads.retire(slot, cpu);
@@ -1925,7 +2323,7 @@ namespace {
             ledger->second.charged += consumed;
         }
         if (progress.shutdown)
-            return round_start;
+            return;
         if (const auto signal = kernel.take_process_signal()) {
             for (const auto target : signal->targets) {
                 auto* recipient = lookup_process(target);
@@ -1934,11 +2332,16 @@ namespace {
                 auto& task = *recipient;
                 task.kernel->post_process_signal(
                     signal->number, pid, signal->target_thread);
-                if (realtime_pacer_ && !task.kernel->exited()) {
+                if (!task.kernel->exited()) {
                     const std::lock_guard lock { shared_->mach_mutex };
                     pending_task_wakes_->note(target);
                 }
-                if (target != pid && task.kernel->exited())
+                // A peer killed after the barrier has already run. Charge
+                // its ticks and suppress its trap before retiring its VM.
+                if (target != pid && task.kernel->exited() &&
+                    !std::ranges::any_of(progress.pending_commits, [target](const auto& pending) {
+                        return pending.thread.process == target;
+                    }))
                     retire_exited_process(target, task);
             }
         }
@@ -1956,18 +2359,8 @@ namespace {
             if (!request->replace || error != 0)
                 kernel.complete_process_request(cpu, error);
         }
-        if (kernel.exited()) {
+        if (kernel.exited())
             retire_exited_process(pid, process);
-            if (pid != initial_pid)
-                progress.active = nullptr;
-        }
-        if (!realtime_pacer_) {
-            wake_threads({}, true, progress.preferred);
-            return {};
-        }
-        const auto now = std::chrono::steady_clock::now();
-        const bool swept = wake_threads(now, true, progress.preferred);
-        return swept ? std::chrono::steady_clock::now() : now;
     }
 
     void Arm64Session::run()
@@ -1985,7 +2378,7 @@ namespace {
         } completion_wake { uses_host_sockets(options_.network), file_sync_ };
         register_host_io_wake();
         auto& root = *processes_.at(initial_pid);
-        Arm64RunProgress progress { .active = &root };
+        Arm64RunProgress progress {};
         Arm64ExecutionRound round { scheduler_ };
         const bool multicore = scheduler_.processor_count() > 1;
         if (realtime_pacer_)
@@ -2001,6 +2394,13 @@ namespace {
                                    : std::chrono::steady_clock::time_point {};
         };
         auto next_round = sample_round();
+        constexpr auto fair_interval = std::chrono::milliseconds { 1 };
+        constexpr auto ui_fair_interval = std::chrono::milliseconds { 4 };
+        constexpr auto frame_activity = std::chrono::milliseconds { 50 };
+        next_fair_check_ = next_round + fair_interval;
+        auto last_fair_turn = next_round;
+        frame_active_until_ = next_round;
+        std::uint64_t observed_frames = 0;
         while (should_run()) {
             // A command can start or destroy the window. Keep all timing
             // scopes outside the control handler's lifetime.
@@ -2015,8 +2415,35 @@ namespace {
             const auto remaining = options_.ticks
                                        ? *options_.ticks - progress.ticks
                                        : std::numeric_limits<std::uint64_t>::max();
+            sync_dirty_policies();
+            auto preferred = std::exchange(progress.preferred, std::nullopt);
+            // Sample display progress even in headless control sessions.
+            // Defer age grants only while a recent presenter has runnable
+            // UI work. Recheck every millisecond so a blocked client can
+            // promptly get service from a port without importance donation.
+            if (realtime_pacer_ && !preferred && next_round >= next_fair_check_) {
+                next_fair_check_ = next_round + fair_interval;
+                const auto frames = shared_->arm64_display->display().presented_frames();
+                if (frames != observed_frames) {
+                    observed_frames = frames;
+                    frame_active_until_ = next_round + frame_activity;
+                }
+                if (scheduler_.runnable_count() > scheduler_.processor_count() &&
+                    scheduler_.highest_runnable_priority() < xnu::scheduler::realtime_base_priority) {
+                    const bool defer = next_round < frame_active_until_ &&
+                        next_round - last_fair_turn < ui_fair_interval &&
+                        std::ranges::any_of(processes_, [&](const auto& entry) {
+                            return entry.second->interactive_ui &&
+                                scheduler_.highest_priority_runnable_thread(entry.first).has_value();
+                        });
+                    if (!defer) {
+                        preferred = scheduler_.oldest_runnable_thread_except();
+                        last_fair_turn = next_round;
+                    }
+                }
+            }
             const auto slices = round.select(
-                std::exchange(progress.preferred, std::nullopt), remaining,
+                preferred, remaining,
                 arm64_run_quantum(realtime_pacer_.has_value()));
             if (slices.empty()) {
                 if ((!realtime_pacer_ && scheduler_.host_await_count() && wait_for_host_input()) ||
@@ -2031,22 +2458,56 @@ namespace {
             const auto round_start = next_round;
             const auto origin = execution_clock_;
             progress.continued_lanes.clear();
-            for (const auto& slice : slices) {
-                // An earlier slice can suspend, replace or exit a task.
-                // Discard its unused reservation without charging any ticks.
-                if (multicore) {
-                    const auto info = scheduler_.dispatch_info(slice.thread);
-                    if (!should_run() || !info || info->state != XnuThreadState::Running ||
-                        (info->bound_processor && *info->bound_processor != slice.processor)) {
-                        scheduler_.complete_slice(slice.thread, 0,
-                            XnuSliceCompletion::Continue, XnuTimeAccounting::Deferred);
-                        continue;
-                    }
+            const auto valid = [&](const XnuScheduledSlice& slice) {
+                const auto info = scheduler_.dispatch_info(slice.thread);
+                return info && info->state == XnuThreadState::Running &&
+                    (!info->bound_processor || *info->bound_processor == slice.processor);
+            };
+            for (auto pending = slices; !pending.empty();) {
+                const auto& first = pending.front();
+                // An earlier commit can suspend, replace or exit a task.
+                if (multicore && (!should_run() || !valid(first))) {
+                    scheduler_.complete_slice(first.thread, 0,
+                        XnuSliceCompletion::Continue, XnuTimeAccounting::Deferred);
+                    pending = pending.subspan(1);
+                    continue;
                 }
-                next_round = execute_slice(slice, origin, progress, round_start);
+
+                // Only admit a contiguous prefix. Commits preserve scheduler
+                // order, and every remaining reservation is checked afresh.
+                std::size_t count = 1;
+                while (count < std::min(lanes_.size(), pending.size())) {
+                    const auto& next = pending[count];
+                    if (!valid(next))
+                        break;
+                    const auto& candidate = *lookup_process(next.thread.process);
+                    if (std::ranges::any_of(pending.first(count), [&](const auto& peer) {
+                            const auto& other = *lookup_process(peer.thread.process);
+                            return candidate.fork_family == other.fork_family ||
+                                candidate.cpu.code_cache() == other.cpu.code_cache();
+                        }))
+                        break;
+                    ++count;
+                }
+                if (count > 1) {
+                    execute_parallel(pending.first(count), origin, progress, round_start);
+                } else {
+                    const auto started = execution_clock_;
+                    const auto quantum = prepare_slice(first, progress);
+                    const auto run = execute_slice(first, quantum, origin, progress, round_start,
+                        Cpu64::Execution::Serial);
+                    commit_slice(first, started, progress, run);
+                }
+                pending = pending.subspan(count);
+                if (!progress.shutdown) {
+                    next_round = sample_round();
+                    if (wake_threads(next_round, true, progress.preferred))
+                        next_round = sample_round();
+                }
             }
         }
 
+        present_frame();
         if (display_presenter_)
             display_presenter_->flush_presentation();
         std::string_view stop_reason = "host-request";

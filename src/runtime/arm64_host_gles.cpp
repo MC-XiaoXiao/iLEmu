@@ -376,6 +376,12 @@ bool Arm64HostGles::dispatch_gl(AddressSpace64& memory, Arm64State& cpu,
             return true;
         }
         auto& group = sharegroups_.at(current.sharegroup);
+        if (operation == Gl::FinishObjectApple && static_cast<std::uint32_t>(cpu.x[1]) == 0x1702U) {
+            const auto texture = group.textures.find(static_cast<std::uint32_t>(cpu.x[2]));
+            if (texture != group.textures.end() && texture->second &&
+                wait_for_image(current, thread, texture->second->storage))
+                return true;
+        }
         if (operation == Gl::TexSubImage2D && static_cast<std::uint32_t>(cpu.x[1]) == gles_abi::texture_2d &&
             static_cast<std::uint32_t>(cpu.x[2]) == 0) {
             const auto& texture = current.bindings()[0];
@@ -388,7 +394,7 @@ bool Arm64HostGles::dispatch_gl(AddressSpace64& memory, Arm64State& cpu,
                 }
             }
         }
-        if (!group.pending_private_draws.empty()) {
+        if (operation != Gl::Flush && !group.pending_private_draws.empty()) {
             reap_private(group);
             if (!group.pending_private_draws.empty() &&
                 needs_private_barrier(memory, cpu, current, group, operation) &&
@@ -400,12 +406,10 @@ bool Arm64HostGles::dispatch_gl(AddressSpace64& memory, Arm64State& cpu,
         }
         // Flush queues native submission below. Only observers wait
         // for the preceding FIFO work and consume its errors.
-        if ((operation == Gl::Flush || operation == Gl::GetError) &&
+        if ((operation == Gl::GetError || (operation == Gl::Flush && !current.program_flushes.empty())) &&
             settle_pending_deferred_flush(current, thread, operation == Gl::GetError)) {
             return true;
         }
-        if (operation == Gl::Finish && !publish_context(current))
-            record_gpu_failure(current);
         if ((operation >= Gl::FinishObjectApple && operation <= Gl::GetSyncIv) ||
             operation == Gl::WaitSync || operation == Gl::Finish) {
             const bool parked = sync_gles(memory, cpu, current, operation, thread);
@@ -415,7 +419,7 @@ bool Arm64HostGles::dispatch_gl(AddressSpace64& memory, Arm64State& cpu,
         const bool queries_program_support =
             (operation == Gl::GetString && query == shading_language_version) ||
             (operation == Gl::GetIntegerv && queries_program_limits(query));
-        if (((operation >= Gl::ActiveTexture && operation != Gl::BlendFunc &&
+        if (!group.probed_programs && ((operation >= Gl::ActiveTexture && operation != Gl::BlendFunc &&
                 operation != Gl::BlendColor && operation != Gl::PixelStore) || queries_program_support) &&
             initialize_programs(current, thread)) {
             return true;
@@ -744,10 +748,14 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                         cpu.pc = pc;
                         return true;
                     }
+                    if (operation == Entry::Destroy && wait_for_context_images(current, thread)) {
+                        cpu.pc = pc;
+                        return true;
+                    }
                     auto& group = sharegroups_.at(current.sharegroup);
                     if (!group.pending_private_draws.empty()) {
                         const auto parameter = static_cast<std::uint32_t>(cpu.x[1]);
-                        bool wait = operation == Entry::Destroy || parameter == eagl_gli::framebuffer_swap_signal;
+                        bool wait = operation == Entry::Destroy;
                         if (!wait && parameter == eagl_gli::iosurface_orientation) {
                             const auto target = memory.read32(cpu.x[2]);
                             const auto* image = target ? bound_image(current, *target) : nullptr;
@@ -1151,65 +1159,98 @@ std::uint32_t Arm64HostGles::start_swap(AddressSpace64& memory, Context& context
     std::array<std::uint32_t, 3> words;
     if (!memory.copy_out(cpu.x[2], std::as_writable_bytes(std::span { words })))
         return bad_address;
-    if (!kernel)
+    if (!kernel || !kernel->arm64_display)
         return bad_value;
     const auto id = swap_invocation(cpu, thread);
     auto& swap = pending_swap_.emplace(id, context, *kernel, words);
+    swap.publication.surfaces = &kernel->arm64_display->surface_store();
     swap.publication.reserve(context);
-    if (!swap.publication.reserved)
-        return finish_swap(false);
+    // Preserve ordering with private passes without a separate park/retry
+    // before the export. Its FIFO completion covers every earlier pass.
+    auto& group = sharegroups_.at(context.sharegroup);
+    reap_private(group);
+    if (!group.pending_private_draws.empty())
+        swap.publication.private_tail = group.pending_private_draws.back().result->completion();
+    if (!swap.publication.producer && !swap.publication.private_tail)
+        return finish_swap();
 
-    // Install all fallible bookkeeping before exposing a FIFO readback.
+    // Install all fallible bookkeeping before exposing a FIFO publication.
     // A failed allocation releases the reservation with its CPU drain intact.
     try {
         // The process has one host continuation. No other swap can use
         // this slot until it completes, even if older returns are consumed.
         swap_results_.reserve(swap_results_.size() + 1);
         wait_for_program(thread, context, [this] {
-            host_call_->blocked_on = pending_swap_->publication.pending();
-            if (host_call_->blocked_on)
-                return false;
             const auto invocation = pending_swap_->invocation;
-            const auto status = finish_swap(false);
+            auto status = bad_renderer;
+            try {
+                host_call_->blocked_on = pending_swap_->publication.pending();
+                if (host_call_->blocked_on)
+                    return false;
+                status = finish_swap();
+            } catch (const std::exception&) {
+                // wait_for_program consumes exceptions. Retire this token
+                // and return its error once instead of replaying the signal.
+                cancel_pending_swap();
+            }
             if (host_call_->thread)
                 swap_results_.push_back({ invocation, status });
             return true;
         });
+        host_call_->blocked_on = swap.publication.pending();
     } catch (...) {
-        pending_swap_.reset();
+        host_call_.reset();
+        cancel_pending_swap();
         throw;
     }
-    host_call_->blocked_on = swap.publication.pending();
     if (!host_call_->blocked_on) {
         host_call_.reset();
-        return finish_swap(false);
+        return finish_swap();
     }
     if (arm64_perf_detail)
         ++arm64_perf_detail->swap_waits;
     return 0; // Dispatch leaves the SVC and the issuer's registers intact.
 }
 
-std::uint32_t Arm64HostGles::finish_swap(bool teardown)
+void Arm64HostGles::cancel_pending_swap()
 {
+    if (!pending_swap_)
+        return;
+    auto& swap = *pending_swap_;
+    const auto [service, token, layer] = swap.words;
+    record_gpu_failure(swap.context);
+    {
+        const std::lock_guard lock(swap.kernel.mach_mutex);
+        kernel_iokit::display::fail_arm64_swap_locked(swap.kernel, service, token, layer);
+    }
+    pending_swap_.reset();
+}
+
+std::uint32_t Arm64HostGles::finish_swap()
+try {
     auto& swap = *pending_swap_;
     const auto [service, token, layer] = swap.words;
     auto& kernel = swap.kernel;
     // No Mach lock spans FIFO work or scatter. Keep writers excluded until
     // the compositor has consumed the published image under the Mach lock.
-    const bool published = swap.publication.publish(swap.context);
-    auto status = bad_renderer;
-    if (!published)
-        record_gpu_failure(swap.context);
-    if (published || teardown) {
+    reap_private(sharegroups_.at(swap.context.sharegroup));
+    if (!swap.publication.publish(swap.context)) {
+        // Returning a GLI error alone leaves an unsignaled layer at the
+        // front of the compositor queue, blocking every later frame.
+        cancel_pending_swap();
+        return bad_renderer;
+    }
+    std::uint32_t status;
+    {
         const std::lock_guard lock(kernel.mach_mutex);
-        if (published)
-            status = kernel_iokit::display::signal_arm64_swap_locked(
-                kernel, service, token, layer) == 0 ? 0U : bad_value;
-        else
-            kernel_iokit::display::fail_arm64_swap_locked(kernel, service, token, layer);
+        status = kernel_iokit::display::signal_arm64_swap_locked(
+            kernel, service, token, layer) == 0 ? 0U : bad_value;
     }
     pending_swap_.reset();
     return status;
+} catch (const std::exception&) {
+    cancel_pending_swap();
+    return bad_renderer;
 }
 
 void Arm64HostGles::finish_swap_on_teardown()
@@ -1217,7 +1258,7 @@ void Arm64HostGles::finish_swap_on_teardown()
     if (!pending_swap_)
         return;
     host_call_.reset();
-    static_cast<void>(finish_swap(true));
+    static_cast<void>(finish_swap());
 }
 
 std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& context,
@@ -1297,6 +1338,7 @@ std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& contex
     auto storage = make_storage(words[3], words[4], format, {}, std::move(pages));
     if (!storage)
         return bad_renderer;
+    storage->deferred = display.deferred_surface(*storage->iosurface);
     *image = std::move(storage);
     return 0;
 }
@@ -1652,7 +1694,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             if (!name)
                 return set_error(context, invalid_value);
             if (const auto it = group.textures.find(*name); it != group.textures.end() &&
-                it->second && !publish_image(it->second->storage))
+                it->second && !retire_image_view(it->second->storage))
                 return record_gpu_failure(context);
             const auto texture = group.textures.extract(*name);
             if (texture.empty() || !texture.mapped())
@@ -1783,7 +1825,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                     context.framebuffer = 0;
             } else if (const auto found = group.renderbuffers.find(*name);
                        found != group.renderbuffers.end()) {
-                if (!publish_image(found->second->storage))
+                if (!retire_image_view(found->second->storage))
                     return record_gpu_failure(context);
                 if (context.renderbuffer == *name)
                     context.renderbuffer = 0;
@@ -1858,7 +1900,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             (format == stencil_index8 && !renderer_->supports_stencil8()) ||
             (format == depth24_stencil8 && !renderer_->supports_depth24_stencil8()))
             return set_error(context, invalid_enum);
-        if (!publish_image(rb->second->storage))
+        if (!retire_image_view(rb->second->storage))
             return record_gpu_failure(context);
         if (!arg(3) || !arg(4)) {
             rb->second->storage.reset();
@@ -2005,6 +2047,28 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         break;
     }
 
+    if (operation == Gl::Flush) {
+        auto& worker = group.worker;
+        if (worker && worker->needs_flush()) {
+            if (auto ticket = worker->enqueue_flush()) {
+                pipeline_tail_ = ticket->completion();
+                context.program_flushes.emplace_back(ticket->completion(), context.next_error_sequence++);
+                prefetch_cpu_image(context);
+            } else {
+                record_gpu_failure(context);
+            }
+        }
+        // FD imports and exports submit their own Vulkan commands, as do
+        // private clear encoders. No fixed command stream is left to flush
+        // on the guest thread, even if the FIFO is still issuing those jobs.
+        if (group.fd_targets)
+            return;
+        const auto fb = context.framebuffers.find(context.framebuffer);
+        const auto target = fb == context.framebuffers.end() ? nullptr : fb->second.color_storage();
+        if (target && !target->iosurface && target->target && !renderer_->flush(target->key))
+            record_gpu_failure(context);
+        return;
+    }
     const auto buffer = context.framebuffers.find(context.framebuffer);
     const auto* attachments = buffer == context.framebuffers.end() ? nullptr : &buffer->second;
     const bool has_color = attachments && (attachments->color || attachments->color_texture);
@@ -2025,9 +2089,10 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         status = framebuffer_incomplete_attachment;
     } else {
         const auto& base = target ? target : depth ? depth : stencil;
-        if (std::ranges::any_of(std::array { depth, stencil }, [&](const auto& storage) {
-                return storage && (base->width != storage->width || base->height != storage->height);
-            }))
+        const auto mismatched = [&](const auto& storage) {
+            return storage && (base->width != storage->width || base->height != storage->height);
+        };
+        if (mismatched(depth) || mismatched(stencil))
             status = incomplete_dimensions;
     }
     if (operation == Gl::FramebufferStatus) {
@@ -2036,21 +2101,6 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             return set_error(context, invalid_enum);
         }
         cpu.x[0] = status;
-        return;
-    }
-    if (operation == Gl::Flush) {
-        auto& worker = group.worker;
-        if (worker && worker->needs_flush()) {
-            if (auto ticket = worker->enqueue_flush()) {
-                pipeline_tail_ = ticket->completion();
-                context.program_flushes.emplace_back(ticket->completion(), context.next_error_sequence++);
-            } else {
-                record_gpu_failure(context);
-            }
-        }
-        // Fixed-renderer submissions are independent of deferred EGL draws.
-        if (target && target->has_color() && !renderer_->flush(target->key))
-            record_gpu_failure(context);
         return;
     }
     constexpr std::uint32_t invalid_framebuffer_operation = 0x0506;
@@ -2118,7 +2168,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             if (wait_before_surface_write(context, thread, target) ||
                 defer_clear(context, thread, display, target, area, planes))
                 return;
-            if (wait_before_cpu_access(context, thread))
+            if (wait_before_cpu_access(context, thread) || wait_for_image(context, thread, target))
                 return;
             // Even a wrapped color buffer can share planes with queued
             // private or deferred clears. All plane writes use one FIFO.
@@ -2200,6 +2250,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             std::uint64_t { arg(2) } + arg(4) > target->height)
             return set_error(context, invalid_value);
         if (!arg(3) || !arg(4))
+            return;
+        if (wait_for_image(context, thread, target))
             return;
         if (!read_color_frame())
             return record_gpu_failure(context);

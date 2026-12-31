@@ -169,8 +169,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsdthread_create(
         assumed_thread_ids_.emplace(slot, parent->second);
     started_thread_ = start;
     ++next_thread_slot_;
-    output_.line("[pthread] arm64 create pid=" + std::to_string(process_->pid) +
-        " slot=" + std::to_string(slot));
+    if (output_.verbose())
+        output_.line("[pthread] arm64 create pid=" + std::to_string(process_->pid) +
+            " slot=" + std::to_string(slot));
     return { pthread_address };
 }
 
@@ -218,14 +219,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsdthread_terminate(
     static_cast<void>(shared_state_->psynch_runtime->cancel_wait(
         { pid, current_thread_slot_ }, true));
     cancel_workqueue_idle(current_thread_slot_);
+    if (const auto worker = pthread_runtime_.worker(current_thread_slot_))
+        std::erase(dispatch_classes_[worker->thread_class].workers, current_thread_slot_);
     pthread_runtime_.remove_worker(current_thread_slot_);
     thread_names_.erase(current_thread_slot_);
     assumed_thread_ids_.erase(current_thread_slot_);
     thread_terminated_ = true;
     if (last_thread)
         terminate_process(0);
-    output_.line("[pthread] arm64 terminate pid=" + std::to_string(pid) +
-        " slot=" + std::to_string(current_thread_slot_));
+    if (output_.verbose())
+        output_.line("[pthread] arm64 terminate pid=" + std::to_string(pid) +
+            " slot=" + std::to_string(current_thread_slot_));
     return { };
 }
 

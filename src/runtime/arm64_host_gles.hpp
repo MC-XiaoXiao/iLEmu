@@ -12,6 +12,7 @@
 #include "graphics/gles_sampler_state.hpp"
 #include "graphics/host_graphics.hpp"
 #include "graphics/surface_store.hpp"
+#include "kernel/arm64_display_resources.hpp"
 
 #include <array>
 #include <atomic>
@@ -31,7 +32,6 @@
 namespace ilemu {
 class AddressSpace64;
 class Cpu64;
-class Arm64DisplayResources;
 struct KernelSharedState;
 class GlesDepth24Attachment;
 class GlesRenderer;
@@ -97,10 +97,18 @@ public:
         bool* check_time_next = nullptr);
     void forget_thread(std::uint32_t thread);
     [[nodiscard]] bool waiting_for_host(std::uint32_t thread) const;
-    [[nodiscard]] bool has_pipelined_work() const { return pipeline_tail_.has_value(); }
+    [[nodiscard]] bool has_pipelined_work() const { return pipeline_tail_ || cpu_prefetch_; }
     [[nodiscard]] auto host_wait_deadline() const
     {
-        return host_call_ ? host_call_->deadline : std::chrono::steady_clock::time_point::max();
+        using Clock = std::chrono::steady_clock;
+        if (!host_call_)
+            return Clock::time_point::max();
+        // Capacity and gate waits can change during another task's poll,
+        // after the last FIFO completion. Recheck without spinning or
+        // changing the guest's explicit ClientWaitSync deadline.
+        if (!host_call_->blocked_on && host_call_->deadline == Clock::time_point::max())
+            return Clock::now() + std::chrono::milliseconds(1);
+        return host_call_->deadline;
     }
     [[nodiscard]] bool has_pending_host_call() const { return host_call_.has_value(); }
     [[nodiscard]] bool host_call_may_progress() const
@@ -150,6 +158,11 @@ private:
         std::shared_ptr<GlesDepth24Attachment> depth;
         std::shared_ptr<GlesStencil8Attachment> stencil;
         std::optional<SurfaceStore::SharedPages> iosurface;
+        std::shared_ptr<Arm64DisplayResources::DeferredSurface> deferred;
+        std::shared_ptr<std::atomic<std::uint32_t>> seed() const
+        {
+            return deferred ? std::shared_ptr<std::atomic<std::uint32_t>>(deferred, &deferred->seed) : nullptr;
+        }
         std::weak_ptr<const DisplayFrame> resident_cpu_frame;
         std::optional<std::uint64_t> resident_surface_generation;
         std::vector<std::uint64_t> resident_page_generations;
@@ -259,6 +272,7 @@ private:
             return false;
         }
         bool probed_programs { };
+        bool shared_targets {}, fd_targets {};
         [[nodiscard]] bool programmable() const { return limits.has_value(); }
     };
     struct Context {
@@ -358,6 +372,8 @@ private:
         HostRectangle, const GlesAttachmentClear&);
     bool defer_clear(Context&, std::uint32_t thread, Arm64DisplayResources&,
         const std::shared_ptr<Storage>&, HostRectangle, const GlesAttachmentClear&);
+    bool submit_scanout(Sharegroup&, Context&, std::uint32_t thread, Arm64DisplayResources&, SurfacePublicationGate*,
+        const std::shared_ptr<Storage>&, const GlesProgramDraw&, const GlesRasterState&, std::uint32_t mode);
     void draw_program(AddressSpace64&, Arm64State&, Context&, std::uint32_t thread,
         Arm64DisplayResources&, const std::shared_ptr<Storage>& target, bool indexed);
     [[nodiscard]] bool has_pending_deferred_draw(const Context&) const;
@@ -366,28 +382,37 @@ private:
         bool issuer_only = false);
     void settle_pending_private_sync(Sharegroup&);
     void reap_completed_pipelined_work();
-    [[nodiscard]] static bool reserve_private_ticket();
+    void prefetch_cpu_image(const Context&);
+    bool wait_for_context_images(Context&, std::uint32_t thread);
     void reap_private(Sharegroup&);
     bool needs_private_barrier(AddressSpace64&, const Arm64State&, Context&, Sharegroup&, Gl) const;
     void delete_unused_program(Sharegroup&, std::uint32_t name,
         std::uint32_t thread, Context&);
     struct LazySharedBatch;
     struct LazySharedStream;
+    bool preserve_sample(Context&, std::uint32_t thread, Arm64DisplayResources&,
+        const std::shared_ptr<LazySharedBatch>&);
+    bool wait_for_publication(Context&, std::uint32_t thread, const std::shared_ptr<LazySharedBatch>&);
+    bool wait_for_image(Context&, std::uint32_t thread, const std::shared_ptr<Storage>&);
     [[nodiscard]] static LazySharedStream& lazy_shared_stream();
     [[nodiscard]] static bool drain_lazy_shared(
         const Storage* drawing_target, const Context* observing_context = nullptr,
         bool failed_only = false, const GlesProgramWorker* worker = nullptr);
     static bool set_image_orientation(const std::shared_ptr<Storage>&, bool inverted);
     static bool publish_image(const std::shared_ptr<Storage>&);
+    static bool retire_image_view(const std::shared_ptr<Storage>&);
     static bool publish_context(const Context&, bool failed_only = false);
     struct SwapPublication {
         std::shared_ptr<LazySharedBatch> producer;
+        std::shared_ptr<const GlesWorkCompletion> private_tail;
+        const SurfaceStore* surfaces {};
         bool reserved {};
         SwapPublication() = default;
         SwapPublication(const SwapPublication&) = delete;
         ~SwapPublication();
         void reserve(const Context&);
         [[nodiscard]] std::shared_ptr<const GlesWorkCompletion> pending();
+        [[nodiscard]] bool publish_native() const;
         [[nodiscard]] bool publish(const Context&) const;
     };
     struct SwapInvocation {
@@ -409,7 +434,8 @@ private:
     [[nodiscard]] static SwapInvocation swap_invocation(const Arm64State&, std::uint32_t thread);
     [[nodiscard]] std::uint32_t start_swap(AddressSpace64&, Context&, const Arm64State&,
         std::uint32_t thread, KernelSharedState*);
-    [[nodiscard]] std::uint32_t finish_swap(bool teardown);
+    [[nodiscard]] std::uint32_t finish_swap();
+    void cancel_pending_swap();
     [[nodiscard]] bool refresh_sampled_texture(Sharegroup&, const Texture&);
     [[nodiscard]] std::uint64_t get_string(AddressSpace64&, Context&, std::uint32_t name);
     void get_integerv(AddressSpace64&, Context&, std::uint32_t name, std::uint64_t output);
@@ -441,6 +467,8 @@ private:
     // another guest thread can finish a nested call before it is consumed.
     std::pmr::vector<SwapResult> swap_results_;
     std::optional<PendingSwap> pending_swap_;
+    // Prefetch has no Mach transaction. Its sealed readback owns the pixels.
+    std::shared_ptr<LazySharedBatch> cpu_prefetch_;
     std::uint64_t next_sync_name_ { 1 };
     // Keep this task on completion polling without parking a guest thread.
     std::optional<std::weak_ptr<const GlesWorkCompletion>> pipeline_tail_;

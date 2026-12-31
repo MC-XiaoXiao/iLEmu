@@ -4,6 +4,7 @@
 #include "foundation/cpu64.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <limits>
 
@@ -12,11 +13,16 @@ namespace ilemu::runtime_detail {
 struct Arm64SliceRun {
     Cpu64RunResult stop;
     std::uint64_t ticks;
+    // Carried to the ordered commit, even if another lane commits first.
+    unsigned local_gl {};
+    bool gles_dispatched {};
+    bool tried_leaf {};
 };
 
 // Realtime reservations may span several native runs. Keep the original
 // interrupt polling interval even on a compute-only guest loop.
 inline constexpr std::uint64_t arm64_poll_quantum = 16'384;
+inline constexpr std::uint64_t arm64_worker_chunk = 2'048;
 inline constexpr unsigned maximum_slice_local_calls = 256;
 constexpr std::uint64_t arm64_run_quantum(bool realtime)
 {
@@ -81,19 +87,27 @@ inline bool arm64_slice_local_syscall(const Arm64State& state)
 
 template<class Run, class Continue, class ContinueBudget>
 Arm64SliceRun run_arm64_slice(std::uint64_t quantum, std::uint64_t origin,
-    Run&& run, Continue&& continue_after_svc, ContinueBudget&& continue_after_budget)
+    Run&& run, Continue&& continue_after_svc, ContinueBudget&& continue_after_budget,
+    const std::atomic_bool* coordinator_done = nullptr)
 {
     std::uint64_t ticks = 0;
     auto next_poll_at = std::min(quantum, arm64_poll_quantum);
     for (;;) {
         const auto elapsed = std::min(ticks, std::numeric_limits<std::uint64_t>::max() - origin);
-        const auto budget = next_poll_at - ticks;
+        const auto remaining = next_poll_at - ticks;
+        const auto budget = coordinator_done ? std::min(remaining, arm64_worker_chunk) : remaining;
         auto stop = run(budget, origin + elapsed);
         ticks += stop.ticks_consumed;
         if (!stop.fault && !stop.exception && stop.ticks_consumed && ticks < quantum) {
             const bool svc = stop.svc && stop.reason == Dynarmic::HaltReason::UserDefined1;
-            const bool exhausted = !stop.svc && stop.reason == Dynarmic::HaltReason {} &&
-                ticks >= next_poll_at;
+            const bool clean = !stop.svc && stop.reason == Dynarmic::HaltReason {};
+            // Only realtime workers split a native poll. Always execute the
+            // first chunk, and keep the original poll boundary on overshoot.
+            // An early stop commits actual ticks as Continue, never Yield.
+            if (coordinator_done && clean && ticks < next_poll_at && stop.ticks_consumed >= budget &&
+                !coordinator_done->load(std::memory_order_relaxed))
+                continue;
+            const bool exhausted = clean && ticks >= next_poll_at;
             if (svc || exhausted) {
                 // Poll before consuming a boundary SVC. On yield the outer
                 // dispatcher must still see that trap exactly once.

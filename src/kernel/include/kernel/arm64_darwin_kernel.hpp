@@ -22,6 +22,7 @@
 #include "kernel/flat_slot_map.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <ctime>
 #include <filesystem>
@@ -30,6 +31,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -118,7 +120,32 @@ public:
         std::function<void(std::uint32_t, std::int32_t)> handler);
     [[nodiscard]] std::int32_t task_base_priority() const;
     [[nodiscard]] bool task_backgrounded() const noexcept;
+    [[nodiscard]] ProcessExecutionPolicy& execution_policy() const noexcept;
+    // Darwin 13 suppression and latency/throughput tiers are independent
+    // of the pthread QoS classes used by later Darwin releases.
+    struct TaskPolicy {
+        bool low_priority {}, suppressed {};
+        std::uint32_t latency_override {}, throughput_override {};
+    };
+    [[nodiscard]] const TaskPolicy& task_policy() const noexcept { return task_policy_; }
+    void set_task_policy_lookup(std::function<Arm64DarwinKernel*(std::uint32_t)> lookup,
+        std::shared_ptr<std::atomic_bool> dirty)
+    {
+        task_policy_lookup_ = std::move(lookup);
+        policy_dirty_ = std::move(dirty);
+        execution_policy().set_policy_dirty_flag(policy_dirty_);
+    }
     [[nodiscard]] bool gpu_denied() const noexcept;
+    // Earliest device deadline sampled under the last message/timer trap's
+    // existing Mach lock. A stale earlier deadline only prompts a recheck.
+    [[nodiscard]] std::optional<std::uint64_t> mach_device_deadline() const noexcept
+    {
+        return mach_device_deadline_;
+    }
+    [[nodiscard]] bool pending_signal_delivery() const
+    {
+        return signals_.pending(current_thread_slot_);
+    }
     [[nodiscard]] std::optional<Arm64ThreadSchedule>
     take_scheduler_request() noexcept;
     // Mach receives publish a targeted completion and clock waits have
@@ -208,6 +235,12 @@ private:
         bool truncate { };
     };
     // Wait maps and summaries share the task's serialized kernel context.
+    struct EmptyKevents {
+        std::optional<std::uint64_t> deadline;
+        std::optional<std::uint64_t> mach, io, notifications, files;
+    };
+    mutable std::optional<EmptyKevents> empty_kevents_;
+    [[nodiscard]] bool kevents_clean(std::uint64_t now) const;
     mutable std::optional<Arm64WaitSources> cached_sources_;
     mutable std::optional<std::uint64_t> cached_deadline_;
     [[nodiscard]] std::optional<std::uint64_t> compute_wait_deadline() const;
@@ -217,6 +250,7 @@ private:
     {
         ++wait_summary_revision_;
         cached_sources_.reset();
+        empty_kevents_.reset();
     }
     void invalidate_wait_deadline() const
     {
@@ -321,6 +355,9 @@ private:
     static void return_bsd(Cpu64& cpu, ReturnValue result);
     std::uint64_t dispatch_mach(
         Cpu64& cpu, std::uint32_t trap, const Arguments& args);
+    bool send_task_policy_locked(const Arguments& args);
+    std::uint32_t apply_task_policy_locked(std::uint32_t target,
+        std::uint32_t flavor, std::span<const std::byte> info);
     std::uint32_t mach_message(
         Cpu64& cpu, std::uint32_t trap, const Arguments& args);
     [[nodiscard]] std::optional<std::uint32_t> begin_mach_receive_locked(
@@ -364,6 +401,7 @@ private:
     ReturnValue stat(Cpu64& cpu, std::uint32_t number, const Arguments& args);
     ReturnValue disk_ioctl(const Arguments& args);
     ReturnValue getattrlist(const Arguments& args);
+    ReturnValue getdirentriesattr(const Arguments& args);
     ReturnValue getdirentries64(const Arguments& args);
     ReturnValue fchdir(int fd);
     ReturnValue statfs(std::uint32_t number, const Arguments& args);
@@ -504,7 +542,8 @@ private:
     [[nodiscard]] bool guest_vnode_allows(
         const hfs::Metadata& metadata, std::uint32_t mode) const;
     [[nodiscard]] std::optional<hfs::Metadata> guest_vnode_metadata_locked(
-        const std::filesystem::path& host, bool follow, int descriptor = -1) const;
+        const std::filesystem::path& host, bool follow, int descriptor = -1,
+        hfs::MetadataQueryFields fields = hfs::MetadataQueryFields::All) const;
     using SeatbeltLabel = std::shared_ptr<const bsd::sandbox::SeatbeltProfile>;
     [[nodiscard]] SeatbeltLabel seatbelt_label() const;
     [[nodiscard]] std::uint32_t check_seatbelt_vnode(const SeatbeltLabel& label,
@@ -581,6 +620,7 @@ private:
     AddressSpace64& memory_;
     Output& output_;
     std::filesystem::path rootfs_;
+    const std::filesystem::path data_root_ { rootfs_ / "private/var" };
     DeviceModel device_;
     hfs::VolumeLayout hfs_volumes_;
     hfs::MetadataProvider hfs_metadata_;
@@ -665,6 +705,10 @@ private:
         std::optional<std::uint64_t> deadline;
     };
     FlatSlotMap<MachReceiveWait> mach_receive_waits_;
+    std::optional<std::uint64_t> empty_receive_generation_;
+    std::optional<std::uint64_t> receive_deadline_;
+    Arm64WaitSources::Generation::Subscription receive_subscription_;
+    [[nodiscard]] bool receive_poll_required(std::uint64_t now) const;
     std::map<std::uint32_t, SandboxAuditSenders> sandbox_audit_senders_;
     struct ClockWait {
         std::uint64_t deadline;
@@ -681,6 +725,10 @@ private:
     std::vector<IdleWorkqueueThread> workqueue_idle_threads_;
     bool thread_blocked_ { };
     XnuScheduler* scheduler_ { };
+    TaskPolicy task_policy_;
+    std::optional<std::uint64_t> mach_device_deadline_;
+    std::function<Arm64DarwinKernel*(std::uint32_t)> task_policy_lookup_;
+    std::shared_ptr<std::atomic_bool> policy_dirty_;
     std::function<std::size_t()> resident_guest_pages_query_;
     std::function<bool(std::uint32_t, std::uint32_t, std::uint32_t)>
         thread_cpu_limit_handler_;
@@ -688,6 +736,18 @@ private:
     std::function<void(std::uint32_t, std::int32_t)> task_priority_handler_;
     std::optional<Arm64ThreadSchedule> scheduler_request_;
     DarwinPthreadRuntime pthread_runtime_;
+    // Only dispatch requests enter ARM64's workqueue. Track non-idle slots
+    // by class, but always consult the scheduler for blocking/suspension.
+    struct DispatchClass {
+        // Only active slots are counted. Admission doesn't depend on their
+        // order, and parking a worker retains space for the next upcall.
+        std::vector<std::uint32_t> workers;
+        std::uint32_t constrained_requests {};
+    };
+    std::array<DispatchClass, DarwinPthreadRuntime::maximum_workqueue_priority_count>
+        dispatch_classes_;
+    std::uint32_t overcommit_requests_ {};
+    std::vector<XnuThreadId> queued_threads_;
     std::optional<Arm64ThreadStart> started_thread_;
     std::uint32_t current_thread_slot_ { };
     std::uint32_t next_thread_slot_ { 1 };
@@ -695,7 +755,19 @@ private:
     std::optional<Arm64ProcessSignal> pending_process_signal_;
     std::map<int, DarwinFileGuard> descriptor_guards_;
     std::map<int, std::uint32_t> extra_descriptor_flags_;
-    FlatSlotMap<std::optional<std::uint64_t>> psynch_waits_;
+    struct PsynchWait {
+        std::optional<std::uint64_t> deadline;
+        bool shared;
+    };
+    FlatSlotMap<PsynchWait> psynch_waits_;
+    bool psynch_dirty_ {};
+    bool shared_psynch_waits_ {};
+    std::optional<std::uint64_t> psynch_deadline_;
+    [[nodiscard]] bool psynch_poll_required(std::uint64_t now) const
+    {
+        return psynch_dirty_ || shared_psynch_waits_ ||
+            (psynch_deadline_ && now >= *psynch_deadline_);
+    }
     std::function<bool(XnuThreadId)> thread_signal_query_;
     struct MachSendWait;
     FlatSlotMap<std::shared_ptr<MachSendWait>> mach_send_waits_;

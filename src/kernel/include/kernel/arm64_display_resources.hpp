@@ -10,6 +10,7 @@
 #include "kernel/kernel_iokit_display.hpp"
 #include <atomic>
 #include <array>
+#include <functional>
 #include <list>
 #include <map>
 #include <optional>
@@ -21,6 +22,9 @@ enum class Right : std::uint32_t;
 namespace ilemu {
 
 class AddressSpace64;
+class GlesRenderer;
+struct GuestFileBacking;
+enum class PerfSurfaceKind : std::uint8_t;
 
 // The LCD and IOSurface registry are shared by the session. Each client
 // maps the same backing pages at an address in its own task.
@@ -41,6 +45,33 @@ public:
         std::list<SwapWait> pending;
         std::optional<std::uint64_t> earliest;
     };
+
+    // Only a completed renderer publication is eligible for scanout. The
+    // producer revokes it before admitting another write or scattering pages.
+    struct NativeImage {
+        std::shared_ptr<GlesRenderer> renderer;
+        std::shared_ptr<HostSurface> surface;
+        std::atomic<bool> current {};
+        ~NativeImage();
+    };
+    [[nodiscard]] static std::shared_ptr<NativeImage> create_native_image(
+        const std::shared_ptr<GlesRenderer>&, DisplayGeometry, PerfSurfaceKind);
+    // Shared by every attachment of this allocation, including imported views.
+    // Display role belongs to the allocation. Pixel validity belongs to the
+    // current producer and is revoked by its page gate on CPU observation.
+    struct ScanoutSource {
+        virtual ~ScanoutSource() = default;
+        virtual std::shared_ptr<NativeImage> prepare_scanout(const SurfaceStore&) = 0;
+        virtual bool settle_seed() { return false; }
+    };
+    struct DeferredSurface {
+        std::atomic<std::uint32_t> seed {};
+        // A prediction only. Never changes access rights or pixel validity.
+        std::atomic<bool> cpu_consumer {};
+        bool scanout {};
+        std::weak_ptr<ScanoutSource> producer;
+    };
+    [[nodiscard]] std::shared_ptr<DeferredSurface> deferred_surface(const SurfaceStore::SharedPages&) const;
 
     explicit Arm64DisplayResources(DisplayGeometry geometry);
 
@@ -63,8 +94,6 @@ public:
     [[nodiscard]] bool write_surface_argb(AddressSpace64& memory,
         std::uint32_t pid, std::uint32_t id,
         std::span<const std::uint32_t> pixels);
-    [[nodiscard]] std::shared_ptr<std::atomic<std::uint32_t>> deferred_surface_seed(
-        const SurfaceStore::SharedPages&) const;
     [[nodiscard]] bool fill_retained_surface_argb(const SurfaceStore::SharedPages& pages,
         std::uint32_t argb, const HostRectangle& area,
         std::optional<std::uint64_t>* published_generation = nullptr);
@@ -110,14 +139,14 @@ private:
         std::span<std::uint64_t> expected_generations, SurfaceStore::ArgbSource source,
         std::optional<std::uint64_t>* published_generation, std::optional<std::uint32_t> solid);
     enum class SurfaceStorage { Allocated, WrappedPages, WrappedPartialPages };
-    struct SurfaceState {
+    struct SurfaceState : DeferredSurface {
         explicit SurfaceState(bool visible,
             SurfaceStorage kind = SurfaceStorage::Allocated, bool tiled_view = false)
             : globally_visible(visible), storage(kind), tiled(tiled_view) {}
-        std::atomic<std::uint32_t> seed {};
         bool globally_visible;
         SurfaceStorage storage { SurfaceStorage::Allocated };
         bool tiled { };
+        std::shared_ptr<GuestFileBacking> allocation;
     };
 
     struct Mapping {
@@ -160,6 +189,14 @@ private:
     std::uint32_t change_surface_use(Client client, std::uint32_t id, bool increment);
     [[nodiscard]] bool may_access_surface(
         std::uint32_t pid, std::uint32_t id) const;
+    std::uint32_t present_cpu(const std::array<Layer, 4>& layers, std::uint32_t background,
+        std::uint32_t pid);
+    bool present_native(const std::array<Layer, 4>& layers, std::uint32_t background,
+        std::uint32_t pid);
+    std::array<std::shared_ptr<NativeImage>, 3> scanout_pool_;
+    std::weak_ptr<const DisplayFrame> last_cpu_source_;
+    std::weak_ptr<const std::vector<std::uint32_t>> last_cpu_composite_;
+    std::uint32_t last_cpu_background_ {};
     std::uint32_t present_swap(const Swap& swap);
     std::uint32_t present_ready_swaps();
 

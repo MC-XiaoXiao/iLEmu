@@ -7,14 +7,18 @@
 #include "kernel/arm64_display_resources.hpp"
 
 #include "foundation/address_space64.hpp"
+#include "foundation/file_page_cache.hpp"
 #include "graphics/host_graphics.hpp"
+#include "graphics/gles_renderer.hpp"
 #include "graphics/surface_transport_abi.hpp"
 #include "kernel/iokit_abi.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <filesystem>
 #include <limits>
 #include <new>
+#include <stdexcept>
 #include <string>
 #ifdef ILEMU_HAS_LIBPLIST
 #include <plist/plist.h>
@@ -40,6 +44,21 @@ namespace {
     constexpr std::uint32_t no_ycbcr_matrix = 0;
     constexpr std::uint32_t swap_layer_mask = 0x0f;
     constexpr std::uint32_t swap_background_bit = 0x80000000;
+
+    // A shared anonymous object faults in the exact pages registered with
+    // SurfaceStore. Mapping it into a sampler task does not itself access
+    // the bytes (map_page_backings pins every publication before mapping).
+    std::vector<std::shared_ptr<GuestPageBacking>> allocate_surface_pages(
+        std::size_t size, std::shared_ptr<GuestFileBacking>& allocation)
+    {
+        allocation = std::make_shared<GuestFileBacking>(std::filesystem::path {}, 0, size);
+        allocation->shared_anonymous_pages = std::make_shared<SharedAnonymousPages>();
+        std::vector<std::shared_ptr<GuestPageBacking>> pages;
+        pages.reserve(size / AddressSpace64::page_size);
+        for (std::size_t offset = 0; offset < size; offset += AddressSpace64::page_size)
+            pages.push_back(allocation->shared_anonymous_pages->at(offset));
+        return pages;
+    }
 
     std::uint32_t read_word(
         std::span<const std::byte> bytes, std::size_t offset)
@@ -211,6 +230,24 @@ Arm64DisplayResources::Arm64DisplayResources(DisplayGeometry geometry)
     surfaces_.reserve_identifier(abi::mobile_framebuffer_default_surface_id);
 }
 
+Arm64DisplayResources::NativeImage::~NativeImage()
+{
+    if (surface) {
+        const auto key = surface->key();
+        static_cast<void>(renderer->release(std::span { &key, 1 }));
+    }
+}
+
+std::shared_ptr<Arm64DisplayResources::NativeImage> Arm64DisplayResources::create_native_image(
+    const std::shared_ptr<GlesRenderer>& renderer, DisplayGeometry size, PerfSurfaceKind kind)
+{
+    auto image = std::make_shared<NativeImage>();
+    image->renderer = renderer;
+    image->surface = renderer->create_surface({ allocate_gles_renderer_owner(), 1 },
+        { size.width, size.height, size.width * 4U, surface_pixel_format_bgra, kind });
+    return image->surface ? image : nullptr;
+}
+
 bool Arm64DisplayResources::allocate_default_surface()
 {
     if (default_surface_)
@@ -230,17 +267,13 @@ bool Arm64DisplayResources::allocate_default_surface()
     backing.allocation_size = backing.bytes_per_row * height;
     const auto mapping_size =
         (backing.allocation_size + page_mask) & ~page_mask;
-    std::vector<std::shared_ptr<GuestPageBacking>> pages;
-    pages.reserve(mapping_size / AddressSpace64::page_size);
-    for (std::size_t page = 0; page < mapping_size / AddressSpace64::page_size;
-        ++page)
-        pages.push_back(std::make_shared<GuestPageBacking>());
+    auto state = std::make_shared<SurfaceState>(true);
+    auto pages = allocate_surface_pages(mapping_size, state->allocation);
 
     auto lease = surfaces_.publish_shared_pages(backing, 0, std::move(pages),
         SurfaceStore::SharedPageOwnership::NewlyAllocated);
     if (!lease)
         return false;
-    auto state = std::make_shared<SurfaceState>(true);
     surface_states_[backing.id] = state;
     default_surface_ = std::move(lease);
     default_surface_state_ = std::move(state);
@@ -351,7 +384,7 @@ bool Arm64DisplayResources::write_surface_argb(AddressSpace64& memory,
     return false;
 }
 
-std::shared_ptr<std::atomic<std::uint32_t>> Arm64DisplayResources::deferred_surface_seed(
+std::shared_ptr<Arm64DisplayResources::DeferredSurface> Arm64DisplayResources::deferred_surface(
     const SurfaceStore::SharedPages& pages) const
 {
     const auto state_it = surface_states_.find(pages.mapping.metadata.id);
@@ -360,7 +393,7 @@ std::shared_ptr<std::atomic<std::uint32_t>> Arm64DisplayResources::deferred_surf
     const auto state = state_it->second.lock();
     if (!state || state->storage != SurfaceStorage::Allocated)
         return {};
-    return { state, &state->seed };
+    return state;
 }
 
 bool Arm64DisplayResources::write_retained_surface_argb(
@@ -447,24 +480,23 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::create_surface(
     constexpr auto page_mask = AddressSpace64::user_page_size - 1U;
     const auto mapped_size = static_cast<std::uint32_t>(
         (surface.allocation_size + spec->data_offset + page_mask) & ~page_mask);
-    const auto address = memory.allocate(
-        mapped_size, io_read_write, 0, AddressSpace64::user_page_size);
+    auto state = std::make_shared<SurfaceState>(spec->globally_visible,
+        SurfaceStorage::Allocated, spec->tiled);
+    auto pages = allocate_surface_pages(mapped_size, state->allocation);
+    const auto address = memory.map_page_backings(0, pages, io_read_write,
+        AddressSpace64::user_page_size, {}, std::nullopt, false);
     if (!address)
         return status(abi::no_memory);
 
     surface.id = surfaces_.allocate_identifier();
     surface.provenance.producer_process_id = client.first;
     surface.provenance.non_global = !spec->globally_visible;
-    auto pages = memory.share_pages(*address, mapped_size);
-    auto lease = pages ? surfaces_.publish_shared_pages(surface, spec->data_offset,
-                             std::move(*pages), SurfaceStore::SharedPageOwnership::NewlyAllocated)
-                       : nullptr;
+    auto lease = surfaces_.publish_shared_pages(surface, spec->data_offset,
+        std::move(pages), SurfaceStore::SharedPageOwnership::NewlyAllocated);
     if (!lease) {
         static_cast<void>(memory.unmap(*address, mapped_size));
         return status(abi::no_memory);
     }
-    auto state = std::make_shared<SurfaceState>(spec->globally_visible,
-        SurfaceStorage::Allocated, spec->tiled);
     surface_states_[surface.id] = state;
     clients_[client].emplace(
         surface.id, Mapping { *address, mapped_size, 1, std::move(lease),
@@ -556,9 +588,6 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::lookup_surface(
     const auto surface = surfaces_.shared_pages(id, SurfaceStore::Lookup::ResolvedMachPort);
     if (!surface)
         return status(abi::not_found);
-    SurfaceCpuAccessSet access;
-    if (!SurfaceStore::pin_shared_argb_access(*surface, access))
-        return status(abi::ipc_error);
     const auto state_entry = surface_states_.find(id);
     if (state_entry == surface_states_.end())
         return status(abi::not_found);
@@ -571,6 +600,17 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::lookup_surface(
         !may_access_surface(client.first, id))
         return status(abi::unsupported);
     const bool wrapped = state->storage != SurfaceStorage::Allocated;
+    // Lookup observes the seed, not pixels. Keep the original multi-gate
+    // barrier for wrappers and join any CPU publication already in progress.
+    SurfaceCpuAccessSet access;
+    auto* gate = SurfaceStore::shared_page_publication_gate(*surface);
+    const auto producer = state->producer.lock();
+    if (wrapped || !gate || gate->draining() || (producer && !producer->settle_seed())) {
+        // A rejected overwrite may still need the original rollback image.
+        if (!SurfaceStore::pin_shared_argb_access(*surface, access))
+            return status(abi::ipc_error);
+    } else if (gate->failed())
+        return status(abi::ipc_error);
     const auto result = [&](std::uint64_t address) {
         return client_metadata(surface->mapping.metadata,
             address, surface->data_offset, state->seed, wrapped);
@@ -589,8 +629,12 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::lookup_surface(
         attributes.maximum_permissions = io_read_write;
         attributes.inheritance = VmInheritance::None;
     }
-    const auto address = memory.map_page_backings(0, surface->pages, io_read_write,
-        AddressSpace64::user_page_size, attributes, std::nullopt, false);
+    // Keep the original resident mapping for CPU-only allocations and
+    // wrappers. Only a live GPU producer needs a non-observing import.
+    const auto address = state->allocation && producer
+        ? memory.map_shared_object(0, mapping.mapping_size, io_read_write, state->allocation, false, attributes)
+        : memory.map_page_backings(0, surface->pages, io_read_write,
+              AddressSpace64::user_page_size, attributes, std::nullopt, false);
     if (!address)
         return status(abi::no_memory);
     auto reply = result(*address);
@@ -693,10 +737,7 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
         if (mapping == owner->second.end())
             return status(abi::not_found);
         if (--mapping->second.references == 0) {
-            const auto surface = surfaces_.shared_pages(id, SurfaceStore::Lookup::ResolvedMachPort);
-            SurfaceCpuAccessSet access;
-            if (surface)
-                static_cast<void>(SurfaceStore::pin_shared_argb_access(*surface, access));
+            // Unmapping this alias does not consume the retained producer.
             static_cast<void>(
                 memory.unmap(mapping->second.address, mapping->second.size));
             owner->second.erase(mapping);
@@ -785,10 +826,6 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
         const auto mapping = owner->second.find(id);
         if (mapping == owner->second.end())
             return status(abi::not_found);
-        const auto surface = surfaces_.shared_pages(id, SurfaceStore::Lookup::ResolvedMachPort);
-        SurfaceCpuAccessSet access;
-        if (surface && !SurfaceStore::pin_shared_argb_access(*surface, access))
-            return status(abi::ipc_error);
         auto& state = *mapping->second.state;
         if (!setting)
             return { abi::success, { state.tiled ? 1U : 0U }, { } };
@@ -865,6 +902,15 @@ try
             source, destination
         };
     }
+    // The GLI signal may arrive while this packet is queued. Identify real
+    // display buffers before that signal, even for a CPU-composited layer.
+    // Keep clipping, scaling and renderer validation in present_native().
+    for (const auto& layer : swap.layers) {
+        if (layer.surface) {
+            if (auto state = deferred_surface(*layer.surface))
+                state->scanout = true;
+        }
+    }
     if (queued_swaps_.empty() && swap.completed == swap.enabled)
         return present_swap(swap);
 
@@ -930,23 +976,120 @@ std::uint32_t Arm64DisplayResources::present_ready_swaps()
     return status;
 }
 
-std::uint32_t Arm64DisplayResources::present_swap(const Swap& swap)
+bool Arm64DisplayResources::present_native(const std::array<Layer, 4>& layers,
+    std::uint32_t background, std::uint32_t pid)
 try
 {
-    auto layers = layers_;
-    for (std::size_t index = 0; index < layers.size(); ++index) {
-        if ((swap.enabled & (1U << index)) != 0)
-            layers[index] = swap.layers[index];
+    const auto size = display_.geometry();
+    std::array<std::shared_ptr<NativeImage>, 4> sources;
+    std::shared_ptr<GlesRenderer> renderer;
+    const auto inside = [](FramebufferRectangle r, std::uint32_t width, std::uint32_t height) {
+        return r.x >= 0 && r.y >= 0 && r.x + r.width <= static_cast<float>(width) &&
+            r.y + r.height <= static_cast<float>(height);
+    };
+    for (const auto& layer : layers) {
+        if (!layer.surface)
+            continue;
+        const auto& m = layer.surface->mapping.metadata;
+        // The packet contains integer rectangles. Keep the reference path
+        // for clipping and scaling with its precise pixel-center rounding.
+        if (layer.source.width != layer.destination.width ||
+            layer.source.height != layer.destination.height ||
+            !inside(layer.source, m.width, m.height) ||
+            !inside(layer.destination, size.width, size.height))
+            return false;
     }
-    auto background = background_argb_;
-    if ((swap.enabled & swap_background_bit) != 0) {
-        const auto abgr = swap.background;
-        background = (abgr & 0xff00ff00U) | ((abgr & 0xffU) << 16U) |
-                     ((abgr >> 16U) & 0xffU);
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        const auto& layer = layers[i];
+        if (!layer.surface)
+            continue;
+        const auto state = deferred_surface(*layer.surface);
+        if (!state || !SurfaceStore::shared_page_publication_gate(*layer.surface))
+            continue;
+        auto producer = state->producer.lock();
+        auto image = producer ? producer->prepare_scanout(surfaces_) : nullptr;
+        if (!image || !image->current.load(std::memory_order_acquire))
+            continue;
+        if (renderer && image->renderer != renderer)
+            return false;
+        renderer = image->renderer;
+        sources[i] = std::move(image);
     }
+    if (!renderer)
+        return false;
+
+    // Mixed swaps can upload a CPU overlay without observing the GPU base.
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        if (!layers[i].surface || sources[i])
+            continue;
+        const auto& pages = *layers[i].surface;
+        const auto& m = pages.mapping.metadata;
+        auto overlay = create_native_image(renderer, { m.width, m.height }, PerfSurfaceKind::CoreSurface);
+        if (!overlay)
+            return false;
+        if (auto* gate = SurfaceStore::shared_page_publication_gate(pages)) {
+            auto pin = gate->cpu_access();
+            const auto info = SurfaceStore::read_frame_pinned(pages, pin);
+            if (!info.frame)
+                return false;
+            overlay->surface->replace_cpu(info.frame->pixel_span());
+        } else {
+            auto pixels = SurfaceStore::read_shared_argb(pages);
+            if (!pixels)
+                return false;
+            overlay->surface->replace_cpu(std::move(*pixels));
+        }
+        sources[i] = std::move(overlay);
+    }
+
+    // Never give the panel a mutable IOSurface. A frame reader can outlive
+    // both the guest owner and this pool, including during a headless capture.
+    auto slot = std::ranges::find_if(scanout_pool_, [&](const auto& item) {
+        return !item || (item->renderer == renderer && !item->surface->presentation_leased());
+    });
+    if (slot == scanout_pool_.end())
+        return false;
+    if (!*slot)
+        *slot = create_native_image(renderer, size, PerfSurfaceKind::Scanout);
+    const auto scanout = *slot;
+    if (!scanout)
+        return false;
+    const auto& output = scanout->surface;
+    auto lease = make_host_surface_presentation_lease(output, scanout);
+    auto encoder = renderer->create_command_encoder();
+    const HostRectangle full { 0, 0, size.width, size.height };
+    if (!encoder || !encoder->fill(output, full, background))
+        return false;
+    const auto rect = [](FramebufferRectangle r) {
+        return HostRectangle { static_cast<std::int32_t>(r.x), static_cast<std::int32_t>(r.y),
+            static_cast<std::uint32_t>(r.width), static_cast<std::uint32_t>(r.height) };
+    };
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        if (sources[i] && !encoder->copy(sources[i]->surface, output,
+                rect(layers[i].source), rect(layers[i].destination),
+                HostCompositeMode::PremultipliedSourceOver))
+            return false;
+    }
+    if (!encoder->submit(PerfSubmitReason::Compositor))
+        return false;
+    display_.replace_surface(output, [scanout, lease] {
+        DisplayFrame frame;
+        if (!scanout->renderer->read_surface(*scanout->surface, frame, PerfCpuMapReason::DeferredDisplayRead))
+            throw std::runtime_error { "ARM64 scanout readback failed" };
+        return std::move(frame.pixels);
+    }, pid, [output] { return output->pixel_generation(); }, lease);
+    return true;
+} catch (const std::exception&) {
+    return false;
+}
+
+std::uint32_t Arm64DisplayResources::present_cpu(const std::array<Layer, 4>& layers,
+    std::uint32_t background, std::uint32_t pid)
+{
     const auto geometry = display_.geometry();
     std::vector<std::uint32_t> pixels;
     DisplayFrame::SharedPixels shared;
+    std::shared_ptr<const DisplayFrame> full_source;
     const bool single = std::ranges::count_if(layers,
         [](const auto& layer) { return bool(layer.surface); }) == 1;
     for (const auto& layer : layers) {
@@ -970,10 +1113,20 @@ try
             const FramebufferRectangle full { 0, 0, static_cast<float>(geometry.width),
                 static_cast<float>(geometry.height) };
             if (single && backing.width == geometry.width && backing.height == geometry.height &&
-                layer.source == full && layer.destination == full &&
-                (!background || info.coverage.all_opaque == true)) {
-                shared = { frame, &frame->pixels };
-                break;
+                layer.source == full && layer.destination == full) {
+                if (!background || info.coverage.all_opaque == true) {
+                    shared = { frame, &frame->pixels };
+                    break;
+                }
+                // read_frame_pinned returns an immutable publication. Reuse
+                // the same blended pixels on a repeat, so DisplayState can
+                // detect identity without comparing the entire framebuffer.
+                if (background == last_cpu_background_ && last_cpu_source_.lock() == frame) {
+                    shared = last_cpu_composite_.lock();
+                    if (shared)
+                        break;
+                }
+                full_source = frame;
             }
             blend_framebuffer_layer(pixels, geometry, frame->pixel_span(),
                 { backing.width, backing.height }, layer.source, layer.destination, background, &info.coverage);
@@ -991,10 +1144,39 @@ try
         pixels = acquire_pixel_buffer(geometry.pixel_count());
         std::fill(pixels.begin(), pixels.end(), background);
     }
+    if (full_source && !shared) {
+        auto owned = std::make_shared<DisplayFrame>(geometry.width, geometry.height, 0, std::move(pixels));
+        shared = { owned, &owned->pixels };
+        last_cpu_source_ = full_source;
+        last_cpu_background_ = background;
+        last_cpu_composite_ = shared;
+    }
     if (shared)
-        display_.replace_shared_pixels(std::move(shared), swap.pid);
+        display_.replace_shared_pixels(std::move(shared), pid);
     else
-        display_.replace_pixels(std::move(pixels), swap.pid);
+        display_.replace_pixels(std::move(pixels), pid);
+    return abi::success;
+}
+
+std::uint32_t Arm64DisplayResources::present_swap(const Swap& swap)
+try
+{
+    auto layers = layers_;
+    for (std::size_t index = 0; index < layers.size(); ++index) {
+        if ((swap.enabled & (1U << index)) != 0)
+            layers[index] = swap.layers[index];
+    }
+    auto background = background_argb_;
+    if ((swap.enabled & swap_background_bit) != 0) {
+        const auto abgr = swap.background;
+        background = (abgr & 0xff00ff00U) | ((abgr & 0xffU) << 16U) |
+                     ((abgr >> 16U) & 0xffU);
+    }
+    if (!present_native(layers, background, swap.pid)) {
+        const auto result = present_cpu(layers, background, swap.pid);
+        if (result != abi::success)
+            return result;
+    }
     layers_ = std::move(layers);
     background_argb_ = background;
     display_.present(swap.pid);
@@ -1024,10 +1206,6 @@ void Arm64DisplayResources::close_surface_client(
     const Client client { pid, connection };
     if (const auto mappings = clients_.find(client); mappings != clients_.end()) {
         for (const auto& [id, mapping] : mappings->second) {
-            const auto surface = surfaces_.shared_pages(id, SurfaceStore::Lookup::ResolvedMachPort);
-            SurfaceCpuAccessSet access;
-            if (surface)
-                static_cast<void>(SurfaceStore::pin_shared_argb_access(*surface, access));
             if (memory)
                 static_cast<void>(memory->unmap(mapping.address, mapping.size));
         }

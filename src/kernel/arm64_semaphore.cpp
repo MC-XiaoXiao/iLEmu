@@ -98,9 +98,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsd_named_semaphore(
         }
         files_.emplace(fd, OpenFile { std::move(description), {}, *name,
             OpenFileStatusFlags { flags & darwin::open_flag::access_mode }, false });
-        output_.write("[posix-semaphore] arm64 open pid=" +
-            std::to_string(process_->pid) + " fd=" + std::to_string(fd) +
-            " name=" + *name + "\n");
+        if (output_.verbose())
+            output_.write("[posix-semaphore] arm64 open pid=" +
+                std::to_string(process_->pid) + " fd=" + std::to_string(fd) +
+                " name=" + *name + "\n");
         return { .first = static_cast<std::uint64_t>(fd) };
     }
 
@@ -407,13 +408,19 @@ void Arm64DarwinKernel::collect_ready_threads(
     ready.clear();
     using M = Arm64WakeMask;
     const bool direct = intersects(mask, M::Direct | M::Deadline);
+    const bool timed = direct && ((!clock_waits_.empty() &&
+        (deadline_dirty_ || (cached_deadline_ && now >= *cached_deadline_))) ||
+        (!workqueue_idle_threads_.empty() && workqueue_idle_threads_.front().deadline <= now));
+    const bool psynch = direct && psynch_poll_required(now);
+    // Notification generations are protected by mach_mutex. Other negative
+    // stamps are atomic and can rule out acquiring the lock altogether.
+    const bool events = mask != M::None && (!kevent_waits_.empty() || !select_waits_.empty());
     // The wait containers are task-local. Policy type is atomic, but
     // importance and scheduler updates still require the IPC lock.
     if ((!scheduler_ || process_->execution_policy->type() != DarwinProcessType::AdaptiveDaemon) &&
-        (!direct || (clock_waits_.empty() && semaphore_waits_.empty() &&
-            psynch_waits_.empty() && mach_receive_waits_.empty() && workqueue_idle_threads_.empty())) &&
+        !timed && !psynch && (!direct || (semaphore_waits_.empty() && !receive_poll_required(now))) &&
         (!(direct || intersects(mask, M::Mach)) || mach_send_waits_.empty()) &&
-        (mask == M::None || (kevent_waits_.empty() && select_waits_.empty())) &&
+        (!events || (empty_kevents_ && !empty_kevents_->notifications && kevents_clean(now))) &&
         (!intersects(mask, M::Io | M::Host) || socket_read_waits_.empty()) &&
         (!intersects(mask, M::Host) || socket_connect_waits_.empty()) &&
         (!intersects(mask, M::Io) || (fsevent_read_waits_.empty() && socket_message_waits_.empty() &&
@@ -431,15 +438,14 @@ void Arm64DarwinKernel::collect_ready_threads(
                 policy.darwin_backgrounded() || !policy.importance()->boosted());
         }
     }
-    if (direct && (!clock_waits_.empty() || !semaphore_waits_.empty() ||
-                      !workqueue_idle_threads_.empty()))
+    if (timed || (direct && !semaphore_waits_.empty()))
         collect_direct_waits_locked(now, ready);
     // A granted send may transition straight into receive.
     if ((direct && (!mach_receive_waits_.empty() || !mach_send_waits_.empty())) ||
         (intersects(mask, M::Mach) && !mach_send_waits_.empty()))
         collect_ready_mach_messages_locked(now, ready);
     // Select and nested queues can depend on any indexed source.
-    if (mask != M::None && (!kevent_waits_.empty() || !select_waits_.empty()))
+    if (events)
         collect_ready_kevents_locked(now, mask, ready);
     if (intersects(mask, M::Io) && !fsevent_read_waits_.empty())
         collect_ready_fsevents(ready);
@@ -457,7 +463,7 @@ void Arm64DarwinKernel::collect_ready_threads(
         if (!child_waits_.empty())
             collect_ready_child_waits_locked(ready);
     }
-    if (direct && !psynch_waits_.empty())
+    if (psynch)
         collect_ready_psynch_waits(now, ready);
     if (intersects(mask, M::Io) && !signal_suspends_.empty())
         collect_ready_signal_suspends(ready);
@@ -468,14 +474,16 @@ void Arm64DarwinKernel::collect_direct_waits_locked(
 {
     expire_workqueue_idle_locked(now);
     const auto clocks = ready.size();
-    for (const auto& [slot, wait] : clock_waits_) {
-        if (wait.deadline > now)
-            continue;
-        if (wait.wakeup_address != 0U)
-            copyout_clock_wakeup(wait.wakeup_address, now, wait.frequency);
-        ready.push_back({ slot, mach::success, std::nullopt });
+    if (deadline_dirty_ || (cached_deadline_ && now >= *cached_deadline_)) {
+        for (const auto& [slot, wait] : clock_waits_) {
+            if (wait.deadline > now)
+                continue;
+            if (wait.wakeup_address != 0U)
+                copyout_clock_wakeup(wait.wakeup_address, now, wait.frequency);
+            ready.push_back({ slot, mach::success, std::nullopt });
+        }
+        erase_woken_slots(clock_waits_, std::span { ready }.subspan(clocks));
     }
-    erase_woken_slots(clock_waits_, std::span { ready }.subspan(clocks));
     const auto semaphores = ready.size();
     for (const auto& [slot, wait] : semaphore_waits_) {
         const std::pair key { process_->pid, slot };
