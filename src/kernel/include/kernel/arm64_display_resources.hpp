@@ -65,7 +65,16 @@ public:
         virtual bool settle_seed() { return false; }
     };
     struct DeferredSurface {
-        std::atomic<std::uint32_t> seed {};
+    private:
+        friend class Arm64DisplayResources;
+        struct SharedInfo;
+        const std::shared_ptr<GuestPageBacking> shared_ro;
+        SharedInfo& info;
+
+    public:
+        DeferredSurface();
+        // GPU publications and native IOSurfaceGetSeed observe the same word.
+        std::atomic<std::uint32_t>& seed;
         // A prediction only. Never changes access rights or pixel validity.
         std::atomic<bool> cpu_consumer {};
         bool scanout {};
@@ -112,6 +121,7 @@ public:
     [[nodiscard]] kernel_iokit::display::MethodResult import_surface(
         AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
         std::uint32_t id, std::uint32_t output_capacity);
+    static constexpr std::uint32_t maximum_value_bytes = 16U * 1024U * 1024U;
     [[nodiscard]] kernel_iokit::display::MethodResult surface_method(
         AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
         std::uint32_t selector, std::span<const std::uint64_t> scalars,
@@ -147,6 +157,7 @@ private:
         SurfaceStorage storage { SurfaceStorage::Allocated };
         bool tiled { };
         std::shared_ptr<GuestFileBacking> allocation;
+        std::vector<std::byte> values;
     };
 
     struct Mapping {
@@ -155,14 +166,26 @@ private:
         std::uint32_t references;
         std::shared_ptr<SurfaceTransportLease> lease;
         std::shared_ptr<SurfaceState> state;
+        std::uint64_t shared_address {};
+
+        kernel_iokit::display::MethodResult metadata(
+            const SurfaceStore::Backing& surface, std::uint32_t data_offset) const;
+        void unmap(AddressSpace64& memory) const;
     };
     struct Transport {
         std::shared_ptr<SurfaceTransportLease> pages;
         std::shared_ptr<SurfaceState> state;
     };
     struct SurfaceUse {
+        explicit SurfaceUse(Transport transport)
+            : retained(std::move(transport))
+        {
+        }
+        SurfaceUse(const SurfaceUse&) = delete;
+        SurfaceUse& operator=(const SurfaceUse&) = delete;
+        ~SurfaceUse();
         Transport retained;
-        std::uint32_t count;
+        std::uint32_t count { };
     };
     struct Layer {
         std::shared_ptr<const SurfaceStore::SharedPages> surface;
@@ -180,6 +203,9 @@ private:
     };
     using Client = std::pair<std::uint32_t, std::uint32_t>;
 
+    kernel_iokit::display::MethodResult install_mapping(AddressSpace64& memory,
+        Client client, const SurfaceStore::Backing& surface,
+        std::uint32_t data_offset, Mapping mapping);
     kernel_iokit::display::MethodResult create_surface(AddressSpace64& memory,
         Client client, std::span<const std::byte> input);
     kernel_iokit::display::MethodResult wrap_client_image(AddressSpace64& memory,

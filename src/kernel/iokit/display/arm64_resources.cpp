@@ -80,8 +80,8 @@ namespace {
     Result status(std::uint32_t error) { return { error, { }, { } }; }
 
     Result client_metadata(const SurfaceStore::Backing& surface,
-        std::uint64_t address, std::uint32_t data_offset, std::uint32_t seed,
-        bool wrapped_client_image = false)
+        std::uint64_t address, std::uint64_t shared_address,
+        std::uint32_t data_offset, std::uint32_t seed, bool wrapped_client_image)
     {
         if (wrapped_client_image) {
             address += data_offset;
@@ -93,6 +93,9 @@ namespace {
         };
         write_integer(result,
             metadata.base_address_offset - reference_header_size, address, 8);
+        // 64-bit IOSurfaceClient places the shared RO metadata pointer at +0x10.
+        write_integer(result, metadata.base_address_offset + 8 - reference_header_size,
+            shared_address, 8);
         word(metadata.identifier_offset, surface.id);
         word(metadata.allocation_size_offset,
             surface.allocation_size + data_offset);
@@ -114,26 +117,140 @@ namespace {
         std::uint32_t data_offset;
         bool globally_visible;
         bool tiled;
+        std::vector<std::byte> values;
     };
+
+#ifdef ILEMU_HAS_LIBPLIST
+    using Plist = std::unique_ptr<void, decltype(&plist_free)>;
+
+    Plist parse_iocf(std::span<const std::byte> input)
+    {
+        std::string_view xml { reinterpret_cast<const char*>(input.data()),
+            input.size() };
+        if (xml.ends_with('\0'))
+            xml.remove_suffix(1);
+        if (xml.empty() || xml.find('\0') != xml.npos)
+            return { nullptr, plist_free };
+        const auto document = std::string { "<plist version=\"1.0\">" } +
+                              std::string { xml } + "</plist>";
+        plist_t parsed = nullptr;
+        plist_from_xml(document.data(),
+            static_cast<std::uint32_t>(document.size()), &parsed);
+        return { parsed, plist_free };
+    }
+
+    // IOCFUnserialize expects a NUL-terminated XML object without the
+    // document header, DOCTYPE or enclosing plist element.
+    std::vector<std::byte> serialize_iocf(plist_t value)
+    {
+        char* data = nullptr;
+        std::uint32_t length = 0;
+        plist_to_xml(value, &data, &length);
+        const std::unique_ptr<char, decltype(&plist_mem_free)> storage { data,
+            plist_mem_free };
+        if (!data)
+            return { };
+        const std::string_view document { data, length };
+        const auto header = document.find('>', document.find("<plist"));
+        const auto footer = document.rfind("</plist>");
+        if (header == document.npos || footer == document.npos ||
+            footer <= header + 1)
+            return { };
+        const auto xml = document.substr(header + 1, footer - header - 1);
+        const auto bytes = std::as_bytes(std::span { xml });
+        std::vector<std::byte> result(bytes.begin(), bytes.end());
+        result.push_back(std::byte { });
+        return result;
+    }
+
+    Result surface_values(std::vector<std::byte>& values,
+        std::uint32_t selector, std::span<const std::byte> input,
+        std::uint32_t capacity)
+    {
+        constexpr std::uint32_t no_space =
+            0xe00002db; // CopyValue retries with the new size.
+        // All-keys requests need only the cached serialization.
+        if (selector != 11) {
+            if (input.empty() || input.back() != std::byte { } ||
+                std::ranges::find(input, std::byte { }) != input.end() - 1)
+                return status(abi::bad_argument);
+            if (values.empty())
+                return status(abi::success);
+            if (input.size() == 1) {
+                if (selector == 13) {
+                    values.clear();
+                    return status(abi::success);
+                }
+                if (values.size() > capacity)
+                    return status(no_space);
+                return { abi::success, { }, values };
+            }
+        }
+        Plist dictionary = values.empty()
+                               ? Plist { plist_new_dict(), plist_free }
+                               : parse_iocf(values);
+        auto dict = dictionary.get();
+        if (!dict)
+            return status(abi::no_memory);
+        if (selector == 11) {
+            // SetValue serializes [value, key] or [dictionary] for a bulk set.
+            const auto array = parse_iocf(input);
+            if (!array || plist_get_node_type(array.get()) != PLIST_ARRAY)
+                return status(abi::bad_argument);
+            const auto count = plist_array_get_size(array.get());
+            const auto value = plist_array_get_item(array.get(), 0);
+            if (count == 1 && plist_get_node_type(value) == PLIST_DICT) {
+                if (plist_dict_merge(&dict, value) != PLIST_ERR_SUCCESS)
+                    return status(abi::no_memory);
+            } else if (count == 2) {
+                const auto key = plist_get_string_ptr(
+                    plist_array_get_item(array.get(), 1), nullptr);
+                if (!key || !*key)
+                    return status(abi::bad_argument);
+                Plist copy { plist_copy(value), plist_free };
+                if (!copy || plist_dict_set_item(dict, key, copy.get()) !=
+                                 PLIST_ERR_SUCCESS)
+                    return status(abi::no_memory);
+                copy.release();
+            } else {
+                return status(abi::bad_argument);
+            }
+        } else {
+            const auto key = reinterpret_cast<const char*>(input.data());
+            const auto value = plist_dict_get_item(dict, key);
+            if (!value)
+                return status(abi::success);
+            if (selector == 12) {
+                auto reply = serialize_iocf(value);
+                if (reply.empty())
+                    return status(abi::no_memory);
+                if (reply.size() > capacity)
+                    return status(no_space);
+                return { abi::success, { }, std::move(reply) };
+            }
+            plist_dict_remove_item(dict, key);
+        }
+        if (plist_dict_get_size(dict) == 0) {
+            values.clear();
+        } else {
+            auto updated = serialize_iocf(dict);
+            if (updated.empty())
+                return status(abi::no_memory);
+            if (updated.size() > Arm64DisplayResources::maximum_value_bytes)
+                return status(no_space);
+            values = std::move(updated);
+        }
+        return status(abi::success);
+    }
+#endif
 
     std::optional<SurfaceSpecification> surface_specification(
         std::span<const std::byte> input, std::uint32_t& error)
     {
         error = abi::bad_argument;
 #ifdef ILEMU_HAS_LIBPLIST
-        std::string_view xml { reinterpret_cast<const char*>(input.data()),
-            input.size() };
-        if (xml.empty())
-            return std::nullopt;
-        if (xml.back() == '\0')
-            xml.remove_suffix(1);
-        const auto document = std::string { "<plist version=\"1.0\">" } +
-                              std::string { xml } + "</plist>";
-        plist_t parsed = nullptr;
-        plist_from_xml(document.data(),
-            static_cast<std::uint32_t>(document.size()), &parsed);
-        const std::unique_ptr<void, decltype(&plist_free)> plist { parsed,
-            &plist_free };
+        const auto plist = parse_iocf(input);
+        const auto parsed = plist.get();
         if (!parsed || plist_get_node_type(parsed) != PLIST_DICT ||
             plist_dict_get_item(parsed, "IOSurfacePlaneInfo") ||
             plist_dict_get_item(parsed, "IOSurfaceClientAddress"))
@@ -215,6 +332,15 @@ namespace {
             return std::nullopt;
         }
         spec.tiled = tile_mode != 0;
+        if (const auto values = plist_dict_get_item(parsed, "IOSurfaceValues")) {
+            if (plist_get_node_type(values) != PLIST_DICT)
+                return std::nullopt;
+            if (plist_dict_get_size(values) != 0) {
+                spec.values = serialize_iocf(values);
+                if (spec.values.empty())
+                    return std::nullopt;
+            }
+        }
         return spec;
 #else
         static_cast<void>(input);
@@ -223,6 +349,80 @@ namespace {
     }
 
 } // namespace
+
+// 64-bit IOSurfaceClient reads these shared fields directly, even without attachments.
+// Only the guest mapping is read-only. All aliases share the same backing.
+struct Arm64DisplayResources::DeferredSurface::SharedInfo {
+    std::uint32_t accelerator[2] { };
+    std::atomic<std::uint32_t> seed { };
+    std::atomic<std::uint32_t> use_count { };
+    std::uint32_t reserved { };
+    std::atomic<std::uint32_t> values_size { };
+};
+
+Arm64DisplayResources::DeferredSurface::DeferredSurface()
+    : shared_ro(std::make_shared<GuestPageBacking>())
+    , info(*new (shared_ro->bytes.data()) SharedInfo { })
+    , seed(info.seed)
+{
+    static_assert(offsetof(SharedInfo, seed) == 0x08);
+    static_assert(offsetof(SharedInfo, use_count) == 0x0c);
+    static_assert(offsetof(SharedInfo, values_size) == 0x14);
+}
+
+Arm64DisplayResources::SurfaceUse::~SurfaceUse()
+{
+    // Closing the connection or exiting drops outstanding uses too.
+    retained.state->info.use_count -= count;
+}
+
+Result Arm64DisplayResources::Mapping::metadata(
+    const SurfaceStore::Backing& surface, std::uint32_t data_offset) const
+{
+    return client_metadata(surface, address, shared_address, data_offset,
+        state->seed.load(), state->storage != SurfaceStorage::Allocated);
+}
+
+void Arm64DisplayResources::Mapping::unmap(AddressSpace64& memory) const
+{
+    static_cast<void>(memory.unmap(address, size));
+    if (shared_address)
+        static_cast<void>(
+            memory.unmap(shared_address, AddressSpace64::page_size));
+}
+
+Result Arm64DisplayResources::install_mapping(AddressSpace64& memory,
+    Client client, const SurfaceStore::Backing& surface,
+    std::uint32_t data_offset, Mapping mapping)
+{
+    bool registered = false;
+    try {
+        const auto shared = memory.map_page_backings(0,
+            std::span { &mapping.state->shared_ro, 1 }, MemoryPermission::Read,
+            AddressSpace64::user_page_size,
+            { .maximum_permissions = MemoryPermission::Read,
+                .inheritance = VmInheritance::None },
+            std::nullopt, false);
+        if (!shared) {
+            mapping.unmap(memory);
+            return status(abi::no_memory);
+        }
+        mapping.shared_address = *shared;
+        auto reply = mapping.metadata(surface, data_offset);
+        registered =
+            surface_states_.insert_or_assign(surface.id, mapping.state).second;
+        clients_[client].emplace(surface.id, std::move(mapping));
+        return reply;
+    } catch (const std::bad_alloc&) {
+        mapping.unmap(memory);
+        if (registered)
+            surface_states_.erase(surface.id);
+        if (const auto owner = clients_.find(client);
+            owner != clients_.end() && owner->second.empty())
+            clients_.erase(owner);
+        return status(abi::no_memory);
+    }
+}
 
 Arm64DisplayResources::Arm64DisplayResources(DisplayGeometry geometry)
     : display_ { geometry }
@@ -482,6 +682,8 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::create_surface(
         (surface.allocation_size + spec->data_offset + page_mask) & ~page_mask);
     auto state = std::make_shared<SurfaceState>(spec->globally_visible,
         SurfaceStorage::Allocated, spec->tiled);
+    state->values = std::move(spec->values);
+    state->info.values_size = static_cast<std::uint32_t>(state->values.size());
     auto pages = allocate_surface_pages(mapped_size, state->allocation);
     const auto address = memory.map_page_backings(0, pages, io_read_write,
         AddressSpace64::user_page_size, {}, std::nullopt, false);
@@ -497,11 +699,8 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::create_surface(
         static_cast<void>(memory.unmap(*address, mapped_size));
         return status(abi::no_memory);
     }
-    surface_states_[surface.id] = state;
-    clients_[client].emplace(
-        surface.id, Mapping { *address, mapped_size, 1, std::move(lease),
-                        std::move(state) });
-    return client_metadata(surface, *address, spec->data_offset, 0);
+    return install_mapping(memory, client, surface, spec->data_offset,
+        { *address, mapped_size, 1, std::move(lease), std::move(state) });
 }
 
 kernel_iokit::display::MethodResult Arm64DisplayResources::wrap_client_image(
@@ -560,20 +759,14 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::wrap_client_image(
         backing.provenance.non_global = true;
         auto lease = surfaces_.publish_shared_pages(backing, data_offset, std::move(*pages));
         if (lease) {
-            auto reply = client_metadata(backing, *alias, data_offset, 0, true);
             const bool whole_pages = data_offset == 0 && backing.allocation_size == mapping_size;
             auto state = std::make_shared<SurfaceState>(false,
                 whole_pages ? SurfaceStorage::WrappedPages : SurfaceStorage::WrappedPartialPages);
-            surface_states_.emplace(backing.id, state);
-            clients_[client].emplace(backing.id, Mapping { *alias, mapping_size, 1,
+            return install_mapping(memory, client, backing, data_offset, { *alias, mapping_size, 1,
                 std::move(lease), std::move(state) });
-            return reply;
         }
     } catch (const std::bad_alloc&) {
-        surface_states_.erase(backing.id);
-        if (const auto owner = clients_.find(client);
-            owner != clients_.end() && owner->second.empty())
-            clients_.erase(owner);
+        // Fall through to release the pixel alias.
     }
     if (alias)
         static_cast<void>(memory.unmap(*alias, mapping_size));
@@ -611,17 +804,14 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::lookup_surface(
             return status(abi::ipc_error);
     } else if (gate->failed())
         return status(abi::ipc_error);
-    const auto result = [&](std::uint64_t address) {
-        return client_metadata(surface->mapping.metadata,
-            address, surface->data_offset, state->seed, wrapped);
-    };
-    auto& mappings = clients_[client];
-    if (const auto existing = mappings.find(id); existing != mappings.end()) {
+    if (const auto owner = clients_.find(client);
+        owner != clients_.end() && owner->second.contains(id)) {
+        const auto existing = owner->second.find(id);
         if (existing->second.references ==
             std::numeric_limits<std::uint32_t>::max())
             return status(abi::no_memory);
         ++existing->second.references;
-        return result(existing->second.address);
+        return existing->second.metadata(surface->mapping.metadata, surface->data_offset);
     }
     const auto& mapping = surface->mapping;
     VmMappingAttributes attributes { .inheritance = VmInheritance::Share };
@@ -637,10 +827,8 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::lookup_surface(
               AddressSpace64::user_page_size, attributes, std::nullopt, false);
     if (!address)
         return status(abi::no_memory);
-    auto reply = result(*address);
-    mappings.emplace(id, Mapping { *address, mapping.mapping_size, 1,
-                             surface->lease, std::move(state) });
-    return reply;
+    return install_mapping(memory, client, mapping.metadata, surface->data_offset,
+        { *address, mapping.mapping_size, 1, surface->lease, std::move(state) });
 }
 
 bool Arm64DisplayResources::may_access_surface(
@@ -673,6 +861,7 @@ std::uint32_t Arm64DisplayResources::change_surface_use(
         const auto use = use_client->second.find(id);
         if (use == use_client->second.end())
             return abi::not_found;
+        --use->second.retained.state->info.use_count;
         if (--use->second.count == 0) {
             use_client->second.erase(use);
             if (use_client->second.empty())
@@ -693,11 +882,13 @@ std::uint32_t Arm64DisplayResources::change_surface_use(
 
     // Preserve the backing and its seed independently of the mapped lookup
     // reference. Holding it in use does not grant new lookup or export access.
-    auto use = uses_[client].try_emplace(id,
-        SurfaceUse { { mapping->second.lease, mapping->second.state }, 0 }).first;
-    if (use->second.count == std::numeric_limits<std::uint32_t>::max())
+    auto& total = mapping->second.state->info.use_count;
+    if (total == std::numeric_limits<std::uint32_t>::max())
         return abi::no_memory;
+    auto use = uses_[client].try_emplace(id,
+        Transport { mapping->second.lease, mapping->second.state }).first;
     ++use->second.count;
+    ++total;
     return abi::success;
 }
 
@@ -738,8 +929,7 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
             return status(abi::not_found);
         if (--mapping->second.references == 0) {
             // Unmapping this alias does not consume the retained producer.
-            static_cast<void>(
-                memory.unmap(mapping->second.address, mapping->second.size));
+            mapping->second.unmap(memory);
             owner->second.erase(mapping);
             if (surface_states_.at(id).expired())
                 surface_states_.erase(id);
@@ -772,9 +962,7 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
             write_integer(reply, 0, seed.load());
             return { abi::success, { }, std::move(reply) };
         }
-        return client_metadata(surface->mapping.metadata,
-            mapping->second.address, surface->data_offset, seed.load(),
-            mapping->second.state->storage != SurfaceStorage::Allocated);
+        return mapping->second.metadata(surface->mapping.metadata, surface->data_offset);
     }
     case 10: { // IOSurfaceClientGetYCbCrMatrix
         if (!input.empty() || scalars.size() != 1 ||
@@ -791,6 +979,30 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
         if (!surface_is_32bit(surface->metadata.pixel_format))
             return status(abi::unsupported);
         return { abi::success, { no_ycbcr_matrix }, { } };
+    }
+    case 11: // IOSurfaceClientSetValue
+    case 12: // IOSurfaceClientCopyValue / CopyAllValues
+    case 13: { // IOSurfaceClientRemoveValue / RemoveAllValues
+        if (!scalars.empty() || scalar_output_capacity != 0 ||
+            input.size() < 5 || (selector != 12 && output_capacity != 0))
+            break;
+        const auto owner = clients_.find(client);
+        if (owner == clients_.end())
+            return status(abi::not_found);
+        const auto mapping = owner->second.find(read_word(input, 0));
+        if (mapping == owner->second.end())
+            return status(abi::not_found);
+#ifdef ILEMU_HAS_LIBPLIST
+        auto& state = *mapping->second.state;
+        auto reply = surface_values(
+            state.values, selector, input.subspan(4), output_capacity);
+        if (selector != 12 && reply.return_code == abi::success)
+            state.info.values_size =
+                static_cast<std::uint32_t>(state.values.size());
+        return reply;
+#else
+        return status(abi::unsupported);
+#endif
     }
     case 16: { // IOSurfaceClient initialization reads five size limits.
         if (!scalars.empty() || !input.empty() || output_capacity < 20)
@@ -1207,7 +1419,7 @@ void Arm64DisplayResources::close_surface_client(
     if (const auto mappings = clients_.find(client); mappings != clients_.end()) {
         for (const auto& [id, mapping] : mappings->second) {
             if (memory)
-                static_cast<void>(memory->unmap(mapping.address, mapping.size));
+                mapping.unmap(*memory);
         }
         clients_.erase(mappings);
     }
