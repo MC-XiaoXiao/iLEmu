@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -17,10 +18,12 @@ namespace ilemu {
 
 void initialize_arm64_commpage(AddressSpace64& memory, const DeviceModel& device)
 {
-    // iOS 7 arm64 libsystem and libdispatch use this high address directly.
+    // LP64 libsystem and libdispatch use this high address directly.
     constexpr std::uint64_t address = 0xffff'ff80'001f'c000ULL;
-    constexpr std::uint8_t arm64_page_shift = 14;
-    constexpr auto size = 1ULL << arm64_page_shift;
+    constexpr auto size = AddressSpace64::user_page_size;
+    constexpr auto arm64_page_shift = static_cast<std::uint8_t>(std::countr_zero(size));
+    constexpr auto kernel_page_shift = static_cast<std::uint8_t>(
+        std::countr_zero(AddressSpace64::page_size));
     std::array<std::byte, 0x98> data { };
     const auto put = [&]<typename T>(std::size_t offset, T value) {
         for (std::size_t byte = 0; byte < sizeof(T); ++byte)
@@ -48,7 +51,7 @@ void initialize_arm64_commpage(AddressSpace64& memory, const DeviceModel& device
     put(0x34, static_cast<std::uint8_t>(logical)); // Active CPUs.
     put(0x35, static_cast<std::uint8_t>(physical));
     put(0x36, static_cast<std::uint8_t>(logical));
-    put(0x37, std::uint8_t { 12 }); // A7 uses 4 KiB kernel pages.
+    put(0x37, kernel_page_shift);
     put(0x38, device.memory.ram_bytes);
     put(0x80, darwin_cpu_family_for_model(device.processor.model));
     // Zero timestamps and user-timebase flag select the guest's syscall paths.

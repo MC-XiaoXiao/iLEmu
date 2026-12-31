@@ -4,6 +4,11 @@
 
 add_library(ilemu_runtime STATIC
     arm64_gles_bridge.cpp
+    arm64_metal_bridge.cpp
+    arm64_metal_objc.cpp
+    arm64_metal_resources.cpp
+    arm64_metal_commands.cpp
+    arm64_metal_workgroups.cpp
     arm64_host_gles.cpp
     arm64_gles_state.cpp
     arm64_gles_window.cpp

@@ -905,9 +905,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
     std::uint32_t frequency, bool peek, std::uint32_t slot, KqueueScan& scan, KqueueProbe probe)
 {
     const auto task = process_->pid;
-    auto* senders = !peek && task == 1U ? &sandbox_audit_senders_[slot] : nullptr;
-    if (senders)
-        senders->clear();
+    auto* senders = peek ? nullptr : audit_senders(slot, true);
     const KeventWireFormat wire { queue.wire_format.value_or(WireFormat::Legacy64) };
     const bool extended = queue.wire_format == WireFormat::Extended64;
     const auto timer_now = [&] {

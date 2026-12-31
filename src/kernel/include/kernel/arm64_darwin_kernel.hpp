@@ -401,7 +401,7 @@ private:
     ReturnValue stat(Cpu64& cpu, std::uint32_t number, const Arguments& args);
     ReturnValue disk_ioctl(const Arguments& args);
     ReturnValue getattrlist(const Arguments& args);
-    ReturnValue getdirentriesattr(const Arguments& args);
+    ReturnValue directory_attributes(const Arguments& args, bool bulk);
     ReturnValue getdirentries64(const Arguments& args);
     ReturnValue fchdir(int fd);
     ReturnValue statfs(std::uint32_t number, const Arguments& args);
@@ -565,7 +565,7 @@ private:
         const hfs::Metadata& metadata, std::string_view name, bool follow) const;
     ReturnValue mmap(const Arguments& args);
     ReturnValue posix_shared_memory(std::uint32_t number, const Arguments& args);
-    ReturnValue sysctl(const Arguments& args);
+    ReturnValue sysctl(Arguments args, bool by_name = false);
     ReturnValue sysctl_network_statistics(const Arguments& args);
     ReturnValue sysctl_process_table(const Arguments& args);
     ReturnValue sysctl_process_arguments(const Arguments& args);
@@ -576,6 +576,7 @@ private:
     ReturnValue set_thread_name(std::uint64_t address, std::uint64_t length);
     ReturnValue bsdthread_create(const Arguments& args);
     ReturnValue bsdthread_terminate(const Arguments& args);
+    ReturnValue bsdthread_control(const Arguments& args);
     ReturnValue bsdthread_register(const Arguments& args);
     struct PthreadStack {
         std::uint64_t base;
@@ -612,6 +613,7 @@ private:
         Cpu64& cpu, std::uint32_t trap, const Arguments& args);
     void copyout_clock_wakeup(
         std::uint64_t address, std::uint64_t now, std::uint32_t frequency);
+    std::uint32_t mach_voucher_trap(std::uint32_t trap, const Arguments& args);
     std::uint32_t mach_vm_allocate(const Arguments& args, bool map);
     std::uint32_t mach_port_allocate(const Arguments& args);
     std::uint32_t mach_self_port(std::uint32_t object);
@@ -710,6 +712,10 @@ private:
     Arm64WaitSources::Generation::Subscription receive_subscription_;
     [[nodiscard]] bool receive_poll_required(std::uint64_t now) const;
     std::map<std::uint32_t, SandboxAuditSenders> sandbox_audit_senders_;
+    // XPC launchd receives on a dispatch source and evaluates the sender
+    // on another worker. Its audit identities belong to the task.
+    SandboxAuditSenders xpc_audit_senders_;
+    SandboxAuditSenders* audit_senders(std::uint32_t slot, bool begin_receive);
     struct ClockWait {
         std::uint64_t deadline;
         std::uint64_t wakeup_address;
@@ -743,8 +749,9 @@ private:
         // order, and parking a worker retains space for the next upcall.
         std::vector<std::uint32_t> workers;
         std::uint32_t constrained_requests {};
+        std::uint32_t queue {};
     };
-    std::array<DispatchClass, DarwinPthreadRuntime::maximum_workqueue_priority_count>
+    std::array<DispatchClass, std::tuple_size_v<decltype(DarwinPthreadRuntime::ActiveWorkers::classes)>>
         dispatch_classes_;
     std::uint32_t overcommit_requests_ {};
     std::vector<XnuThreadId> queued_threads_;

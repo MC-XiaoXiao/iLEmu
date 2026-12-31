@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #pragma once
 
+#include "foundation/darwin_version.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -28,12 +29,13 @@ struct Request {
     std::optional<std::string_view> information_type { };
     std::optional<std::string_view> posix_ipc_name { };
     std::optional<std::string_view> extension_class { };
+    std::optional<std::string_view> local_name { };
+    std::optional<std::string_view> preference_domain { };
 };
 
 class SeatbeltProfile {
 public:
-    // Decode the individual policy format used by 11A470a. Operation
-    // names come from the matching firmware's Seatbelt tables.
+    // Decode an individual policy with the operation table for its ABI.
     [[nodiscard]] static std::shared_ptr<const SeatbeltProfile> decode_ios7(
         std::span<const std::byte> bytes, std::span<const std::string_view> operations);
 
@@ -44,8 +46,9 @@ public:
     }
 
 private:
-    friend std::shared_ptr<const SeatbeltProfile> load_ios7_named_profile(
-        const std::filesystem::path&, const PlatformTrustCache&, std::string_view);
+    friend std::shared_ptr<const SeatbeltProfile> load_firmware_profile(
+        const std::filesystem::path&, const PlatformTrustCache&, std::string_view, DarwinVersion,
+        std::span<const std::byte>);
     struct Policy;
     explicit SeatbeltProfile(std::shared_ptr<const Policy> policy,
         std::string_view firmware_signing_identifier = { });

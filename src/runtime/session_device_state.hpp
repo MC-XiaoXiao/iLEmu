@@ -7,10 +7,16 @@
 #include "device_state/firmware_activation.hpp"
 #include "device_state/lockdown_state.hpp"
 
+#include <memory>
+
 namespace ilemu {
+class KeyStore;
 class Output;
 
 namespace runtime_detail {
+
+    [[nodiscard]] std::shared_ptr<KeyStore> open_session_key_store(
+        const std::filesystem::path& rootfs);
 
     struct SessionDeviceState {
         LockdownActivation activation;

@@ -186,10 +186,13 @@ namespace {
         FileMode = 0x04,
         PosixIpcName = 0x05,
         GlobalName = 0x06,
+        LocalName = 0x07,
         SignalTarget = 0x0e,
         UserClientClass = 0x11,
+        PreferenceDomain = 0x1c,
         InformationType = 0x22,
         PathRegex = 0x81,
+        PosixIpcNameRegex = 0x85,
         ExtensionClassRegex = 0x98,
     };
 
@@ -309,7 +312,9 @@ std::shared_ptr<const SeatbeltProfile> SeatbeltProfile::decode_ios7(
             case Filter::Path:
             case Filter::PosixIpcName:
             case Filter::GlobalName:
+            case Filter::LocalName:
             case Filter::UserClientClass:
+            case Filter::PreferenceDomain:
             case Filter::InformationType:
                 if (!decode_literal(rule, bytes, data_start))
                     return { };
@@ -319,6 +324,7 @@ std::shared_ptr<const SeatbeltProfile> SeatbeltProfile::decode_ios7(
                     return { };
                 break;
             case Filter::PathRegex:
+            case Filter::PosixIpcNameRegex:
             case Filter::ExtensionClassRegex:
                 if (rule.operand >= policy->regexes.size())
                     return { };
@@ -349,8 +355,10 @@ std::shared_ptr<const SeatbeltProfile> SeatbeltProfile::decode_ios7(
     for (std::size_t index = 0; index < operations.size(); ++index) {
         const auto operation = operations[index];
         const auto root = rule_index(word(bytes, header_size + index * 2));
-        if (operation.empty() || !root || !validate(validate, *root) ||
-            !policy->roots.emplace(operation, *root).second)
+        // Validate even the roots of operations that this ABI does not
+        // expose. An unnamed operation can never be requested or granted.
+        if (!root || !validate(validate, *root) ||
+            (!operation.empty() && !policy->roots.emplace(operation, *root).second))
             return { };
     }
     const auto& default_rule = policy->rules[policy->roots.at("default")];
@@ -391,7 +399,14 @@ Decision SeatbeltProfile::decide(const Request& request) const
                 matched = false;
             break;
         case Filter::GlobalName:
-            matched = match_string(request.global_name, rule);
+            matched = request.local_name ? false : match_string(request.global_name, rule);
+            break;
+        case Filter::LocalName:
+            matched = request.global_name ? false : match_string(request.local_name, rule);
+            break;
+        case Filter::PosixIpcNameRegex:
+            if (request.posix_ipc_name && request.posix_ipc_name->size() < maximum_path)
+                matched = regex_matches(policy_->regexes[rule.operand], *request.posix_ipc_name);
             break;
         case Filter::PosixIpcName:
             matched = match_string(request.posix_ipc_name, rule);
@@ -401,6 +416,9 @@ Decision SeatbeltProfile::decide(const Request& request) const
             break;
         case Filter::SignalTarget:
             matched = request.signal_self;
+            break;
+        case Filter::PreferenceDomain:
+            matched = match_string(request.preference_domain, rule);
             break;
         case Filter::InformationType:
             matched = match_string(request.information_type, rule);

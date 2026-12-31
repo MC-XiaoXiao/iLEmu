@@ -15,6 +15,7 @@
 #include "foundation/output.hpp"
 #include "kernel/arm64_file_sync.hpp"
 #include "kernel/darwin_abi.hpp"
+#include "kernel/darwin_packet_filter_device.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
 #include <algorithm>
@@ -42,6 +43,57 @@ namespace {
 
     namespace error = darwin::error;
     namespace flags = darwin::open_flag;
+    namespace pf = darwin::packet_filter;
+    constexpr std::uint32_t packet_filter_mode = S_IFCHR | 0600U;
+
+    // The control and manager nodes share one guest PF instance. Never
+    // forward these ioctls to a host device.
+    std::uint32_t packet_filter_ioctl(AddressSpace64& memory, pf::State& state,
+        std::uint32_t command, std::uint64_t address)
+    {
+        switch (command) {
+        case pf::ioctl_set_debug: {
+            const auto level = memory.read32(address);
+            if (!level)
+                return error::bad_address;
+            state.set_debug(*level);
+            return 0;
+        }
+        case pf::ioctl_get_limit:
+        case pf::ioctl_set_limit:
+        case pf::ioctl_get_timeout:
+        case pf::ioctl_set_timeout: {
+            std::array<std::uint32_t, 2> request;
+            if (!memory.copy_out(address, std::as_writable_bytes(std::span { request })))
+                return error::bad_address;
+            const auto [index, value] = request;
+            const auto previous = command == pf::ioctl_get_limit ? state.get_limit(index)
+                : command == pf::ioctl_set_limit ? state.set_limit(index, value)
+                : command == pf::ioctl_get_timeout ? state.get_timeout(index)
+                                                   : state.set_timeout(index, value);
+            if (!previous)
+                return error::invalid_argument;
+            return memory.write32(address + 4, *previous) ? 0U : error::bad_address;
+        }
+        case pf::ioctl_set_interface_flag:
+        case pf::ioctl_clear_interface_flag: {
+            std::array<char, 40> request;
+            if (!memory.copy_out(address, std::as_writable_bytes(std::span { request })))
+                return error::bad_address;
+            std::uint32_t value;
+            std::memcpy(&value, request.data() + 36, sizeof(value));
+            state.update_interface_flags({ request.data(), strnlen(request.data(), 16) },
+                value, command == pf::ioctl_clear_interface_flag);
+            return 0;
+        }
+        case 0xcc20441cU: // DIOCDELETERULE, no installed rules
+        case 0xc0104405U: // DIOCGETSTARTERS, no active starter tokens
+            return error::no_entry;
+        default:
+            return error::inappropriate_ioctl;
+        }
+    }
+
     constexpr std::uint32_t readonly_filesystem = 30;
     constexpr std::uint32_t cross_device_link = 18;
     constexpr std::uint32_t symlink_loop = 62;
@@ -1004,17 +1056,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     auto where = host;
     Descriptor descriptor;
     bool filesystem_vnode = false;
-    if (guest == bsd::fsevents_device_path) {
+    const bool packet_filter = pf::minor_for_path(guest.native()).has_value();
+    if (guest == bsd::fsevents_device_path || packet_filter) {
         if (credentials.effective_uid != 0)
             return ReturnValue::failure(error::operation_not_permitted);
         if (exclusive)
             return ReturnValue::failure(error::file_exists);
         if ((guest_flags & open_directory) != 0)
             return ReturnValue::failure(error::not_directory);
-        if (const auto status = check_open(bsd::fsevents_node_mode))
+        if (const auto status = check_open(packet_filter ? packet_filter_mode : bsd::fsevents_node_mode))
             return ReturnValue::failure(status);
         OpenFile opened { shared_state_->advisory_file_locks->open(0, -1), host,
-            std::string(bsd::fsevents_device_path), OpenFileStatusFlags { guest_flags },
+            guest.native(), OpenFileStatusFlags { guest_flags },
             (guest_flags & flags::close_on_exec) != 0 };
         return install_open_file(fd, std::move(opened), false, target_fd < 0);
     } else if (const auto disk = bsd::hfs_disk::partition(guest.native());
@@ -1495,6 +1548,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::disk_ioctl(
         return ReturnValue::failure(error::inappropriate_ioctl);
     if (file->second.guest_path == bsd::fsevents_device_path)
         return fsevents_ioctl(file->second, args);
+    if (pf::minor_for_path(file->second.guest_path)) {
+        if (const auto status = check_seatbelt_vnode(seatbelt_label(), "file-ioctl",
+                file->second.path, packet_filter_mode))
+            return ReturnValue::failure(status);
+        return ReturnValue::failure(packet_filter_ioctl(memory_,
+            shared_state_->packet_filter_device_state, static_cast<std::uint32_t>(args[1]), args[2]));
+    }
     const auto disk = bsd::hfs_disk::partition(file->second.guest_path);
     if (!disk || file->second.path != disk->backing(rootfs_))
         return ReturnValue::failure(error::inappropriate_ioctl);
@@ -1959,8 +2019,49 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sync_file(
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
-    std::uint32_t number, const Arguments& args)
+    std::uint32_t number, const Arguments& original)
 {
+    auto args = original;
+    std::optional<std::string> relative;
+    bool no_follow = false;
+    if (number == 463 || number == 464 || number == 467 || number == 468) {
+        relative = memory_.read_c_string(args[1], pathname_size);
+        if (!relative)
+            return ReturnValue::failure(error::bad_address);
+        if (relative->empty())
+            return ReturnValue::failure(error::no_entry);
+        constexpr int at_fdcwd = -2;
+        const auto directory = signed_word(args[0]);
+        if (relative->front() != '/' && directory != at_fdcwd) {
+            const auto entry = files_.find(directory);
+            if (entry == files_.end())
+                return ReturnValue::failure(error::bad_file_descriptor);
+            const auto fd = entry->second.descriptor();
+            struct stat status {};
+            if (::fstat(fd, &status) < 0)
+                return ReturnValue::failure(file_error());
+            if (!S_ISDIR(status.st_mode))
+                return ReturnValue::failure(error::not_directory);
+            const auto linked = linked_descriptor_path(fd);
+            const auto base = linked.lexically_relative(rootfs_);
+            if (base.empty() || *base.begin() == "..")
+                return ReturnValue::failure(error::no_entry);
+            *relative = ("/" / base / *relative).generic_string();
+            if (relative->size() >= pathname_size)
+                return ReturnValue::failure(error::name_too_long);
+        }
+        if (number == 463 || number == 464)
+            return open_path(*relative, static_cast<std::uint32_t>(args[2]),
+                static_cast<std::uint32_t>(args[3]));
+        constexpr std::uint32_t at_symlink_nofollow = 0x20;
+        const auto options = static_cast<std::uint32_t>(args[number == 467 ? 3 : 4]);
+        if (options & ~at_symlink_nofollow)
+            return ReturnValue::failure(error::invalid_argument);
+        no_follow = (options & at_symlink_nofollow) != 0;
+        number = number == 467 ? 15 : 16;
+        args[1] = original[2];
+        args[2] = original[3];
+    }
     const auto credentials = current_posix_identity();
     const bool descriptor_form = number == 123 || number == 124 || number == 201;
     const bool change_mode = number == 15 || number == 124;
@@ -1984,9 +2085,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
             object, file->second.status_flags, args[1], AddressSpace64::user_page_size));
     }
     const auto path_address = number == 57 ? args[1] : args[0];
-    const auto path = descriptor_form
-                          ? std::optional<std::string> { }
-                          : memory_.read_c_string(path_address, pathname_size);
+    const auto path = descriptor_form ? std::optional<std::string> {}
+        : relative ? std::move(relative) : memory_.read_c_string(path_address, pathname_size);
     if (!descriptor_form && !path)
         return ReturnValue::failure(error::bad_address);
     if (path && path->empty())
@@ -1995,7 +2095,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     const auto registry = shared_state_->guest_file_generation_registry;
     const auto label = seatbelt_label();
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
-    const bool follows = change_mode || (change_owner && !owner_no_follow) ||
+    no_follow |= owner_no_follow;
+    const bool follows = ((change_mode || change_owner) && !no_follow) ||
                          change_times || truncate;
     const auto host = descriptor_form ? file->second.path
                                       : resolve_guest_path(*path, follows);
@@ -2006,7 +2107,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
         if (const auto status = check_assumed_guest_search_locked(*path, follows))
             return ReturnValue::failure(status);
     }
-    if (owner_no_follow || change_times) {
+    if (no_follow || change_times) {
         if (const auto status = check_guest_search_locked(host))
             return ReturnValue::failure(status);
     }
@@ -2273,7 +2374,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
                 host, false, opened.get());
             return { };
         default:
-            if (owner_no_follow) {
+            if (no_follow) {
                 if (::fstatat(parent, name, &path_status, AT_SYMLINK_NOFOLLOW) != 0)
                     return ReturnValue::failure(file_error());
                 if (S_ISLNK(path_status.st_mode)) {

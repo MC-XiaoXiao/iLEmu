@@ -22,6 +22,7 @@
 #include <optional>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace ilemu::bsd::sandbox {
 namespace {
@@ -66,6 +67,14 @@ namespace {
     }
 
 } // namespace
+
+bool is_preferences_manager_locked(const KernelSharedState& state, std::uint32_t pid)
+{
+    const auto manager = state.processes.find(pid);
+    return manager != state.processes.end() && !manager->second.exited &&
+        manager->second.effective_uid == 0 &&
+        code_identity(manager->second, "com.apple.cfprefsd");
+}
 
 CallResult dispatch(AddressSpace& memory, DarwinVersion version,
     std::uint32_t operation, std::uint32_t argument, bool lane)
@@ -224,14 +233,15 @@ std::uint32_t enforce(KernelSharedState& state, std::uint32_t subject,
 
 void configure_arm64_enforcement_locked(KernelSharedState& state)
 {
-    if (state.darwin_kernel_identity.build_version == "11A470a")
+    if (state.darwin_version >= DarwinGeneration::Ios7)
         state.seatbelt_enforcement = required_enforcement;
 }
 
 namespace {
 std::uint32_t install_firmware_profile(AddressSpace64& memory, KernelSharedState& state,
     std::uint32_t caller, const std::filesystem::path& rootfs,
-    const FirmwareProfileIdentity& identity, std::string_view* installed_name)
+    const FirmwareProfileIdentity& identity, std::string_view* installed_name,
+    std::span<const std::byte> declaration = {})
 {
     namespace error = darwin::error;
     std::uint32_t generation;
@@ -244,7 +254,8 @@ std::uint32_t install_firmware_profile(AddressSpace64& memory, KernelSharedState
                 return error::no_such_process;
             if ((state.seatbelt_enforcement & required_enforcement) !=
                     required_enforcement ||
-                state.darwin_kernel_identity.build_version != "11A470a" ||
+                (state.darwin_version != DarwinGeneration::Ios7 &&
+                    state.darwin_version != DarwinGeneration::Ios8) ||
                 !state.platform_trust_cache)
                 return error::no_syscall;
             if (found->second.seatbelt_profile ||
@@ -253,7 +264,8 @@ std::uint32_t install_firmware_profile(AddressSpace64& memory, KernelSharedState
             generation = found->second.audit_identity_version;
             trust = state.platform_trust_cache;
         }
-        auto profile = load_ios7_named_profile(rootfs, *trust, identity.name);
+        auto profile = load_firmware_profile(
+            rootfs, *trust, identity.name, state.darwin_version, declaration);
         if (!profile)
             return error::invalid_argument;
         const auto execution = profile->decide({ .operation = "load-unsigned-code" });
@@ -290,12 +302,19 @@ std::uint32_t install_compiled_arm64(AddressSpace64& memory, KernelSharedState& 
         return error::bad_address;
     // The original service supplies its own compiled policy. Accept only a
     // declaration identical to the supported profile in the trusted firmware.
-    std::array<std::byte, ios7_daemon_profile_size> declaration;
-    if (read_slot(raw, 1) != declaration.size())
+    const auto size = read_slot(raw, 1);
+    const bool embedded = state.darwin_version == DarwinGeneration::Ios8;
+    if (!size || size > 64 * 1024 || (!embedded && size != ios7_daemon_profile_size))
         return error::no_syscall;
-    if (!read_slot(raw, 0) || !memory.copy_out(read_slot(raw, 0), declaration))
-        return error::bad_address;
     try {
+        std::vector<std::byte> declaration(size);
+        if (!read_slot(raw, 0) || !memory.copy_out(read_slot(raw, 0), declaration))
+            return error::bad_address;
+        if (embedded) {
+            constexpr FirmwareProfileIdentity daemon { "com.apple.sandboxd", "com.apple.sandboxd" };
+            return install_firmware_profile(
+                memory, state, caller, rootfs, daemon, nullptr, declaration);
+        }
         const auto* identity = ios7_compiled_profile(declaration);
         return identity ? install_firmware_profile(memory, state, caller, rootfs, *identity, nullptr)
                         : error::no_syscall;
@@ -321,7 +340,7 @@ std::uint32_t install_named_arm64(AddressSpace64& memory, KernelSharedState& sta
         return error::bad_address;
     if (name->empty() || read_slot(raw, 1) != 0 || read_slot(raw, 2) != 0)
         return error::invalid_argument;
-    const auto* identity = ios7_named_profile(*name);
+    const auto* identity = named_profile_identity(*name);
     if (!identity)
         return error::no_syscall;
 
@@ -333,7 +352,7 @@ std::uint32_t container_path_arm64(AddressSpace64& memory,
 {
     namespace error = darwin::error;
     const std::lock_guard lock { state.mach_mutex };
-    if (state.darwin_kernel_identity.build_version != "11A470a")
+    if (state.darwin_version < DarwinGeneration::Ios7)
         return error::no_syscall;
 
     // sandbox_container_path_for_pid supplies the PID, output address and
@@ -372,6 +391,7 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
     constexpr std::size_t darwin_path_max = 1024;
     constexpr std::uint64_t global_name_filter = 6;
     constexpr std::uint64_t local_name_filter = 7;
+    constexpr std::uint64_t preference_domain_filter = 0x1c;
     constexpr std::uint64_t information_type_filter = 0x22;
     constexpr std::uint64_t check_flags_mask = 3;
     // The guest submits a verdict pointer, PID, operation, filter,
@@ -432,15 +452,21 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
 
     const bool named_operation = *operation == "mach-lookup" ||
                                  *operation == "mach-register";
-    const bool launchd_operation = named_operation || *operation == "job-creation";
+    // launchd checks the requesting credential before enumerating jobs
+    // and processing application jobs. These checks have no filter argument.
+    const bool launchd_operation = named_operation || *operation == "job-creation" ||
+        (filter == 0 && (*operation == "forbidden-launchd-control" ||
+                         *operation == "process-info-pidinfo"));
     const bool file_query = filter == path_filter && *operation == "file-read-data";
+    const bool preference_query = filter == preference_domain_filter &&
+        (*operation == "user-preference-read" || *operation == "user-preference-write");
     const bool information_query = filter == information_type_filter &&
                                    *operation == "system-info" && pid == caller;
-    if (!launchd_operation && !file_query && !information_query)
+    if (!launchd_operation && !file_query && !information_query && !preference_query)
         return error::not_supported;
 
     std::optional<std::string> argument_text;
-    if (file_query || information_query ||
+    if (file_query || information_query || preference_query ||
         (named_operation &&
             (filter == global_name_filter || filter == local_name_filter))) {
         argument_text = memory.read_c_string(filter_argument_address, darwin_path_max);
@@ -468,12 +494,17 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
         }
         if (!source_proved) {
             const auto manager = state.processes.find(caller);
-            if (!launchd_operation || caller != 1U ||
+            if (preference_query) {
+                if (!is_preferences_manager_locked(state, caller))
+                    return error::operation_not_permitted;
+            } else if (!launchd_operation || caller != 1U ||
                 manager == state.processes.end() || manager->second.exited ||
                 manager->second.effective_uid != 0 ||
-                !code_identity(manager->second, "com.apple.launchd"))
+                !(code_identity(manager->second, "com.apple.launchd") ||
+                    (state.darwin_version >= DarwinGeneration::Ios8 &&
+                        code_identity(manager->second, "com.apple.xpc.launchd"))))
                 return file_query ? error::operation_not_permitted : error::not_supported;
-            // launchd extracts the PID from its Mach trailer before making
+            // The service extracts the PID from its Mach trailer before making
             // sandbox_check. Only the matching kernel-delivered generation
             // proves that this is the subject whose request it is servicing.
             source_proved = std::ranges::any_of(authenticated_senders,
@@ -483,6 +514,14 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
                 });
         }
     }
+    if (preference_query) {
+        // cfprefsd requests the client's verdict for a preference domain.
+        // A missing or stale audit token must never authorize a write.
+        const auto verdict = source_proved
+            ? evaluate(profile, { .operation = *operation, .preference_domain = *argument_text })
+            : error::operation_not_permitted;
+        return memory.write64(verdict_address, verdict) ? 0U : error::bad_address;
+    }
     // MobileGestalt checks its own system-info policy before reading link
     // addresses. An unlabelled credential has no policy denial to report.
     if (information_query) {
@@ -491,8 +530,12 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
         return memory.write64(verdict_address, verdict) ? 0U
                                                         : error::bad_address;
     }
-    if (!profile && !file_query)
-        return error::not_supported;
+    // launchd checks the sender's credential before servicing a bootstrap
+    // lookup. An authenticated subject without a sandbox label has no policy
+    // denial. Returning ENOTSUP makes sandbox_check report an error, which
+    // launchd treats as a denial even for the sender's own Mach services.
+    if (launchd_operation && source_proved && !profile)
+        return memory.write64(verdict_address, 0) ? 0U : error::bad_address;
 
     auto verdict = Decision::Deny;
     if (file_query) {
@@ -504,7 +547,7 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
         if (named_operation && filter == global_name_filter)
             request.global_name = *argument_text;
         else if (named_operation && filter == local_name_filter)
-            request.global_name = std::string_view {};
+            request.local_name = *argument_text;
         verdict = profile->decide(request);
     }
     // launchd recognizes a positive denial verdict. An unevaluable active

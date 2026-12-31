@@ -113,6 +113,7 @@ namespace fcntl_command {
     // Darwin file-cache hints. They affect kernel read strategy, not descriptor
     // data or persistence, so the compatibility VFS may accept them as
     // advisory.
+    inline constexpr std::uint32_t read_advise = 44;
     inline constexpr std::uint32_t set_read_ahead = 45;
     inline constexpr std::uint32_t set_no_cache = 48;
     inline constexpr std::uint32_t get_path = 50;

@@ -8,6 +8,7 @@
 #include "arm64_execution_round.hpp"
 #include "arm64_wait_index.hpp"
 #include "arm64_gles_bridge.hpp"
+#include "arm64_metal_bridge.hpp"
 #include "arm64_host_gles.hpp"
 #include "arm64_perf.hpp"
 #include "arm64_slice_continuation.hpp"
@@ -60,12 +61,15 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
+#include <exception>
 #include <cstdint>
 #include <filesystem>
 #include <iomanip>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <set>
@@ -74,12 +78,95 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace ilemu::runtime_detail {
 namespace {
+
+    // Live frame output is a latest-image sink. Keep GPU readback on the
+    // presentation thread, but never make guest input wait for compression
+    // or disk I/O. A slow encoder can hold at most one pending scanout.
+    class LiveFrameWriter {
+    public:
+        explicit LiveFrameWriter(const std::filesystem::path& path)
+            : presenter_ { path }, worker_ { [this] { run(); } }
+        {
+        }
+
+        ~LiveFrameWriter() { stop(); }
+
+        void submit(const DisplayFrame& frame)
+        {
+            const auto pixels = frame.pixel_span();
+            const auto count = static_cast<std::size_t>(frame.width) * frame.height;
+            DisplayFrame owned { frame.width, frame.height, frame.sequence, {} };
+            if (pixels.size() == count)
+                owned.pixels.assign(pixels.begin(), pixels.end());
+            else if (frame.read_pixels)
+                owned.pixels = frame.read_pixels();
+            if (owned.pixels.size() != count)
+                return;
+            owned.orientation = frame.orientation;
+            owned.backlight_level = frame.backlight_level;
+            {
+                const std::lock_guard lock { mutex_ };
+                if (error_)
+                    std::rethrow_exception(error_);
+                pending_ = std::move(owned);
+            }
+            ready_.notify_one();
+        }
+
+        void finish()
+        {
+            stop();
+            if (error_)
+                std::rethrow_exception(error_);
+        }
+
+    private:
+        void stop()
+        {
+            if (!worker_.joinable())
+                return;
+            {
+                const std::lock_guard lock { mutex_ };
+                stopping_ = true;
+            }
+            ready_.notify_one();
+            worker_.join();
+        }
+
+        void run()
+        {
+            try {
+                for (;;) {
+                    std::unique_lock lock { mutex_ };
+                    ready_.wait(lock, [&] { return stopping_ || pending_; });
+                    if (!pending_)
+                        return;
+                    auto frame = std::move(*pending_);
+                    pending_.reset();
+                    lock.unlock();
+                    presenter_.present(frame);
+                }
+            } catch (...) {
+                const std::lock_guard lock { mutex_ };
+                error_ = std::current_exception();
+            }
+        }
+
+        FrameFilePresenter presenter_;
+        std::mutex mutex_;
+        std::condition_variable ready_;
+        std::optional<DisplayFrame> pending_;
+        std::exception_ptr error_;
+        bool stopping_ {};
+        std::thread worker_;
+    };
 
     DeviceModel arm64_session_device(
         DeviceModel device, std::optional<std::size_t> processors)
@@ -128,9 +215,7 @@ namespace {
         record.code_signing_flags = 0;
         record.code_signing_identity.clear();
         record.code_signature_entitlements.clear();
-        auto& signature = image.code_signature;
-        if (signature && state.platform_trust_cache &&
-            state.platform_trust_cache->contains(signature->hash)) {
+        if (auto& signature = image.trusted_signature) {
             // XNU retains this subset of CodeDirectory policy bits at exec.
             constexpr auto executable_policy_flags = 0x00701300U;
             record.code_signing_flags =
@@ -257,6 +342,7 @@ namespace {
         std::int32_t applied_priority { xnu::scheduler::default_base_priority };
         std::optional<std::size_t> last_processor;
         Arm64GlesBridge gles;
+        Arm64MetalBridge metal;
         std::optional<std::uint32_t> last_gles_thread;
         std::uint64_t observed_wait_revision {};
         std::unique_ptr<UserlandHleRegistry64> public_api;
@@ -355,6 +441,7 @@ namespace {
         std::chrono::steady_clock::time_point continuation_limit(
             std::chrono::steady_clock::time_point round_start) const;
         void install_gles(Arm64Process& process, std::uint32_t slide);
+        void install_metal(Arm64Process&, UserlandHleRegistry64&, std::uint32_t slide);
         void install_public_api(Arm64Process& process, std::uint32_t slide);
         void register_host_io_wake();
         void present_frame();
@@ -375,6 +462,7 @@ namespace {
         MemoryRoutineFunctions64 memory_functions_ {};
         std::optional<CoreBluetoothTransport64> bluetooth_transport_;
         bool public_functions_probed_ { };
+        std::optional<Arm64MetalBridge::Functions> metal_functions_;
         std::optional<Arm64GlesBridge::Functions> gles_functions_;
         bool gles_profile_probed_ { };
         bool use_host_gles_ { };
@@ -385,7 +473,7 @@ namespace {
         std::uint64_t perf_ui_slices_ {}, perf_boosted_slices_ {};
         std::optional<DisplayFrame> pending_frame_;
         DisplayPresenter* display_presenter_;
-        std::unique_ptr<FrameFilePresenter> frame_file_presenter_;
+        std::unique_ptr<LiveFrameWriter> frame_writer_;
         std::unique_ptr<ControlChannel> control_;
         LiveTouchScheduler touch_scheduler_;
         LiveButtonScheduler button_scheduler_;
@@ -469,6 +557,8 @@ namespace {
     {
         scheduler_.synchronize_time(execution_clock_);
         shared_->darwin_kernel_identity = configuration.identity;
+        if (device_.keybag.apple_key_store_available)
+            shared_->key_store = open_session_key_store(options.rootfs);
         shared_->sensors = host.sensors();
         if (!shared_->sensors)
             shared_->sensors = std::make_shared<SensorInput>();
@@ -600,6 +690,13 @@ namespace {
                 use_host_gles_, &output_, &process.cpu);
     }
 
+    void Arm64Session::install_metal(Arm64Process& process,
+        UserlandHleRegistry64& registry, std::uint32_t slide)
+    {
+        if (metal_functions_)
+            process.metal.install(registry, *process.memory, *metal_functions_, slide);
+    }
+
     void Arm64Session::install_public_api(
         Arm64Process& process, std::uint32_t slide)
     {
@@ -611,6 +708,7 @@ namespace {
                 options_.rootfs /
                 "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64");
             if (cache) {
+                metal_functions_ = Arm64MetalBridge::resolve(*cache);
                 memory_functions_ = resolve_memory_routines64(*cache);
                 bluetooth_transport_ =
                     resolve_core_bluetooth64(*cache, shared_->darwin_version);
@@ -621,6 +719,7 @@ namespace {
         }
         auto registry = std::make_unique<UserlandHleRegistry64>(
             *process.memory, process.cpu, process.kernel->pid());
+        install_metal(process, *registry, slide);
         register_memory_routines64(*registry, *process.memory, memory_functions_, slide);
         if (bluetooth_transport_)
             register_bluetooth_manager_hle64(
@@ -1149,10 +1248,9 @@ namespace {
         const Arm64Timer present { Arm64Phase::Present };
         const bool refresh = pending_frame_->panel_refresh;
         if (options_.frame_output) {
-            if (!frame_file_presenter_)
-                frame_file_presenter_ = std::make_unique<FrameFilePresenter>(
-                    *options_.frame_output);
-            frame_file_presenter_->present(*pending_frame_);
+            if (!frame_writer_)
+                frame_writer_ = std::make_unique<LiveFrameWriter>(*options_.frame_output);
+            frame_writer_->submit(*pending_frame_);
         }
         if (display_presenter_)
             display_presenter_->present(std::move(*pending_frame_));
@@ -1696,6 +1794,7 @@ namespace {
             }
             child.kernel = std::move(inherited.kernel);
             child.dyld_image_info = parent.dyld_image_info;
+            child.metal.inherit(parent.metal, *child.memory);
             child.gles = parent.gles;
             child.gles.inherit_call(caller.thread, &child.cpu, vfork ? nullptr : child.memory.get());
             if (parent.public_api) {
@@ -1800,6 +1899,7 @@ namespace {
         waits_.update(caller.process, {}, std::nullopt);
         parent.observed_wait_revision = parent.kernel->wait_summary_revision();
         parent.public_api.reset();
+        parent.metal.reset();
         parent.public_read_sources.clear();
         parent.gles.flush_shared_publications();
         parent.gles.reset(parent.cpu);
@@ -2204,6 +2304,9 @@ namespace {
             const bool handled = immediate != 0x80U &&
                 ((immediate == UserlandHleRegistry64::call_svc && process.public_api &&
                      process.public_api->dispatch(immediate, slot, tried_leaf)) ||
+                    (immediate == Arm64MetalBridge::gateway_svc &&
+                        process.metal.dispatch(state, slot, pid,
+                            *shared_->arm64_display, kernel.gpu_denied())) ||
                     process.gles.dispatch(*process.memory, state, immediate, pid,
                         slot, *shared_->arm64_display, kernel.gpu_denied(), shared_.get()));
             if (!handled) {
@@ -2312,6 +2415,7 @@ namespace {
                 file_sync_.abandon_thread(pid, slot);
             if (ledger != cpu_limits_.end())
                 cpu_limits_.erase(ledger);
+            process.metal.forget_thread(slot);
             process.gles.forget_thread(slot);
             if (process.last_gles_thread == slot)
                 process.last_gles_thread.reset();
@@ -2508,6 +2612,8 @@ namespace {
         }
 
         present_frame();
+        if (frame_writer_)
+            frame_writer_->finish();
         if (display_presenter_)
             display_presenter_->flush_presentation();
         std::string_view stop_reason = "host-request";

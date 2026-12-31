@@ -22,13 +22,34 @@ namespace {
     using Profile = EaglContextFirstArm64Profile;
     constexpr std::uint32_t graphics_svc = 0xa7;
     constexpr std::uint32_t trap = 0xd4000001U | (graphics_svc << 5U);
-    constexpr std::uint32_t native_prologue = 0xa9bf7bfd;
     constexpr std::uint32_t iosurface_texture = 0x38e;
     constexpr std::uint64_t instruction_size = 4;
-    constexpr std::uint64_t veneer_size = 24;
+    constexpr std::uint64_t veneer_size = 2 * instruction_size;
     constexpr std::uint64_t veneers_offset = 64;
     constexpr auto read_execute =
         MemoryPermission::Read | MemoryPermission::Execute;
+
+    // Only replay straight-line instructions. In particular, literals,
+    // ADR/ADRP, control transfers and system instructions depend on the
+    // original PC or execution context. NOP is safe at either address.
+    constexpr bool replayable(std::uint32_t word)
+    {
+        if (word == 0xd503201fU)
+            return true;
+        switch ((word >> 25U) & 15U) {
+        case 8: case 9: // Data processing (immediate), except ADR/ADRP.
+            return (word & 0x1f000000U) != 0x10000000U;
+        case 5: case 13: // Data processing (register).
+            return true;
+        case 7: case 15: // SIMD and floating point.
+            return (word & 0xe0000000U) != 0xe0000000U;
+        case 4: case 6: case 12: case 14: // Loads/stores, except literals and exclusives.
+            return (word & 0x3b000000U) != 0x18000000U &&
+                   (word & 0x3f000000U) != 0x08000000U;
+        default:
+            return false;
+        }
+    }
 
     bool clear_surface(AddressSpace64& memory, Arm64DisplayResources& display,
         std::uint32_t pid, std::uint32_t id, std::uint32_t argb)
@@ -102,9 +123,16 @@ void Arm64GlesBridge::install(
     }
     const std::array entries { functions.create_context_with_shared + slide,
         functions.set_integer + slide, functions.destroy_context + slide };
-    for (const auto entry : entries) {
-        if (memory.read32(entry, MemoryPermission::Execute) != native_prologue)
+    std::array<std::uint32_t, native_count> originals;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const auto entry = entries[i];
+        if (entry <= slide || entry % instruction_size != 0 ||
+            std::find(entries.begin(), entries.begin() + i, entry) != entries.begin() + i)
             return;
+        const auto word = memory.read32(entry, MemoryPermission::Execute);
+        if (!word || !replayable(*word))
+            return;
+        originals[i] = *word;
     }
     const auto page = memory.allocate(AddressSpace64::user_page_size,
         read_execute, 0, AddressSpace64::user_page_size);
@@ -118,13 +146,9 @@ void Arm64GlesBridge::install(
         return;
     }
     for (std::size_t i = 0; i < entries.size(); ++i) {
-        // Replay the validated native first instruction and branch to its
-        // continuation. X16 is the AAPCS64 intra-procedure scratch register.
-        const std::array<std::uint32_t, 6> veneer {
-            native_prologue, 0x58000070, 0xd61f0200, 0xd503201f,
-            static_cast<std::uint32_t>(entries[i] + instruction_size),
-            static_cast<std::uint32_t>((entries[i] + instruction_size) >> 32U)
-        };
+        // A second trap resumes at entry + 4 without clobbering any
+        // register (including x16 if the first instruction produced it).
+        const std::array veneer { originals[i], trap };
         if (!memory.copy_in(*page + veneers_offset + i * veneer_size,
                 std::as_bytes(std::span { veneer }))) {
             static_cast<void>(
@@ -142,7 +166,7 @@ void Arm64GlesBridge::install(
             if (!memory.copy_in(entries[i], std::as_bytes(std::span { &trap, 1 }))) {
                 for (std::size_t previous = 0; previous < i; ++previous)
                     static_cast<void>(memory.copy_in(entries[previous],
-                        std::as_bytes(std::span { &native_prologue, 1 })));
+                        std::as_bytes(std::span { &originals[previous], 1 })));
                 static_cast<void>(memory.unmap(*page, AddressSpace64::user_page_size));
                 return;
             }
@@ -182,6 +206,11 @@ bool Arm64GlesBridge::dispatch(AddressSpace64& memory, Arm64State& state,
         if (!calls_.contains(thread))
             return false;
         finish(memory, state, thread);
+        return true;
+    }
+    const auto resume = pc - (gateway_ + veneers_offset + instruction_size);
+    if (resume < native_count * veneer_size && resume % veneer_size == 0) {
+        state.pc = native_entries_[resume / veneer_size] + instruction_size;
         return true;
     }
     const auto entry = std::ranges::find(native_entries_, pc);

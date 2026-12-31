@@ -123,7 +123,7 @@ namespace {
     }
 
     std::uint32_t read_attributes(const AddressSpace64& memory, UserBlock block,
-        Arm64SpawnAttributes& attributes)
+        Arm64SpawnAttributes& attributes, DarwinVersion version)
     {
         // XNU 2422 copies _posix_spawnattr through the fields preceding
         // psa_ports. The port and MAC blocks have their own descriptors.
@@ -143,6 +143,18 @@ namespace {
             index < attributes.binary_preferences.size(); ++index) {
             attributes.binary_preferences[index] =
                 read_word<std::uint32_t>(bytes, 16U + index * 4U);
+        }
+        if (version == DarwinGeneration::Ios8)
+            attributes.resource_coalition = read_word<std::uint64_t>(bytes, 56U);
+        if (version >= DarwinGeneration::Ios8 && block.size >= 88U) {
+            const auto clamp = memory.read64(block.address + 80U);
+            if (!clamp)
+                return error::bad_address;
+            switch (*clamp) {
+            case 1: attributes.qos_clamp = XnuQosTier::Utility; break;
+            case 2: attributes.qos_clamp = XnuQosTier::Background; break;
+            case 3: attributes.qos_clamp = XnuQosTier::Maintenance; break;
+            }
         }
         const auto type = (read_word<std::uint32_t>(bytes, 36U) >> 8U) & 0xfU;
         if (type <=
@@ -255,12 +267,14 @@ namespace {
     }
 
     std::uint32_t read_spawn_descriptor(const AddressSpace64& memory,
-        std::uint64_t address, Arm64SpawnAttributes& attributes)
+        std::uint64_t address, Arm64SpawnAttributes& attributes, DarwinVersion version)
     {
         if (address == 0)
             return 0;
-        std::array<std::byte, 64> bytes;
-        if (!memory.copy_out(address, bytes))
+        std::array<std::byte, 80> bytes {};
+        // Darwin 15 moved the inline coalition ID into a distinct block.
+        const auto size = version >= DarwinGeneration::Ios9 ? 80U : 64U;
+        if (!memory.copy_out(address, std::span { bytes }.first(size)))
             return error::bad_address;
         const auto field = [&](std::size_t offset) {
             return UserBlock { read_word<std::uint64_t>(bytes, offset),
@@ -271,8 +285,19 @@ namespace {
         const auto ports = field(32);
         const auto extensions = field(48);
         if (attr.size != 0) {
-            if (const auto result = read_attributes(memory, attr, attributes))
+            if (const auto result = read_attributes(memory, attr, attributes, version))
                 return result;
+        }
+        if (version >= DarwinGeneration::Ios9) {
+            const auto info = field(64);
+            if (info.size) {
+                if (info.size != 48U)
+                    return error::invalid_argument;
+                const auto resource_id = memory.read64(info.address);
+                if (!resource_id)
+                    return error::bad_address;
+                attributes.resource_coalition = *resource_id;
+            }
         }
         if (files.size != 0) {
             if (const auto result =
@@ -295,7 +320,7 @@ namespace {
 Arm64ProcessRequestResult decode_arm64_process_request(
     const AddressSpace64& memory, Arm64ProcessOperation operation,
     std::span<const std::uint64_t, 8> arguments,
-    const std::filesystem::path& working_directory)
+    const std::filesystem::path& working_directory, DarwinVersion version)
 {
     const bool spawning = operation == Arm64ProcessOperation::Spawn;
     Arm64ProcessRequest request;
@@ -303,7 +328,7 @@ Arm64ProcessRequestResult decode_arm64_process_request(
     request.replace = !spawning;
     if (spawning) {
         if (const auto result =
-                read_spawn_descriptor(memory, arguments[2], request.attributes))
+                read_spawn_descriptor(memory, arguments[2], request.attributes, version))
             return { std::nullopt, result };
         request.replace = (request.attributes.flags & set_exec) != 0;
         request.start_suspended =

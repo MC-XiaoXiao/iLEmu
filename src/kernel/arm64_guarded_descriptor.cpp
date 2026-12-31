@@ -23,10 +23,11 @@ namespace {
     constexpr auto descriptor_flag_mask =
         Guard::descriptor_close_on_exec | Guard::descriptor_close_on_fork;
 
-    bool valid_guard_flags(std::uint32_t flags)
+    bool valid_guard_flags(std::uint32_t flags, DarwinVersion version)
     {
-        return (flags & Guard::duplicate) != 0U &&
-               (flags & ~native_guard_flags) == 0U;
+        const auto allowed = version >= DarwinGeneration::Ios8
+            ? Guard::supported_flags : native_guard_flags;
+        return (flags & Guard::duplicate) != 0U && (flags & ~allowed) == 0U;
     }
 
     int descriptor_number(std::uint64_t number)
@@ -102,10 +103,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::guarded_descriptor(
     if (number == 444U)
         return change_descriptor_guard(args);
 
-    if (number == 441U || number == 443U) {
+    if (number == 441U || number == 443U || number == 484U) {
         const bool queue = number == 443U;
         const auto flags = static_cast<std::uint32_t>(args[queue ? 1 : 2]);
-        if (!valid_guard_flags(flags) ||
+        if (!valid_guard_flags(flags, shared_state_->darwin_version) ||
             (!queue && (args[3] & darwin::open_flag::close_on_exec) == 0))
             return ReturnValue::failure(error::invalid_argument);
         const auto token = memory_.read64(args[queue ? 0 : 1]);
@@ -113,8 +114,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::guarded_descriptor(
             return ReturnValue::failure(
                 token ? error::invalid_argument : error::bad_address);
 
-        const auto result =
-            queue ? kqueue() : open(Arguments { args[0], args[3], args[4] });
+        const auto result = queue ? kqueue()
+            : number == 484U ? open_data_protected(
+                  Arguments { args[0], args[3], args[4], args[5], args[6] })
+                             : open(Arguments { args[0], args[3], args[4] });
         if (result.error == 0U) {
             const auto fd = static_cast<int>(result.first);
             descriptor_guards_.emplace(fd, Guard { *token, flags });
@@ -136,6 +139,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::guarded_descriptor(
     // XNU's explicit guarded close reports a bad token as EPERM.
     if (*token != guard->second.identifier)
         return ReturnValue::failure(error::operation_not_permitted);
+    if (number == 485U)
+        return write(fd, args[2], args[3]);
+    if (number == 486U)
+        return write(fd, args[2], args[3], args[4]);
+    if (number == 487U)
+        return write_vectors(Arguments { args[0], args[2], args[3] });
     return close(fd);
 }
 
@@ -176,7 +185,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_descriptor_guard(
         descriptor_guards_.erase(entry);
         return { };
     }
-    if (*new_token == 0 || !valid_guard_flags(new_flags))
+    if (*new_token == 0 || !valid_guard_flags(new_flags, shared_state_->darwin_version))
         return ReturnValue::failure(error::invalid_argument);
 
     if (guarded && (old_flags & Guard::close) != 0)

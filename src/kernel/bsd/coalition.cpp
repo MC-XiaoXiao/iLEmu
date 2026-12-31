@@ -85,6 +85,42 @@ std::uint32_t DarwinCoalitionRuntime::reap(
     return 0;
 }
 
+bool DarwinCoalitionRuntime::join(std::uint64_t identifier, std::uint64_t now)
+{
+    const std::lock_guard lock { mutex_ };
+    const auto found = coalitions_.find(identifier);
+    if (found == coalitions_.end() || found->second.type || found->second.terminated)
+        return false;
+    auto& coalition = found->second;
+    if (!coalition.active_count++)
+        coalition.active_since = now;
+    ++coalition.usage.started;
+    return true;
+}
+
+void DarwinCoalitionRuntime::leave(std::uint64_t identifier, std::uint64_t now)
+{
+    const std::lock_guard lock { mutex_ };
+    auto& coalition = coalitions_.at(identifier);
+    ++coalition.usage.exited;
+    if (!--coalition.active_count)
+        coalition.usage.time_nonempty += now - coalition.active_since;
+}
+
+std::optional<DarwinCoalitionRuntime::Usage> DarwinCoalitionRuntime::usage(
+    std::uint64_t identifier, std::uint64_t now)
+{
+    const std::lock_guard lock { mutex_ };
+    const auto found = coalitions_.find(identifier);
+    if (found == coalitions_.end())
+        return std::nullopt;
+    const auto& coalition = found->second;
+    auto result = coalition.usage;
+    if (coalition.active_count)
+        result.time_nonempty += now - coalition.active_since;
+    return result;
+}
+
 void CompatibilityKernel::dispatch_bsd_coalition(Cpu& cpu)
 {
     const auto& registers = cpu.registers();

@@ -8,7 +8,7 @@
 
 namespace ilemu::mach_exception_ports {
 
-[[nodiscard]] std::optional<std::uint32_t> task_get_locked(
+[[nodiscard]] std::optional<std::uint32_t> get_locked(
     KernelSharedState& state, KernelSharedState::MachMessage& request);
 [[nodiscard]] std::optional<std::uint32_t> task_set_locked(
     KernelSharedState& state, KernelSharedState::MachMessage& request);

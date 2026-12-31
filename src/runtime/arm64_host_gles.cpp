@@ -1456,8 +1456,11 @@ std::uint32_t Arm64HostGles::attach_surface(Context& context, std::uint32_t pid,
 std::uint64_t Arm64HostGles::get_string(
     AddressSpace64& memory, Context& context, std::uint32_t name)
 {
+    // QuartzCore queries GLI's private extension list alongside GL_EXTENSIONS.
+    // Expose an empty list until private extensions are implemented.
+    constexpr auto private_extensions = 0x8a1eU;
     constexpr std::array names { 0x1f00U, 0x1f01U, 0x1f02U, 0x1f03U,
-        shading_language_version };
+        shading_language_version, private_extensions };
     const auto found = std::ranges::find(names, name);
     if (found == names.end()) {
         set_error(context, gles_abi::invalid_enum);
@@ -1485,7 +1488,7 @@ std::uint64_t Arm64HostGles::get_string(
                 return false;
         return true;
     };
-    extensions += " GL_APPLE_texture_format_BGRA8888 GL_EXT_texture_rg";
+    extensions += " GL_APPLE_texture_format_BGRA8888 GL_EXT_texture_rg GL_EXT_unpack_subimage";
     if (supports(Gl::BindVertexArrayOES, Gl::IsVertexArrayOES))
         extensions += " GL_OES_vertex_array_object";
     if (supports(Gl::DiscardFramebufferEXT, Gl::DiscardFramebufferEXT))
@@ -1512,7 +1515,7 @@ std::uint64_t Arm64HostGles::get_string(
         extensions.erase(0, 1);
     const std::array<std::string_view, names.size()> values {
         guest.vendor, guest.renderer, "OpenGL ES 2.0 iLEmu", extensions,
-        shader_language ? "OpenGL ES GLSL ES 1.00 iLEmu" : ""
+        shader_language ? "OpenGL ES GLSL ES 1.00 iLEmu" : "", ""
     };
     std::array<std::uint64_t, values.size()> offsets;
     std::string contents;
@@ -1973,8 +1976,6 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                                   !valid_gles_pixel_alignment(value)))
             return set_error(context, invalid_value);
         *destination = value;
-        if (name != pack_alignment)
-            context.unpack_layout_explicit = true;
         return;
     }
     case Gl::TexParameter: {

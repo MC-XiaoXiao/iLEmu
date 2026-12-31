@@ -17,7 +17,7 @@ struct Arm64SpawnAttributes;
 
 class Arm64SignalState {
 public:
-    Arm64SignalState();
+    explicit Arm64SignalState(DarwinVersion version);
     [[nodiscard]] std::uint32_t sigaction(AddressSpace64& memory,
         std::uint64_t signum, std::uint64_t input, std::uint64_t output);
     [[nodiscard]] std::uint32_t sigmask(AddressSpace64& memory,
@@ -58,7 +58,7 @@ private:
     void discard_ignored(std::uint32_t signum) noexcept;
 
     std::array<Action, darwin::signal::count> actions_ { };
-    DarwinSignalState masks_ { DarwinGeneration::Ios7 };
+    DarwinSignalState masks_;
 };
 
 } // namespace ilemu

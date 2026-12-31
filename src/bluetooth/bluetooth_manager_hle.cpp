@@ -95,7 +95,7 @@ void register_bluetooth_manager_hle(
 std::optional<CoreBluetoothTransport64> resolve_core_bluetooth64(
     const DyldSharedCache& cache, DarwinVersion version)
 {
-    if (version != DarwinGeneration::Ios7)
+    if (version < DarwinGeneration::Ios7)
         return std::nullopt;
     const auto library = cache.find_image(
         "/System/Library/Frameworks/CoreBluetooth.framework/CoreBluetooth");

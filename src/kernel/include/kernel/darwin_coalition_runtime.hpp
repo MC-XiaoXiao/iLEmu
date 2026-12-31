@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <optional>
 
 namespace ilemu {
 
@@ -29,12 +30,21 @@ public:
     [[nodiscard]] std::uint32_t reap(
         std::uint64_t identifier, std::uint32_t flags);
 
+    struct Usage {
+        std::uint64_t started {}, exited {}, time_nonempty {};
+    };
+    [[nodiscard]] std::optional<Usage> usage(std::uint64_t identifier, std::uint64_t now);
+    [[nodiscard]] bool join(std::uint64_t identifier, std::uint64_t now);
+    void leave(std::uint64_t identifier, std::uint64_t now);
+
 private:
     struct Coalition {
         std::uint32_t type { };
         bool privileged { };
         bool terminated { };
         std::uint32_t active_count { };
+        Usage usage {};
+        std::uint64_t active_since {};
     };
 
     std::mutex mutex_;

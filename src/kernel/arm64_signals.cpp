@@ -80,7 +80,11 @@ namespace {
 
 } // namespace
 
-Arm64SignalState::Arm64SignalState() { masks_.initialize(0, 0); }
+Arm64SignalState::Arm64SignalState(DarwinVersion version)
+    : masks_ { version }
+{
+    masks_.initialize(0, 0);
+}
 
 std::uint32_t Arm64SignalState::sigaction(AddressSpace64& memory,
     std::uint64_t raw_signum, std::uint64_t input, std::uint64_t output)

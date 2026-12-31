@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "support.hpp"
+#include "voucher_creation.hpp"
 
 namespace ilemu {
 
@@ -31,6 +32,33 @@ KernelSharedState::InternedVoucher KernelSharedState::intern_mach_voucher_locked
     return { object, true };
 }
 
+mach_voucher::Creation mach_voucher::create_locked(KernelSharedState& state,
+    const ProcessContext& process, std::span<const std::byte> recipes)
+{
+    MachVoucherState voucher;
+    const auto result = voucher.create(recipes,
+        [&](std::uint32_t name) -> const MachVoucherState* {
+            const auto object = mach_support::resolve_name_with_right(
+                state, process.pid, name, xnu::ipc::Right::Send);
+            if (!object)
+                return nullptr;
+            const auto found = state.mach_vouchers.find(*object);
+            return found == state.mach_vouchers.end()
+                ? nullptr : &found->second;
+        }, state.mach_vouchers, state.next_activity_id,
+        process.pid, process.execution_policy->importance());
+    if (result != darwin::mach::success)
+        return { result, {} };
+
+    // XNU's all-default voucher is MACH_VOUCHER_NULL.
+    if (voucher.empty())
+        return { darwin::mach::success, {} };
+
+    const auto interned = state.intern_mach_voucher_locked(std::move(voucher));
+    return { interned.object ? darwin::mach::success : darwin::mach::resource_shortage,
+        interned };
+}
+
 CompatibilityKernel::MachVoucherCreation CompatibilityKernel::create_mach_voucher(
     std::uint32_t host_name, std::span<const std::byte> recipes)
 {
@@ -41,31 +69,11 @@ CompatibilityKernel::MachVoucherCreation CompatibilityKernel::create_mach_vouche
         *host_object != mach_task_identity::initial_host_self_name)
         return { darwin::mach::invalid_argument, 0 };
 
-    MachVoucherState voucher;
-    const auto result = voucher.create(recipes,
-        [&](std::uint32_t name) -> const MachVoucherState* {
-            const auto object = mach_support::resolve_name_with_right(
-                *shared_state_, process_.pid, name, xnu::ipc::Right::Send);
-            if (!object)
-                return nullptr;
-            const auto found = shared_state_->mach_vouchers.find(*object);
-            return found == shared_state_->mach_vouchers.end()
-                ? nullptr : &found->second;
-        }, shared_state_->mach_vouchers, shared_state_->next_activity_id,
-        process_.pid, process_.execution_policy->importance());
-    if (result != darwin::mach::success)
-        return { result, 0 };
-
-    // XNU's all-default voucher is MACH_VOUCHER_NULL.
-    if (voucher.empty())
-        return { darwin::mach::success, 0 };
-
-    const auto interned = shared_state_->intern_mach_voucher_locked(std::move(voucher));
+    const auto [error, interned] = mach_voucher::create_locked(*shared_state_, process_, recipes);
+    if (error || !interned.object)
+        return { error, 0 };
     const auto object = interned.object;
     const auto created = interned.created;
-    if (!object)
-        return { darwin::mach::resource_shortage, 0 };
-
     const auto name = shared_state_->mach_namespaces.copyout(
         process_.pid, object, xnu::ipc::type_mask(xnu::ipc::Right::Send))
                           .value_or(0);

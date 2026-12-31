@@ -55,31 +55,42 @@ namespace {
         return result;
     }
 
-    // IOHIDEventCreateWithBytes in the N51 IOKit cache reads a 36-byte
-    // IOHIDSystemQueueElement header, then contiguous variable-size events.
-    constexpr std::size_t system_queue_header_size = 36;
-    constexpr std::size_t digitizer_size = 88;
+    // IOHIDEventCreateWithBytes consumes a packed IOHIDSystemQueueElement.
+    // The newer wire format drops creationTime and adds a trailing word
+    // to each digitizer record. Event sizes include the record header.
+    struct EventLayout {
+        std::size_t header_size;
+        std::uint32_t digitizer_size;
+    };
+
+    constexpr EventLayout event_layout(DarwinVersion version)
+    {
+        return version >= DarwinGeneration::Ios8 ? EventLayout { 28, 92 }
+                                                 : EventLayout { 36, 88 };
+    }
+
     constexpr std::size_t keyboard_size = 24;
     constexpr std::size_t ambient_light_size = 40;
 
     void queue_header(std::span<std::byte> bytes, std::uint32_t service,
         std::uint64_t timestamp, std::uint32_t count)
     {
-        // The IOHIDSystemQueueElement begins with event time, creation
-        // time and the sender's IORegistry entry ID. These reports are
-        // captured and created together in the guest absolute-time domain.
         write_wide(bytes, 0, timestamp);
-        write_wide(bytes, 8, timestamp);
-        write_wide(bytes, 16, service);
-        write_little_word(bytes, 32, count);
+        if (bytes.size() == 36)
+            write_wide(bytes, 8, timestamp);
+        // senderID, options, attribute length and event count. These
+        // reports have no attributes and the buffer is zero-initialized.
+        write_wide(bytes, bytes.size() - 20, service);
+        write_little_word(bytes, bytes.size() - 4, count);
     }
 
-    std::vector<std::byte> keyboard_event(const SystemButtonInput& input,
+    std::vector<std::byte> keyboard_event(EventLayout layout,
+        const SystemButtonInput& input,
         std::uint32_t service, std::uint64_t timestamp)
     {
-        std::vector<std::byte> bytes(system_queue_header_size + keyboard_size);
-        queue_header(bytes, service, timestamp, 1);
-        auto body = std::span { bytes }.subspan(system_queue_header_size);
+        std::vector<std::byte> bytes(layout.header_size + keyboard_size);
+        queue_header(std::span { bytes }.first(layout.header_size), service, timestamp, 1);
+        auto body = std::span { bytes }.subspan(layout.header_size);
         const auto key = hid_button_input(input);
         write_little_word(body, 0, keyboard_size);
         write_little_word(body, 4, 3); // kIOHIDEventTypeKeyboard
@@ -89,14 +100,13 @@ namespace {
         return bytes;
     }
 
-    std::array<std::byte, system_queue_header_size + ambient_light_size>
-    ambient_light_event(std::uint32_t lux, std::uint32_t service,
+    std::vector<std::byte> ambient_light_event(EventLayout layout,
+        std::uint32_t lux, std::uint32_t service,
         std::uint64_t timestamp)
     {
-        std::array<std::byte, system_queue_header_size + ambient_light_size>
-            bytes { };
-        queue_header(bytes, service, timestamp, 1);
-        auto body = std::span { bytes }.subspan(system_queue_header_size);
+        std::vector<std::byte> bytes(layout.header_size + ambient_light_size);
+        queue_header(std::span { bytes }.first(layout.header_size), service, timestamp, 1);
+        auto body = std::span { bytes }.subspan(layout.header_size);
         // The native iOS 7 factory stores calibrated lux in the first
         // payload word. This sensor input has no raw photodiode channels.
         write_little_word(body, 0, ambient_light_size);
@@ -106,10 +116,11 @@ namespace {
         return bytes;
     }
 
-    std::vector<std::byte> digitizer_event(const TouchInput& input,
-        DisplayGeometry geometry, std::uint32_t service,
+    std::vector<std::byte> digitizer_event(EventLayout layout,
+        const TouchInput& input, DisplayGeometry geometry, std::uint32_t service,
         std::uint64_t timestamp)
     {
+        const auto digitizer_size = layout.digitizer_size;
         const auto active =
             input.phase == TouchPhase::Down || input.phase == TouchPhase::Move;
         // Position, range, touch, identity and cancel are IOHID digitizer
@@ -129,11 +140,11 @@ namespace {
             std::clamp(
                 static_cast<double>(input.y) / geometry.height, 0.0, 1.0));
         std::vector<std::byte> bytes(
-            system_queue_header_size + 2 * digitizer_size);
-        queue_header(bytes, service, timestamp, 2);
+            layout.header_size + 2 * digitizer_size);
+        queue_header(std::span { bytes }.first(layout.header_size), service, timestamp, 2);
         const auto write_digitizer = [&](bool collection) {
             auto body = std::span { bytes }.subspan(
-                system_queue_header_size + (collection ? 0 : digitizer_size));
+                layout.header_size + (collection ? 0 : digitizer_size));
             constexpr std::uint32_t integrated_display = 0x80000;
             constexpr std::uint32_t in_range = 0x10000;
             constexpr std::uint32_t in_contact = 0x20000;
@@ -369,6 +380,7 @@ bool enqueue_arm64_input(AddressSpace64& memory, KernelSharedState& state,
     std::uint32_t pid, const Arm64Input& input, std::uint64_t timestamp)
 {
     std::lock_guard lock { state.mach_mutex };
+    const auto layout = event_layout(state.darwin_version);
     const auto touch = std::get_if<TouchInput>(&input);
     const auto service = touch ? state.native_touch_hid_service
                                : state.native_button_hid_service;
@@ -389,10 +401,10 @@ bool enqueue_arm64_input(AddressSpace64& memory, KernelSharedState& state,
             continue;
         if (bytes.empty()) {
             bytes = touch
-                        ? digitizer_event(*touch, state.user_interface_geometry,
-                              service, timestamp)
-                        : keyboard_event(std::get<SystemButtonInput>(input),
-                              service, timestamp);
+                        ? digitizer_event(layout, *touch,
+                              state.user_interface_geometry, service, timestamp)
+                        : keyboard_event(layout,
+                              std::get<SystemButtonInput>(input), service, timestamp);
         }
         queued = enqueue_native_report_locked(memory, state, client.queue,
                      queue_size, client.notification_port, bytes) ||
@@ -420,7 +432,7 @@ void deliver_arm64_ambient_light_locked(KernelSharedState& state,
         now, state.sensors->ambient_light());
     if (!event)
         return;
-    const auto bytes = ambient_light_event(
+    const auto bytes = ambient_light_event(event_layout(state.darwin_version),
         std::get<HidEventQueue::AmbientLight>(event->input).lux,
         state.ambient_light_hid_service, timestamp);
     for (const auto& [object, client] : state.arm64_hid_connections) {

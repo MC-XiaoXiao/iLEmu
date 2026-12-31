@@ -55,6 +55,7 @@ enum class Enforcement : std::uint32_t {
     VerifiedExecution = 1U << 6U,
 };
 
+[[nodiscard]] bool is_preferences_manager_locked(const KernelSharedState& state, std::uint32_t pid);
 void configure_arm64_enforcement_locked(KernelSharedState& state);
 
 [[nodiscard]] std::uint32_t enforce_locked(const KernelSharedState& state,
@@ -88,10 +89,11 @@ struct FirmwareProfileIdentity {
 
 [[nodiscard]] const FirmwareProfileIdentity* ios7_compiled_profile(
     std::span<const std::byte> declaration);
-[[nodiscard]] const FirmwareProfileIdentity* ios7_named_profile(std::string_view name);
-[[nodiscard]] std::shared_ptr<const SeatbeltProfile> load_ios7_named_profile(
+[[nodiscard]] const FirmwareProfileIdentity* named_profile_identity(std::string_view name);
+[[nodiscard]] std::shared_ptr<const SeatbeltProfile> load_firmware_profile(
     const std::filesystem::path& rootfs, const PlatformTrustCache& trust,
-    std::string_view name);
+    std::string_view name, DarwinVersion version,
+    std::span<const std::byte> declaration = {});
 
 } // namespace bsd::sandbox
 } // namespace ilemu

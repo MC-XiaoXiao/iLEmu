@@ -5,6 +5,7 @@
 #include "foundation/code_signature.hpp"
 #include "foundation/darwin_errno.hpp"
 #include "foundation/macho.hpp"
+#include "foundation/platform_code.hpp"
 #include "foundation/process_loader.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
@@ -206,7 +207,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::set_container_path(
                 ? MachOImage::parse_arm64(executable).code_signature()
                 : MachOImage::parse(executable, architecture).code_signature();
             if (signature && signature->identifier == *signing_id &&
-                trust->contains(signature->hash)) {
+                trusted_platform_code(*trust, *signature, rootfs_, executable)) {
                 verified = true;
                 break;
             }

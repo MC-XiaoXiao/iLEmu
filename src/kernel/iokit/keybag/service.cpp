@@ -178,6 +178,16 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
     std::uint32_t scalar_output_capacity, std::uint32_t inband_output_capacity)
 {
     std::lock_guard lock { state.mach_mutex };
+    return dispatch_connect_method_locked(state, process, connection_object,
+        selector, scalar_input, inband_input, scalar_output_capacity, inband_output_capacity);
+}
+
+std::optional<MethodResult> dispatch_connect_method_locked(KernelSharedState& state,
+    const ProcessContext& process, std::uint32_t connection_object,
+    std::uint32_t selector, std::span<const std::uint64_t> scalar_input,
+    std::span<const std::byte> inband_input,
+    std::uint32_t scalar_output_capacity, std::uint32_t inband_output_capacity)
+{
     const auto connection = state.iokit_connections.find(connection_object);
     if (connection == state.iokit_connections.end() ||
         connection->second.owner_pid != process.pid) {

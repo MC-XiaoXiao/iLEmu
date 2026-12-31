@@ -389,7 +389,6 @@ private:
         std::optional<bool> enabled(std::uint32_t cap) const;
         std::uint32_t program { };
         GlesPixelUnpack unpack;
-        bool unpack_layout_explicit { };
         std::uint32_t pack_alignment { gles_abi::default_pixel_alignment };
         [[nodiscard]] auto& bindings() { return texture_units[active_unit]; }
         std::uint32_t next_framebuffer { 1 };
@@ -461,7 +460,7 @@ private:
         Arm64DisplayResources&);
     [[nodiscard]] std::optional<std::uint32_t> bitmap_row_bytes(
         const AddressSpace64&, const Arm64State&, std::uint64_t pixels, std::uint32_t level,
-        std::uint32_t width, std::uint32_t height) const;
+        std::uint32_t width, std::uint32_t height, std::uint32_t format, std::uint32_t type) const;
     [[nodiscard]] bool sync_gles(
         AddressSpace64&, Arm64State&, Context&, Gl, std::uint32_t thread);
     [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_render_completion(Context&);
@@ -550,7 +549,7 @@ private:
     std::array<std::uint64_t, entry_count> entries_ { };
     std::array<Gl, table_length> operations_ { };
     std::optional<EaglContextFirstArm64Profile::QuartzCoreBitmap> quartzcore_bitmap_;
-    std::array<std::array<std::uint64_t, 5>, 2> string_addresses_ { };
+    std::array<std::array<std::uint64_t, 6>, 2> string_addresses_ { };
     std::uint64_t gateway_ { }, pixel_format_ { }, surface_id_ {};
     struct WindowCall {
         enum class Step { Attach, Properties, Acquire, Identify, Swap, Fail, Release };

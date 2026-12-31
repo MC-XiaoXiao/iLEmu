@@ -6,6 +6,7 @@
 
 #include "graphics/frame_file_presenter.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -124,6 +125,7 @@ namespace {
         image.width = frame.width;
         image.height = frame.height;
         image.format = PNG_FORMAT_RGB;
+        image.flags = PNG_IMAGE_FLAG_FAST;
         const auto path_string = path.string();
         if (png_image_write_to_file(
                 &image, path_string.c_str(), 0, rgb.data(), 0, nullptr) == 0) {
@@ -184,9 +186,17 @@ void FrameFilePresenter::present(const DisplayFrame& frame)
     }
     const auto& materialized = *source;
     const std::scoped_lock lock { mutex_ };
+    const bool png = path_.extension() == ".png";
+    // A display refresh can resubmit the same scanout at every vsync.
+    // Compare after orientation and backlight changes, since both are
+    // visible even when the underlying surface has not changed.
+    const auto pixels = materialized.pixel_span();
+    if (png && last_png_width_ == materialized.width &&
+        std::ranges::equal(pixels, last_png_pixels_) && std::filesystem::exists(path_))
+        return;
     auto temporary = path_;
     temporary += ".tmp";
-    if (path_.extension() == ".png") {
+    if (png) {
         write_png(temporary, materialized);
     } else {
         std::ofstream output { temporary, std::ios::binary | std::ios::trunc };
@@ -215,6 +225,10 @@ void FrameFilePresenter::present(const DisplayFrame& frame)
     if (error) {
         throw std::runtime_error { "could not replace frame output: " +
                                    path_.string() };
+    }
+    if (png) {
+        last_png_pixels_.assign(pixels.begin(), pixels.end());
+        last_png_width_ = materialized.width;
     }
 }
 

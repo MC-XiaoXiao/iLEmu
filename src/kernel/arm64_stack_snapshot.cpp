@@ -204,9 +204,15 @@ namespace {
     }
 
     bool append_thread(LegacySnapshot& snapshot, const XnuThreadStatistics& statistics,
-        std::uint64_t identifier, const AddressSpace64& memory, const Arm64State& state)
+        std::uint64_t identifier, const AddressSpace64& memory, const Arm64State& state,
+        DarwinVersion version)
     {
-        std::array<std::byte, 69> record { };
+        // Packed thread_snapshot gained QoS, I/O counters and a name in
+        // Darwin 14, followed by requested QoS and padding in Darwin 15.
+        std::array<std::byte, 316> storage {};
+        const auto size = version >= DarwinGeneration::Ios9 ? 316U
+            : version >= DarwinGeneration::Ios8 ? 311U : 69U;
+        auto record = std::span { storage }.first(size);
         if (record.size() > snapshot.remaining())
             return false;
         const auto frames = user_frames(memory, state);
@@ -226,6 +232,10 @@ namespace {
         put(record, 56, static_cast<std::uint32_t>(scheduling.base_priority));
         put(record, 60, static_cast<std::uint32_t>(scheduling.scheduled_priority));
         record[68] = std::byte { user64 };
+        if (version >= DarwinGeneration::Ios8)
+            record[69] = static_cast<std::byte>(scheduling.requested_qos.tier);
+        if (version >= DarwinGeneration::Ios9)
+            record[70] = static_cast<std::byte>(scheduling.requested_qos.tier);
         static_cast<void>(snapshot.append(record));
         for (const auto& frame : frames) {
             std::array<std::byte, 16> bytes { };
@@ -248,7 +258,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stack_snapshot(
     if (capacity == 0 || capacity > max_bytes)
         return ReturnValue::failure(error::invalid_argument);
     const auto flags = static_cast<std::uint32_t>(args[3]);
-    if (shared_state_->darwin_version != DarwinGeneration::Ios7 ||
+    if (shared_state_->darwin_version < DarwinGeneration::Ios7 ||
         (flags & ~(save_loadinfo | global_memory)) != 0 || !scheduler_ ||
         !diagnostic_task_query_)
         return ReturnValue::failure(error::not_supported);
@@ -290,7 +300,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stack_snapshot(
                     !task_state || !statistics)
                     return ReturnValue::failure(error::not_supported);
 
-                std::array<std::byte, 113> task_record { };
+                const bool extended = shared_state_->darwin_version >= DarwinGeneration::Ios8;
+                std::array<std::byte, 293> storage {};
+                auto task_record = std::span { storage }.first(extended ? 293U : 113U);
                 if (snapshot.remaining() < task_record.size()) {
                     truncated = true;
                     break;
@@ -320,7 +332,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stack_snapshot(
                 put(task_record, 80, task_flags);
                 auto name = std::as_bytes(std::span { record.command.data(),
                     std::min(record.command.size(), std::size_t { 16 }) });
-                std::ranges::copy(name, task_record.begin() + 84);
+                if (extended) {
+                    put(task_record, 84, record.start_wall_nanoseconds / 1'000'000'000U);
+                    put(task_record, 92, record.start_wall_nanoseconds % 1'000'000'000U / 1000U);
+                }
+                std::ranges::copy(name, task_record.begin() + (extended ? 100 : 84));
                 static_cast<void>(snapshot.append(task_record));
                 static_cast<void>(snapshot.append(dyld.images));
                 for (const auto& [slot, object] : threads->second) {
@@ -336,7 +352,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stack_snapshot(
                         return ReturnValue::failure(error::not_supported);
                     const auto identifier =
                         object / KernelSharedState::synthetic_mach_object_stride;
-                    if (!append_thread(snapshot, *thread_statistics, identifier, address_space, *state)) {
+                    if (!append_thread(snapshot, *thread_statistics, identifier, address_space, *state,
+                            shared_state_->darwin_version)) {
                         truncated = true;
                         break;
                     }

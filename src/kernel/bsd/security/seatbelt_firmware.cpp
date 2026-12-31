@@ -4,6 +4,7 @@
 #include "foundation/code_signature.hpp"
 #include "foundation/content_identity.hpp"
 #include "foundation/macho.hpp"
+#include "foundation/platform_code.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
 
 #include <algorithm>
@@ -128,9 +129,91 @@ namespace {
         }
         return { };
     }
+
+    // Darwin 14 sandboxd carries two parallel, null-terminated pointer
+    // arrays in __DATA,__const. Locate the requested name in the array and
+    // use its index in the descriptor array, without assuming VM addresses.
+    std::span<const std::byte> embedded_policy(const MachOImage64& daemon,
+        std::string_view name)
+    {
+        constexpr std::size_t width = sizeof(std::uint64_t);
+        for (const auto& segment : daemon.segments()) {
+            if (segment.name != "__DATA")
+                continue;
+            for (const auto& section : segment.sections) {
+                if (section.name != "__const")
+                    continue;
+                const auto table = file_range(daemon, section.address, section.size);
+                for (std::size_t offset = 0; offset + width <= table.size(); offset += width) {
+                    const auto pointer = read_pointer(table, offset);
+                    if (!pointer || read_name(file_range(daemon, *pointer, 128), 0) != name)
+                        continue;
+                    auto first = offset;
+                    while (first >= width) {
+                        const auto previous = read_pointer(table, first - width);
+                        if (!previous || !read_name(file_range(daemon, *previous, 128), 0))
+                            break;
+                        first -= width;
+                    }
+                    auto end = offset;
+                    while (end < table.size() && read_pointer(table, end).value_or(0))
+                        end += width;
+                    const auto descriptor = read_pointer(table, end + width + offset - first);
+                    if (!descriptor)
+                        return {};
+                    const auto record = file_range(daemon, *descriptor, 2 * width);
+                    const auto address = read_pointer(record, 0);
+                    const auto size = read_pointer(record, width);
+                    if (!address || !size || *size > 65536)
+                        return {};
+                    return file_range(daemon, *address, *size);
+                }
+            }
+        }
+        return {};
+    }
+
+    // Individual Darwin 14 profiles have 114 operation roots. Only name
+    // operations understood by the kernel. Unknown operations fail closed.
+    constexpr auto darwin14_operations = [] {
+        std::array<std::string_view, 114> names {};
+        names[0] = "default";
+        names[9] = "file-ioctl";
+        names[10] = "file-issue-extension";
+        names[14] = "file-read-data";
+        names[15] = "file-read-metadata";
+        names[16] = "file-read-xattr";
+        names[21] = "file-write-create";
+        names[22] = "file-write-data";
+        names[23] = "file-write-flags";
+        names[24] = "file-write-mode";
+        names[25] = "file-write-owner";
+        names[26] = "file-write-setugid";
+        names[27] = "file-write-times";
+        names[28] = "file-write-unlink";
+        names[29] = "file-write-xattr";
+        names[37] = "iokit-open";
+        names[39] = "iokit-get-properties";
+        names[46] = "ipc-posix-shm-read-data";
+        names[47] = "ipc-posix-shm-read-metadata";
+        names[49] = "ipc-posix-shm-write-create";
+        names[50] = "ipc-posix-shm-write-data";
+        names[51] = "ipc-posix-shm-write-unlink";
+        names[58] = "load-unsigned-code";
+        names[60] = "mach-bootstrap";
+        names[62] = "mach-lookup";
+        names[72] = "network-outbound";
+        names[81] = "process-info-listpids";
+        names[82] = "process-info-pidinfo";
+        names[87] = "process-info-rusage";
+        names[89] = "signal";
+        names[91] = "sysctl-read";
+        names[106] = "system-socket";
+        return names;
+    }();
 } // namespace
 
-const FirmwareProfileIdentity* ios7_named_profile(std::string_view name)
+const FirmwareProfileIdentity* named_profile_identity(std::string_view name)
 {
     const auto* profile = firmware_profile(name);
     return profile && !profile->compiled_only ? &profile->identity : nullptr;
@@ -146,13 +229,34 @@ const FirmwareProfileIdentity* ios7_compiled_profile(std::span<const std::byte> 
     return nullptr;
 }
 
-std::shared_ptr<const SeatbeltProfile> load_ios7_named_profile(
+std::shared_ptr<const SeatbeltProfile> load_firmware_profile(
     const std::filesystem::path& rootfs, const PlatformTrustCache& trust,
-    std::string_view name)
+    std::string_view name, DarwinVersion version, std::span<const std::byte> declaration)
 {
     const auto* expected = firmware_profile(name);
     if (!expected)
         return { };
+    if (version == DarwinGeneration::Ios8) {
+        if (expected->compiled_only != !declaration.empty())
+            return {};
+        const auto path = RootfsPathResolver { rootfs }.resolve("/usr/libexec/sandboxd");
+        const auto daemon = MachOImage::cached_arm64(path);
+        const auto signature = daemon->code_signature();
+        if (!signature || signature->identifier != "com.apple.sandboxd" ||
+            !trusted_platform_code(trust, *signature, rootfs, path))
+            return {};
+        const auto policy = embedded_policy(*daemon, name);
+        // Compiled declarations must exactly match the bytes in the same
+        // trusted image that supplied the operation's policy.
+        if (expected->compiled_only && !std::ranges::equal(declaration, policy))
+            return {};
+        const auto decoded = SeatbeltProfile::decode_ios7(policy, darwin14_operations);
+        return decoded ? std::shared_ptr<const SeatbeltProfile>(new SeatbeltProfile(
+                             decoded->policy_, expected->identity.signing_identifier))
+                       : nullptr;
+    }
+    if (version != DarwinGeneration::Ios7)
+        return {};
     const auto path = rootfs.parent_path() / "firmware" / "kernelcache.macho";
     std::ifstream file { path, std::ios::binary | std::ios::ate };
     if (!file || file.tellg() != kernel_size)

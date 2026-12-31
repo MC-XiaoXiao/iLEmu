@@ -36,6 +36,8 @@ void Arm64ThreadContexts::add(const Arm64ThreadStart& start)
 
 void Arm64ThreadContexts::apply_workqueue_policy(const Arm64ThreadStart& start)
 {
+    if (start.qos.tier != XnuQosTier::Unspecified)
+        scheduler_.set_requested_qos({ pid_, start.slot }, start.qos);
     if (!start.workqueue_importance)
         return;
     const XnuThreadId thread { pid_, start.slot };

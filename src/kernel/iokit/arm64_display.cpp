@@ -37,6 +37,14 @@ namespace {
     using mach_support::read_little_word;
     using namespace darwin::mig_wire;
 
+    // LP64 extensions from device.defs (XNU 2782 and later).
+    constexpr std::uint32_t properties_bin = 2878;
+    constexpr std::uint32_t property_bin = 2879;
+    constexpr std::uint32_t matching_service_bin = 2880;
+    constexpr std::uint32_t matching_services_bin = 2881;
+    constexpr std::uint32_t notification_bin = 2884;
+    constexpr std::uint32_t inband_limit = 4096;
+
     void status_reply(KernelSharedState& state, Message& request,
         std::uint32_t id, std::uint32_t error)
     {
@@ -82,6 +90,20 @@ namespace {
         return std::span { message.bytes }.subspan(matching_offset, size);
     }
 
+    // io_struct_inband_t has a count and data, without the offset
+    // or terminating NUL of the legacy MIG c_string argument.
+    std::vector<std::byte> binary_matching(std::span<const std::byte> bytes,
+        std::size_t offset, std::size_t& next)
+    {
+        if (offset + word_size > bytes.size())
+            return {};
+        const auto size = read_little_word(bytes, offset);
+        next = offset + word_size + size;
+        if (!size || size > inband_limit || size % word_size || next > bytes.size())
+            return {};
+        return matching_xml(bytes.subspan(offset + word_size, size));
+    }
+
     // The common transport has copied the LP64 descriptor and compacted its
     // 16-byte wire layout to the 12-byte internal layout.
     std::span<const std::byte> matching_dictionary(
@@ -123,7 +145,15 @@ namespace {
     void match_services(KernelSharedState& state, Message& request,
         std::uint32_t id, bool out_of_line, bool iterator)
     {
-        const auto dictionary = matching_dictionary(request, out_of_line);
+        std::vector<std::byte> converted;
+        auto dictionary = matching_dictionary(request, out_of_line);
+        if (id == matching_service_bin || id == matching_services_bin) {
+            std::size_t next {};
+            converted = binary_matching(request.bytes, message_header_size + ndr_record_size, next);
+            if (is_complex(request) || next != request.bytes.size())
+                return status_reply(state, request, id, darwin::mig::bad_arguments);
+            dictionary = converted;
+        }
         if (dictionary.empty()) {
             status_reply(state, request, id, darwin::mig::bad_arguments);
             return;
@@ -363,7 +393,11 @@ namespace {
         const auto after_type = type_offset + 4U + ((type.size() + 3U) & ~3U);
         auto refs_offset = after_type + 4U;
         std::span<const std::byte> dictionary;
-        if (out_of_line) {
+        std::vector<std::byte> converted;
+        if (id == notification_bin) {
+            converted = binary_matching(bytes, after_type, refs_offset);
+            dictionary = converted;
+        } else if (out_of_line) {
             if (request.ool_payloads.size() != 1 ||
                 bytes.size() < refs_offset ||
                 request.ool_payloads.front().descriptor_offset !=
@@ -376,6 +410,8 @@ namespace {
             dictionary = notification_argument(bytes, after_type + 4U, 512);
             refs_offset += 4U + ((dictionary.size() + 3U) & ~3U);
         }
+        if (refs_offset + word_size > bytes.size())
+            return bad_request();
         const auto refs = read_little_word(bytes, refs_offset);
         if (dictionary.empty() || refs > 8 ||
             refs_offset + 4U + 8U * refs != bytes.size())
@@ -560,7 +596,7 @@ namespace {
             return;
         }
         auto contents = serialize_registry_property_locked(
-            state, request.destination, argument_string(name), plane, options);
+            state, request.destination, argument_string(name), plane, options, id == property_bin);
         if (contents.empty()) {
             status_reply(state, request, id, iokit_abi::not_found);
             return;
@@ -873,18 +909,23 @@ namespace {
         case Selector::SwapEnd: {
             constexpr std::size_t packed_swap_size = 0x138;
             constexpr std::size_t swap_token_offset = 0x18;
+            // The extended LP64 layout adds timestamp data before the
+            // token and layers. The scanout fields retain their offsets
+            // relative to the end of the packet in both layouts.
+            auto packet = std::span<const std::byte> { request.inband_input };
+            if (state.darwin_version >= DarwinGeneration::Ios8 && packet.size() == 0x1c0)
+                packet = packet.last(packed_swap_size);
             const auto current =
                 state.iokit_display_connections.find(connection);
             if (request.scalar_input_count != 0 ||
-                request.inband_input.size() != packed_swap_size ||
+                packet.size() != packed_swap_size ||
                 current == state.iokit_display_connections.end() ||
                 current->second.pending_swap_token == 0 ||
-                read_little_word(request.inband_input, swap_token_offset) !=
+                read_little_word(packet, swap_token_offset) !=
                     current->second.pending_swap_token)
                 return error(iokit_abi::bad_argument);
             const auto result = state.arm64_display->submit_swap(
-                process.pid, connection, request.inband_input,
-                current->second.signaled_swap_layers);
+                process.pid, connection, packet, current->second.signaled_swap_layers);
             if (result == iokit_abi::success) {
                 current->second.pending_swap_token = 0;
                 current->second.signaled_swap_layers = 0;
@@ -1018,20 +1059,12 @@ namespace {
                 std::move(control.scalar_output),
                 std::move(control.inband_output) };
         } else if (kind == UserClient::AppleKeyStore) {
-            if (request->selector == keybag::init_user_client_selector ||
-                request->selector == keybag::get_device_lock_state_selector ||
-                request->selector == keybag::copy_keybag_uuid_selector) {
-                auto device_state = keybag::dispatch_device_state_method_locked(
-                    state, request->selector, scalars, request->inband_input,
-                    request->scalar_output_capacity, output_capacity);
-                if (!device_state) {
-                    status_reply(state, message, id, iokit_abi::bad_argument);
-                    return;
-                }
-                result = display::MethodResult { device_state->return_code,
-                    std::move(device_state->scalar_output),
-                    std::move(device_state->inband_output) };
-            }
+            auto method = keybag::dispatch_connect_method_locked(state, process,
+                message.destination, request->selector, scalars, request->inband_input,
+                request->scalar_output_capacity, output_capacity);
+            if (method)
+                result = display::MethodResult { method->return_code,
+                    std::move(method->scalar_output), std::move(method->inband_output) };
         } else if (kind == UserClient::GraphicsAccelerator) {
             const auto type = state.iokit_connections.at(message.destination).type;
             const bool acquires_gpu_resources =
@@ -1106,6 +1139,7 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
 {
     namespace device_mig = xnu::mig::device;
     constexpr std::uint32_t matching_service_ool = 2874;
+    constexpr std::uint32_t io_server_version = 2877;
     constexpr std::uint32_t set_notification_port_lp64 = 2867;
     constexpr std::uint32_t matching_notification_lp64 = 2868;
     constexpr std::uint32_t interest_notification_lp64 = 2869;
@@ -1121,20 +1155,24 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     constexpr auto property_bytes =
         device_mig::id(device_mig::Routine::io_registry_entry_get_property_bytes);
     constexpr auto options_object = mach_task_identity::initial_io_registry_options_name;
-    const bool registry_entry = seatbelt::reads_properties(id) &&
+    if (id >= properties_bin && id <= notification_bin &&
+        state.darwin_version < DarwinGeneration::Ios8)
+        return false;
+    const bool read_all = id == all_properties || id == properties_bin;
+    const bool registry_entry = (seatbelt::reads_properties(id) || read_all || id == property_bin) &&
         (state.iokit_services.contains(object) ||
             object == state.iokit_registry_root_object ||
-            ((id == all_properties || id == property_bytes) && object == options_object));
+            ((read_all || id == property_bytes || id == property_bin) && object == options_object));
     const bool connection = state.iokit_connections.contains(object);
     if (registry_entry && !seatbelt::can_read_locked(state, process.pid)) {
         status_reply(state, request, id, iokit_abi::not_permitted);
         return true;
     }
-    if (id == all_properties) {
+    if (read_all) {
         if (request.bytes.size() != message_header_size || is_complex(request)) {
             status_reply(state, request, id, darwin::mig::bad_arguments);
         } else if (auto properties =
-                       serialize_registry_properties_locked(state, object, options_object)) {
+                       serialize_registry_properties_locked(state, object, options_object, id == properties_bin)) {
             property_reply(state, request, id, std::move(properties->bytes));
         } else {
             status_reply(state, request, id, iokit_abi::bad_argument);
@@ -1190,6 +1228,21 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     }
     if (object == mach_task_identity::initial_io_master_name) {
         switch (id) {
+        case io_server_version: {
+            if (state.darwin_version < DarwinGeneration::Ios8)
+                return false;
+            if (request.bytes.size() != message_header_size || is_complex(request)) {
+                status_reply(state, request, id, darwin::mig::bad_arguments);
+                return true;
+            }
+            // device.defs returns IOKIT_SERVER_VERSION as a packed uint64_t.
+            const auto version = state.darwin_version >= DarwinGeneration::Ios9
+                ? 20150715U : 20140421U;
+            static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(state, request,
+                id, std::array { 0U, 1U, iokit_abi::success, version, 0U }));
+            return true;
+        }
+        case notification_bin:
         case matching_notification_lp64:
         case matching_notification_ool_lp64:
             match_with_notification(state, process, request, id,
@@ -1197,16 +1250,17 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
             return true;
         case static_cast<std::uint32_t>(
             Routine::ServiceGetMatchingServiceAfterVariableOutput):
+        case matching_service_bin:
         case matching_service_ool:
             match_services(
                 state, request, id, id == matching_service_ool, false);
             return true;
+        case matching_services_bin:
         case static_cast<std::uint32_t>(Routine::ServiceGetMatchingServices):
         case device_mig::id(
             device_mig::Routine::io_service_get_matching_services_ool):
             match_services(state, request, id,
-                id != static_cast<std::uint32_t>(
-                          Routine::ServiceGetMatchingServices),
+                id == device_mig::id(device_mig::Routine::io_service_get_matching_services_ool),
                 true);
             return true;
         }
@@ -1279,10 +1333,9 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
         register_interest(state, process, request, id, service_plane);
         return true;
     }
-    if ((id == property || id == recursive_property) &&
-        (service != state.iokit_services.end() ||
-            object == state.iokit_registry_root_object)) {
-        registry_property(state, request, id, id == recursive_property);
+    if ((id == property || id == recursive_property || id == property_bin) &&
+        registry_entry) {
+        registry_property(state, request, id, id != property);
         return true;
     }
     if (service != state.iokit_services.end()) {
@@ -1319,8 +1372,11 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     if (is_hid_event_client(kind) &&
         hid::dispatch_arm64_request_locked(memory, state, process, request, id))
         return true;
-    if (kind == UserClient::Display && id == set_notification_port_lp64) {
-        register_notification_port(state, process, request, id);
+    if (id == set_notification_port_lp64) {
+        if (kind == UserClient::Display)
+            register_notification_port(state, process, request, id);
+        else
+            status_reply(state, request, id, iokit_abi::unsupported);
         return true;
     }
     if (kind == UserClient::GraphicsAccelerator &&

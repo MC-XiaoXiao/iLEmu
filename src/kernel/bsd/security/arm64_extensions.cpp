@@ -40,7 +40,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sandbox_extension(
     bool signed_issuer;
     {
         const std::lock_guard lock { shared_state_->mach_mutex };
-        if (shared_state_->darwin_kernel_identity.build_version != "11A470a")
+        if (shared_state_->darwin_version < DarwinGeneration::Ios7)
             return ReturnValue::failure(error::no_syscall);
         const auto process = shared_state_->processes.find(pid());
         if (process == shared_state_->processes.end() || process->second.exited)

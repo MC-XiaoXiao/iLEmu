@@ -35,7 +35,7 @@ namespace {
         if (!info)
             return std::nullopt;
         const auto image = cache.parse_arm64_image(info->index);
-        if (!image || image->uuid() != uuid)
+        if (!image)
             return std::nullopt;
         const auto text = std::ranges::find(image->segments(), "__TEXT", &MachSegment64::name);
         const auto data = std::ranges::find(image->segments(), "__DATA", &MachSegment64::name);
@@ -65,6 +65,60 @@ namespace {
         const auto load_x9 = load_x8 | 1U;
         constexpr auto loop_branch = 0xd63f0100U;   // BLR X8
         constexpr auto single_branch = 0xd63f0120U; // BLR X9
+        if (image->uuid() != uuid) {
+            // Later context tables share a BLR between TexImage2D and
+            // TexSubImage2D. Recognize the producer and consumer together,
+            // independently of their positions in the shared cache.
+            auto word = [&](std::size_t offset) {
+                std::uint32_t value;
+                std::memcpy(&value, code.data() + offset, sizeof(value));
+                return value;
+            };
+            std::uint64_t vtable = 0;
+            std::size_t loop = 0, single = 0;
+            for (std::size_t i = 16; i + 4 <= code.size(); i += 4) {
+                const auto instruction = word(i);
+                if (instruction == 0xa903e6baU && // STP X26,X25,[X21,#0x38]
+                    matches(i - 4, 0xf90002a8U) && matches(i - 8, 0x91004108U) &&
+                    matches(i + 20, 0x3901c6b4U) && // level count at +0x71
+                    matches(i + 128, 0x9101e2a8U) && matches(i + 136, 0xf8008509U)) {
+                    const auto page = word(i - 16), add = word(i - 12);
+                    if ((page & 0x9f00001fU) != 0x90000008U ||
+                        (add & 0xffc003ffU) != 0x91000108U)
+                        continue;
+                    const auto imm = ((page >> 29) & 3U) | ((page >> 3) & 0x1ffffcU);
+                    const auto delta = static_cast<std::int64_t>(imm ^ 0x100000U) - 0x100000;
+                    const auto pc = (text->vm_address + i - 16) & ~0xfffULL;
+                    const auto address = pc + static_cast<std::uint64_t>(delta * 4096) +
+                        ((add >> 10) & 0xfffU) + 16U;
+                    if (address < data->vm_address || address - data->vm_address > data->file_size - 8U)
+                        continue;
+                    if (vtable)
+                        return std::nullopt;
+                    vtable = address;
+                }
+                if (instruction != load_x8 || !matches(i + 4, 0xf9400360U) ||
+                    !matches(i + 8, 0x79407aa1U))
+                    continue;
+                if (matches(i + 12, 0xf90007fcU) && matches(i + 24, 0xaa1903e2U) &&
+                    matches(i + 48, loop_branch) && matches(i + 60, 0x8b394e89U) &&
+                    matches(i + 64, 0xf9403d29U) && matches(i + 68, 0x9b08713cU))
+                    loop = i;
+                if (matches(i + 16, 0x52800002U) && matches(i + 20, 0xf90007fcU) &&
+                    matches(i + 44, loop_branch) && i >= 76 && matches(i - 76, 0xf9403e89U))
+                    single = i;
+            }
+            if (!vtable || !loop || !single || single <= loop || single - loop > 512)
+                return std::nullopt;
+            const auto address = text->vm_address;
+            return Profile::QuartzCoreBitmap {
+                .uploads = { {
+                    { address + loop, address + loop + 52, load_x8, loop_branch, true },
+                    { address + single, address + single + 48, load_x8, loop_branch, false },
+                } },
+                .vtable = vtable,
+            };
+        }
         constexpr auto loop_load = 0x261f4U, loop_call = 0x26254U;
         constexpr auto single_load = 0x262e4U, single_call = 0x26310U;
         if (text->vm_address > std::numeric_limits<std::uint64_t>::max() - single_call - 4U ||

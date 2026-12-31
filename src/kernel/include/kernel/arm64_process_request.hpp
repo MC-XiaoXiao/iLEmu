@@ -54,6 +54,8 @@ struct Arm64SpawnAttributes {
     std::optional<std::uint32_t> signal_mask;
     std::optional<std::int32_t> process_group;
     DarwinProcessType process_type { };
+    XnuQosTier qos_clamp { XnuQosTier::Unspecified };
+    std::uint64_t resource_coalition {};
     std::array<std::uint32_t, 4> binary_preferences { };
     std::vector<Arm64SpawnFileAction> file_actions;
     std::vector<Arm64SpawnPortAction> port_actions;
@@ -76,6 +78,6 @@ struct Arm64ProcessRequestResult {
 [[nodiscard]] Arm64ProcessRequestResult decode_arm64_process_request(
     const AddressSpace64& memory, Arm64ProcessOperation operation,
     std::span<const std::uint64_t, 8> arguments,
-    const std::filesystem::path& working_directory);
+    const std::filesystem::path& working_directory, DarwinVersion version);
 
 } // namespace ilemu

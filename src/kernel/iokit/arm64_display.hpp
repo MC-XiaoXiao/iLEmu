@@ -13,12 +13,13 @@ class AddressSpace64;
 namespace kernel_iokit {
 
     // Callers hold state.mach_mutex.
+    std::vector<std::byte> matching_xml(std::span<const std::byte> binary);
     std::deque<std::uint32_t> matching_services_locked(KernelSharedState& state,
         std::span<const std::byte> matching, std::uint32_t pid);
     std::vector<std::byte> serialize_registry_property_locked(
         const KernelSharedState& state, std::uint32_t object,
         std::string_view name, std::string_view plane = { },
-        std::uint32_t options = 0);
+        std::uint32_t options = 0, bool binary = false);
     struct RegistryPropertyBytes {
         std::uint32_t status;
         std::vector<std::byte> bytes;
@@ -31,7 +32,7 @@ namespace kernel_iokit {
     };
     std::optional<SerializedRegistryProperties> serialize_registry_properties_locked(
         const KernelSharedState& state, std::uint32_t object,
-        std::uint32_t options_object);
+        std::uint32_t options_object, bool binary = false);
 
     bool dispatch_arm64_display_locked(AddressSpace64& memory,
         KernelSharedState& state, const ProcessContext& process,

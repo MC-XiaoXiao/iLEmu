@@ -414,10 +414,14 @@ void Arm64HostGles::delete_unused_program(Sharegroup& group, std::uint32_t name,
 
 std::optional<std::uint32_t> Arm64HostGles::bitmap_row_bytes(
     const AddressSpace64& memory, const Arm64State& cpu, std::uint64_t pixels,
-    std::uint32_t level, std::uint32_t width, std::uint32_t height) const
+    std::uint32_t level, std::uint32_t width, std::uint32_t height,
+    std::uint32_t format, std::uint32_t type) const
 {
     using Upload = EaglContextFirstArm64Profile::QuartzCoreBitmap::Upload;
     if (!quartzcore_bitmap_ || pixels == 0 || pixels != cpu.x[28])
+        return std::nullopt;
+    const auto pixel_bytes = gles_client_pixel_bytes(format, type);
+    if (!pixel_bytes)
         return std::nullopt;
     const auto& uploads = quartzcore_bitmap_->uploads;
     const auto call = std::ranges::find(uploads, cpu.x[30], &Upload::return_address);
@@ -452,7 +456,7 @@ std::optional<std::uint32_t> Arm64HostGles::bitmap_row_bytes(
     for (std::uint32_t index = 0; index <= level; ++index) {
         const auto pitch = read_resident<std::uint64_t>(memory,
             bitmap + row_table + index * sizeof(std::uint64_t));
-        const auto row_width = std::uint64_t { std::max(1U, *base_width >> index) } * 4U;
+        const auto row_width = std::uint64_t { std::max(1U, *base_width >> index) } * pixel_bytes;
         if (!pitch || *pitch < row_width || *pitch > gles_abi::maximum_resource_bytes)
             return std::nullopt;
         if (index == level) {
@@ -754,7 +758,8 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
             return error(invalid_value);
         std::vector<std::uint32_t> pixels;
         const auto result = unpack_gles_texture_2d(memory, u(5), u(6), format, u(7),
-            *type, *input, context.unpack, context.unpack_layout_explicit, pixels);
+            *type, *input, context.unpack, pixels,
+            bitmap_row_bytes(memory, cpu, *input, level, u(5), u(6), u(7), *type));
         if (result != no_error)
             return error(result);
         if (level) {
@@ -824,14 +829,10 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
         const auto& texture = context.bindings()[*slot];
         if (!texture)
             return error(invalid_operation);
-        const auto producer_row_bytes =
-            !context.unpack_layout_explicit && *type == unsigned_byte &&
-                (u(7) == bgra_apple || u(7) == rgba)
-            ? bitmap_row_bytes(memory, cpu, *input, level, width, height)
-            : std::nullopt;
         std::vector<std::uint32_t> pixels;
         const auto result = unpack_gles_texture_2d(memory, u(4), u(5), u(3), u(7),
-            *type, *input, context.unpack, context.unpack_layout_explicit, pixels, producer_row_bytes);
+            *type, *input, context.unpack, pixels,
+            bitmap_row_bytes(memory, cpu, *input, level, width, height, u(7), *type));
         if (result != no_error)
             return error(result);
         if (level != 0) {

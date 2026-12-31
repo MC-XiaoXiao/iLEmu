@@ -9,6 +9,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-3248.20.55/osfmk/kern/ipc_tt.c
 
 #include "kernel/kernel.hpp"
+#include "kernel/kernel_mach_task_identity.hpp"
 
 #include "mach/mig_wire_abi.hpp"
 #include "mach/host_priv_mig_ids.hpp"
@@ -234,13 +235,16 @@ namespace {
 
 } // namespace
 
-std::optional<std::uint32_t> mach_exception_ports::task_get_locked(
+std::optional<std::uint32_t> mach_exception_ports::get_locked(
     KernelSharedState& state, KernelSharedState::MachMessage& request)
 {
     using namespace darwin::mig_wire;
     using namespace mach_support;
     using namespace xnu::mig::task;
-    const auto identifier = id(Routine::task_get_exception_ports);
+    const bool host = request.destination == mach_task_identity::initial_host_self_name;
+    const auto identifier = host
+        ? xnu::mig::host_priv::id(xnu::mig::host_priv::Routine::host_get_exception_ports)
+        : id(Routine::task_get_exception_ports);
     const auto reply_error = [&](std::uint32_t error) {
         return mach_ipc::enqueue_kernel_reply_locked(state, request, identifier,
             std::array<std::uint32_t, 3> { 0, 1, error });
@@ -254,19 +258,20 @@ std::optional<std::uint32_t> mach_exception_ports::task_get_locked(
         request.bytes, task_get_exception_ports_arguments[1].request_offset);
     if ((mask & ~valid_arm64_mask) != 0)
         return reply_error(darwin::mach::invalid_argument);
-    const auto target = state.task_port_pids.find(request.destination);
-    if (target == state.task_port_pids.end())
-        return reply_error(darwin::mach::invalid_argument);
-    const auto process = state.processes.find(target->second);
-    if (process == state.processes.end() || process->second.exited)
-        return reply_error(darwin::mach::failure);
+    if (!host) {
+        const auto target = state.task_port_pids.find(request.destination);
+        if (target == state.task_port_pids.end())
+            return reply_error(darwin::mach::invalid_argument);
+        const auto process = state.processes.find(target->second);
+        if (process == state.processes.end() || process->second.exited)
+            return reply_error(darwin::mach::failure);
+    }
 
     const KernelSharedState::TaskExceptionActions defaults { };
     const auto actions = state.exception_port_actions.find(request.destination);
-    const auto groups = group_exception_actions(
-        actions == state.exception_port_actions.end() ? defaults
-                                                      : actions->second,
-        mask);
+    const auto& selected = host ? state.host_exception_actions
+        : actions == state.exception_port_actions.end() ? defaults : actions->second;
+    const auto groups = group_exception_actions(selected, mask);
     std::vector<std::uint32_t> names;
     std::vector<KernelSharedState::MachMessage::PortTransfer> ports;
     for (const auto& group : groups) {

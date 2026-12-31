@@ -871,6 +871,7 @@ struct KernelSharedState {
         std::optional<std::string> peer_guest_path { };
     };
     struct UnixListener {
+        std::weak_ptr<Arm64SocketDescription> datagram_receiver;
         std::uint32_t owner_pid { };
         std::uint32_t owner_fd { };
         std::deque<PendingUnixConnection> pending_endpoints;
@@ -999,6 +1000,8 @@ struct KernelSharedState {
                 audit_session_id, audit_identity_version };
         }
         darwin::memorystatus::ProcessState memory_status { };
+        std::int32_t memory_limit_mb { -1 };
+        std::uint64_t resource_coalition { };
         std::uint32_t dirty_tracking_flags { };
         bool dirty_self { };
         bool dirty_shutdown { };

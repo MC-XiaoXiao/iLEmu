@@ -1676,14 +1676,7 @@ void EmulatorSession::run()
     output.line(std::string { "[display] simulated-brightness=" } +
         (options.simulate_screen_brightness ? "enabled" : "disabled"));
     if (device.keybag.apple_key_store_available) {
-        const auto canonical_rootfs = std::filesystem::canonical(rootfs);
-        const auto device_state = canonical_rootfs.parent_path() /
-                                  ".ilemu-device-state" /
-                                  canonical_rootfs.filename() / "key-store-v1.key";
-        auto key_store = KeyStore::open(device_state);
-        if (!key_store)
-            throw std::runtime_error("cannot open persistent device key store");
-        initial->kernel->set_key_store(std::move(key_store));
+        initial->kernel->set_key_store(open_session_key_store(rootfs));
     }
     if (baseband_capture_stream) {
         auto* stream = &*baseband_capture_stream;
