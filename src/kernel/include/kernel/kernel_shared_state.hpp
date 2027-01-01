@@ -1196,9 +1196,18 @@ struct KernelSharedState {
         bool started { };
     };
     struct Arm64HidConnection {
+        // The subscriber can forward input to another IODataQueue. A port
+        // object and receive sequence identify its wake without holding a
+        // right.
+        struct ForwardedWake {
+            std::uint32_t port;
+            std::uint32_t sequence;
+            bool observed { };
+        };
         std::uint64_t queue { };
         std::uint32_t notification_port { };
         bool started { };
+        std::optional<ForwardedWake> forwarded_wake;
     };
     struct IOKitInterestNotification {
         std::uint32_t owner_pid { };
@@ -2379,6 +2388,8 @@ struct KernelSharedState {
     };
     std::map<std::uint32_t, IOKitConnection> iokit_connections;
     std::map<std::uint32_t, Arm64HidConnection> arm64_hid_connections;
+    // Digitizer origin qualifiers keyed by host contact ID, under mach_mutex.
+    std::map<std::uint32_t, std::uint32_t> arm64_touch_origins;
     std::shared_ptr<Arm64DisplayResources> arm64_display;
     DisplayConsole display_console;
     std::map<std::uint32_t, IOKitInterestNotification>

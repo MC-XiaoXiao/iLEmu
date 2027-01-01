@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "arm64.hpp"
+#include "../../hid_digitizer.hpp"
 #include "../../mach/transport/kernel_reply.hpp"
 #include "../arm64_memory_map.hpp"
 #include "foundation/address_space64.hpp"
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <utility>
 
 namespace ilemu::kernel_iokit::hid {
 namespace {
@@ -121,22 +123,38 @@ namespace {
         return bytes;
     }
 
+    std::uint32_t touch_origin_locked(
+        KernelSharedState& state, const TouchInput& input)
+    {
+        auto& origins = state.arm64_touch_origins;
+        if (input.phase == TouchPhase::Down) {
+            const auto geometry = state.user_interface_geometry;
+            const auto mask = hid_digitizer::origin_mask(input.x, input.y,
+                static_cast<float>(geometry.width),
+                static_cast<float>(geometry.height));
+            if (mask != 0)
+                origins.insert_or_assign(input.contact_id, mask);
+            else
+                origins.erase(input.contact_id);
+            return mask;
+        }
+        const auto found = origins.find(input.contact_id);
+        if (found == origins.end())
+            return 0U;
+        const auto mask = found->second;
+        if (input.phase == TouchPhase::Up || input.phase == TouchPhase::Cancel)
+            origins.erase(found);
+        return mask;
+    }
+
     std::vector<std::byte> digitizer_event(EventLayout layout,
-        const TouchInput& input, DisplayGeometry geometry, std::uint32_t service,
-        std::uint64_t timestamp)
+        const TouchInput& input, DisplayGeometry geometry, std::uint32_t origin,
+        std::uint32_t service, std::uint64_t timestamp)
     {
         const auto digitizer_size = layout.digitizer_size;
         const auto active =
             input.phase == TouchPhase::Down || input.phase == TouchPhase::Move;
-        // Position, range, touch, identity and cancel are IOHID digitizer
-        // change-mask bits shared with the ARM32 firmware event factory.
-        std::uint32_t changes = 4;
-        if (input.phase != TouchPhase::Move)
-            changes |= 1 | 2;
-        if (input.phase == TouchPhase::Down)
-            changes |= 0x20;
-        if (input.phase == TouchPhase::Cancel)
-            changes |= 0x80;
+        const auto changes = hid_digitizer::change_mask(input.phase) | origin;
         const auto x = static_cast<std::uint32_t>(
             65'536.0 * std::clamp(static_cast<double>(input.x) / geometry.width,
                            0.0, 1.0));
@@ -264,6 +282,11 @@ std::uint32_t ensure_arm64_service_locked(
             dictionary({ { "0516B563-B15B-11DA-96EB-0014519758EF",
                 string("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin") } }) },
     };
+    // BackBoard matches integrated digitizers before registering the
+    // system gesture context. The per-report option alone arrives too late.
+    if (!keyboard)
+        properties.emplace("DisplayIntegrated",
+            Property { Property::Kind::Boolean, { std::byte { 1 } } });
     Property pairs;
     pairs.kind = Property::Kind::Array;
     pairs.array_value.push_back(dictionary({
@@ -381,8 +404,51 @@ MethodResult arm64_method_locked(KernelSharedState& state,
     return { iokit_abi::success, { }, { } };
 }
 
-bool enqueue_arm64_input(AddressSpace64& memory, KernelSharedState& state,
-    std::uint32_t pid, const Arm64Input& input, std::uint64_t timestamp)
+void note_arm64_queue_wake_locked(
+    KernelSharedState& state, std::uint32_t sender, std::uint32_t destination)
+{
+    if (state.arm64_touch_origins.empty())
+        return;
+    const auto* port = state.mach_port_objects.find(destination);
+    if (!port || !port->receive_owner || port->receive_owner == sender)
+        return;
+    for (auto& [object, client] : state.arm64_hid_connections) {
+        const auto connection = state.iokit_connections.find(object);
+        if (!client.started || !client.queue || !client.notification_port ||
+            connection == state.iokit_connections.end() ||
+            connection->second.service_port != state.native_touch_hid_service ||
+            connection->second.owner_pid != sender)
+            continue;
+        client.forwarded_wake = { destination, port->sequence_number };
+    }
+}
+
+bool arm64_touch_backlogged_locked(
+    KernelSharedState& state, std::uint32_t contact_id)
+{
+    if (!state.arm64_touch_origins.contains(contact_id))
+        return false;
+    for (auto& [object, client] : state.arm64_hid_connections) {
+        auto& wake = client.forwarded_wake;
+        if (!client.started || !wake)
+            continue;
+        const auto queue = state.mach_queues.find(wake->port);
+        if (queue == state.mach_queues.end() || queue->second.empty() ||
+            state.mach_port_objects.sequence_number(wake->port) !=
+                wake->sequence) {
+            wake.reset();
+            continue;
+        }
+        // A single pending wake is normal. Report pressure only if the
+        // same notification remains unread across consecutive reports.
+        if (std::exchange(wake->observed, true))
+            return true;
+    }
+    return false;
+}
+
+bool enqueue_arm64_input(
+    KernelSharedState& state, const Arm64Input& input, std::uint64_t timestamp)
 {
     std::lock_guard lock { state.mach_mutex };
     const auto layout = event_layout(state.darwin_version);
@@ -393,32 +459,41 @@ bool enqueue_arm64_input(AddressSpace64& memory, KernelSharedState& state,
         (touch && (!state.user_interface_geometry.valid() ||
                       !std::isfinite(touch->x) || !std::isfinite(touch->y))))
         return false;
+    // Advance the physical contact once, even if multiple tasks subscribe
+    // or a full queue drops this sample.
+    const auto origin = touch ? touch_origin_locked(state, *touch) : 0U;
     bool queued = false;
     std::vector<std::byte> bytes;
-    for (const auto& [object, client] : state.arm64_hid_connections) {
+    for (auto& [object, client] : state.arm64_hid_connections) {
+        if (touch && touch->phase == TouchPhase::Down)
+            client.forwarded_wake.reset();
         if (client.queue == 0 || !client.started ||
             client.notification_port == 0)
             continue;
         const auto connection = state.iokit_connections.find(object);
         if (connection == state.iokit_connections.end() ||
-            connection->second.owner_pid != pid ||
             connection->second.service_port != service)
             continue;
+        const auto pid = connection->second.owner_pid;
+        const auto memory = state.arm64_task_address_spaces.find(pid);
+        if (memory == state.arm64_task_address_spaces.end())
+            continue;
         if (bytes.empty()) {
-            bytes = touch
-                        ? digitizer_event(layout, *touch,
-                              state.user_interface_geometry, service, timestamp)
-                        : keyboard_event(layout,
-                              std::get<SystemButtonInput>(input), service, timestamp);
+            if (touch)
+                bytes = digitizer_event(layout, *touch,
+                    state.user_interface_geometry, origin, service, timestamp);
+            else
+                bytes = keyboard_event(layout,
+                    std::get<SystemButtonInput>(input), service, timestamp);
         }
-        queued = enqueue_native_report_locked(memory, state, client.queue,
-                     queue_size, client.notification_port, bytes) ||
-                 queued;
+        if (enqueue_native_report_locked(*memory->second, state, client.queue,
+                queue_size, client.notification_port, bytes)) {
+            // A nonempty IODataQueue coalesces Mach notifications. Its owner
+            // may still need a readiness check without a new port generation.
+            state.note_task_wait_locked(pid);
+            queued = true;
+        }
     }
-    // A nonempty IODataQueue coalesces Mach notifications. Its owner can
-    // still need a readiness check even without a new port generation.
-    if (queued)
-        state.note_task_wait_locked(pid);
     return queued;
 }
 

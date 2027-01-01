@@ -24,5 +24,7 @@ MethodResult arm64_method_locked(KernelSharedState& state,
     std::uint32_t scalar_output_capacity);
 void close_arm64_connection_locked(
     AddressSpace64& memory, KernelSharedState& state, std::uint32_t connection);
+void note_arm64_queue_wake_locked(
+    KernelSharedState& state, std::uint32_t sender, std::uint32_t destination);
 
 } // namespace ilemu::kernel_iokit::hid

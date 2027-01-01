@@ -10,6 +10,8 @@
 #include "foundation/address_space64.hpp"
 #include "foundation/cpu64.hpp"
 #include "foundation/output.hpp"
+#include "iokit/arm64_display.hpp"
+#include "iokit/hid/arm64.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel_mach_ipc.hpp"
 #include "kernel/mach_descriptor_transport.hpp"
@@ -18,7 +20,6 @@
 #include "mach/mach_host_mig_ids.hpp"
 #include "mach/mig_wire_abi.hpp"
 #include "mach/thread_act_mig_ids.hpp"
-#include "iokit/arm64_display.hpp"
 
 #include "mach/host/information.hpp"
 #include "mach/host/calendar_notifications.hpp"
@@ -862,7 +863,18 @@ namespace {
             }
             return 0;
         }
-        state.enqueue_mach_message_locked(message.destination, std::move(message));
+        // IODataQueue sends a nonblocking, header-only wake to a single-slot
+        // port. Only a queued wake can signal pressure on a forwarding client.
+        const bool queue_wake =
+            queue_limit == 1 && size == message_header_size &&
+            (options & option_send_timeout) != 0 && timeout == 0 &&
+            *bits == message_bits(disposition_copy_send) &&
+            read_little_word(message.bytes, header_identifier_offset) == 0;
+        const auto receiver = state.enqueue_mach_message_locked(
+            destination->object, std::move(message));
+        if (!receiver && queue_wake)
+            kernel_iokit::hid::note_arm64_queue_wake_locked(
+                state, process.pid, destination->object);
         return 0;
     }
 

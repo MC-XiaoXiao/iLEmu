@@ -450,6 +450,10 @@ namespace {
         void register_host_io_wake();
         void present_frame();
         void deliver_input(const kernel_iokit::hid::Arm64Input& input);
+        void enqueue_input(const kernel_iokit::hid::Arm64Input& input);
+        void flush_pending_move(std::chrono::steady_clock::time_point now);
+        std::optional<std::chrono::steady_clock::time_point>
+        next_touch_deadline() const;
         void press(SystemButton button);
         std::vector<LiveControlCommand> poll_input(std::chrono::steady_clock::time_point now);
         void control_command(const LiveControlCommand& command);
@@ -480,6 +484,8 @@ namespace {
         std::unique_ptr<LiveFrameWriter> frame_writer_;
         std::unique_ptr<ControlChannel> control_;
         LiveTouchScheduler touch_scheduler_;
+        std::optional<TouchInput> pending_move_;
+        std::chrono::steady_clock::time_point next_move_report_ { };
         LiveButtonScheduler button_scheduler_;
         bool control_quit_ { };
         const std::uint32_t execution_frequency_;
@@ -1268,13 +1274,69 @@ namespace {
 
     void Arm64Session::deliver_input(const kernel_iokit::hid::Arm64Input& input)
     {
-        bool queued = false;
-        const auto timestamp = counter_ticks();
-        for (auto& [pid, process] : processes_) {
-            queued = kernel_iokit::hid::enqueue_arm64_input(
-                         *process->memory, *shared_, pid, input, timestamp) ||
-                     queued;
+        // Host motion can outpace the panel and fill the client's event
+        // queue before it reads the release. Keep the newest position in
+        // each interval, without coalescing across contacts or transitions.
+        if (const auto* touch = std::get_if<TouchInput>(&input);
+            realtime_pacer_ && touch && touch->phase == TouchPhase::Move) {
+            const auto now = std::chrono::steady_clock::now();
+            if (pending_move_ && pending_move_->contact_id != touch->contact_id)
+                flush_pending_move(now);
+            pending_move_ = *touch;
+            if (!pending_move_->host_sample_time)
+                pending_move_->host_sample_time = now;
+            if (now >= next_move_report_)
+                flush_pending_move(now);
+            return;
         }
+        if (pending_move_)
+            flush_pending_move(std::chrono::steady_clock::now());
+        next_move_report_ = { };
+        enqueue_input(input);
+    }
+
+    void Arm64Session::flush_pending_move(
+        std::chrono::steady_clock::time_point now)
+    {
+        const auto move = *pending_move_;
+        pending_move_.reset();
+        const auto sample = realtime_pacer_->device_time_at(now);
+        std::uint64_t next;
+        {
+            std::lock_guard lock { shared_->mach_mutex };
+            next = shared_->next_panel_pulse(sample);
+            // An edge report may go to both the app and a system recognizer.
+            // While their reader is behind, combine one extra panel interval.
+            // Keep reporting motion even if the wake remains unread.
+            if (kernel_iokit::hid::arm64_touch_backlogged_locked(
+                    *shared_, move.contact_id))
+                next += shared_->display_period_ns;
+        }
+        next_move_report_ = realtime_pacer_->host_deadline_for(next);
+        enqueue_input(move);
+    }
+
+    std::optional<std::chrono::steady_clock::time_point>
+    Arm64Session::next_touch_deadline() const
+    {
+        const auto scheduled = touch_scheduler_.next_deadline();
+        if (pending_move_ && (!scheduled || next_move_report_ < *scheduled))
+            return next_move_report_;
+        return scheduled;
+    }
+
+    void Arm64Session::enqueue_input(const kernel_iokit::hid::Arm64Input& input)
+    {
+        auto timestamp = counter_ticks();
+        if (const auto* touch = std::get_if<TouchInput>(&input);
+            realtime_pacer_ && touch && touch->host_sample_time) {
+            // Keep the original velocity when a sample waited for a pulse.
+            timestamp = VirtualClock::scale_ticks(
+                realtime_pacer_->device_time_at(*touch->host_sample_time),
+                nanoseconds_per_second, counter_frequency);
+        }
+        const bool queued =
+            kernel_iokit::hid::enqueue_arm64_input(*shared_, input, timestamp);
         output_.marker(queued
                            ? "[input] queued to ARM64 HID"
                            : "[input] no ARM64 HID queue accepted the event");
@@ -1458,6 +1520,9 @@ namespace {
 
     std::vector<LiveControlCommand> Arm64Session::poll_input(std::chrono::steady_clock::time_point now)
     {
+        if (pending_move_ && now >= next_move_report_)
+            flush_pending_move(now);
+
         bool control_only = false;
         if (realtime_pacer_) {
             const bool busy = scheduler_.runnable_count() != 0 ||
@@ -1527,7 +1592,7 @@ namespace {
         const auto wait_start = probe ? std::chrono::steady_clock::now() : now;
         const bool file_wait = file_sync_.pending();
         if (!guest_deadline && !control_open && !display_presenter_ &&
-            touch_scheduler_.empty() && button_scheduler_.empty() &&
+            !next_touch_deadline() && button_scheduler_.empty() &&
             !graphics_wait && !file_wait &&
             !std::ranges::any_of(processes_, [](const auto& entry) {
                 return entry.second->kernel->has_pending_host_socket_io();
@@ -1541,7 +1606,7 @@ namespace {
             if (waits_.host_count)
                 deadline = std::min(deadline, *next_wait_poll_);
         }
-        if (const auto touch = touch_scheduler_.next_deadline())
+        if (const auto touch = next_touch_deadline())
             deadline = std::min(deadline, *touch);
         if (const auto button = button_scheduler_.next_deadline())
             deadline = std::min(deadline, *button);
@@ -1984,7 +2049,7 @@ namespace {
             limit = std::min(limit, next_fair_check_);
         if (next_broad_probe_ > round_start && waits_.changed(*shared_))
             limit = std::min(limit, next_broad_probe_);
-        if (const auto touch = touch_scheduler_.next_deadline())
+        if (const auto touch = next_touch_deadline())
             limit = std::min(limit, *touch);
         if (const auto button = button_scheduler_.next_deadline())
             limit = std::min(limit, *button);

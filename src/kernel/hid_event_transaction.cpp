@@ -5,6 +5,7 @@
 // Construct and dispatch firmware-owned HID objects on their consumer thread.
 
 #include "hid_event_transaction.hpp"
+#include "hid_digitizer.hpp"
 #include "hid_service_delivery.hpp"
 
 #include "foundation/address_space.hpp"
@@ -28,16 +29,6 @@ namespace {
     // owns the event layout, collection metadata and reference counting.
     struct Arm32DigitizerEventProfile {
         static constexpr std::uint32_t hand = 3U;
-        static constexpr std::uint32_t range_changed = 1U;
-        static constexpr std::uint32_t touch_changed = 2U;
-        static constexpr std::uint32_t position_changed = 4U;
-        static constexpr std::uint32_t identity_changed = 0x20U;
-        static constexpr std::uint32_t cancelled = 0x80U;
-        // Grape digitizer origin qualifiers consumed by native edge
-        // recognizers.
-        static constexpr std::uint32_t edge_tip = 0x800U;
-        static constexpr std::uint32_t corner = 0x1000U;
-        static constexpr float edge_extent = 10.0F;
         // Contacts originate on the built-in display, not an indirect pad.
         static constexpr std::uint32_t display_integrated = 0x80000U;
         // IOHIDEventService marks the parent explicitly. The userland
@@ -119,29 +110,11 @@ namespace {
             digitizer_abi >= DarwinGeneration::Ios7;
         const auto contact_mask = [&](TouchPhase phase,
                                       const std::array<float, 2>& origin) {
-            auto mask = Profile::position_changed;
-            if (lifecycle) {
-                if (phase != TouchPhase::Move)
-                    mask |= Profile::range_changed | Profile::touch_changed;
-                if (phase == TouchPhase::Down)
-                    mask |= Profile::identity_changed;
-                if (phase == TouchPhase::Cancel)
-                    mask |= Profile::cancelled;
-            }
-            // Clients can receive a hand rebuilt from its individual fingers.
-            // Preserve the same origin qualifiers on both levels.
-            if (digitizer_abi >= DarwinGeneration::Ios7) {
-                const bool horizontal_edge =
-                    origin[0] < Profile::edge_extent ||
-                    origin[0] >= width - Profile::edge_extent;
-                const bool vertical_edge =
-                    origin[1] < Profile::edge_extent ||
-                    origin[1] >= height - Profile::edge_extent;
-                if (horizontal_edge && vertical_edge)
-                    mask |= Profile::corner;
-                else if (horizontal_edge || vertical_edge)
-                    mask |= Profile::edge_tip;
-            }
+            auto mask = lifecycle ? hid_digitizer::change_mask(phase)
+                                  : hid_digitizer::position_changed;
+            if (digitizer_abi >= DarwinGeneration::Ios7)
+                mask |= hid_digitizer::origin_mask(
+                    origin[0], origin[1], width, height);
             return mask;
         };
         std::uint32_t mask = 0U;
@@ -169,7 +142,7 @@ namespace {
                 position_y = sum_y / static_cast<float>(active_count);
                 // A cancellation on the hand applies to the whole contact
                 // group. Keep a partial cancellation on its finger event.
-                mask &= ~Profile::cancelled;
+                mask &= ~hid_digitizer::cancelled;
             }
         }
         FactoryFrame frame;
