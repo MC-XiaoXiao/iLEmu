@@ -34,6 +34,10 @@ public:
     [[nodiscard]] std::optional<std::vector<std::byte>> unwrap(
         std::uint32_t key_class, std::span<const std::byte> wrapped) const;
 
+    // The backup identifier key is separate from all keybag wrapping keys.
+    [[nodiscard]] std::optional<std::vector<std::byte>> encrypt_backup_identifier(
+        std::span<const std::byte> input, std::span<const std::byte, 16> iv) const;
+
 private:
     explicit KeyStore(std::span<const std::byte, 32> secret);
     [[nodiscard]] std::optional<std::vector<std::byte>> transform(

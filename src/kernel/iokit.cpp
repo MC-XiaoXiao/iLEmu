@@ -576,6 +576,8 @@ namespace {
             return "mobile-file-integrity";
         case KernelSharedState::IOKitUserClientKind::AppleKeyStore:
             return "apple-key-store";
+        case KernelSharedState::IOKitUserClientKind::AesAccelerator:
+            return "aes-accelerator";
         case KernelSharedState::IOKitUserClientKind::AppleEffaceableStorage:
             return "apple-effaceable-storage";
         case KernelSharedState::IOKitUserClientKind::MultitouchHid:
@@ -1254,6 +1256,12 @@ namespace {
             services.push_back(
                 kernel_iokit::mobile_file_integrity::ensure_service_locked(
                     shared_state));
+        }
+        if (native_64 && shared_state.key_store &&
+            serialized_matching_string(matching, "IOProviderClass") ==
+                kernel_iokit::keybag::aes_service_class) {
+            services.push_back(kernel_iokit::keybag::ensure_aes_service_locked(
+                shared_state, ensure_platform_expert_service_locked(shared_state)));
         }
         if (shared_state.apple_key_store_available &&
             kernel_iokit::keybag::matches_service(matching)) {
@@ -2916,6 +2924,7 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         case Kind::PowerRoot:
         case Kind::Baseband:
         case Kind::NetworkStack:
+        case Kind::AesAccelerator:
             // These client kinds have no method handler on the 32-bit path.
             break;
         case Kind::Display:

@@ -14,6 +14,7 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
+#include <string_view>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -100,6 +101,42 @@ std::optional<std::vector<std::byte>> KeyStore::unwrap(
         wrapped.size() % 8U != 0U)
         return std::nullopt;
     return transform(key_class, wrapped, false);
+}
+
+std::optional<std::vector<std::byte>> KeyStore::encrypt_backup_identifier(
+    std::span<const std::byte> input, std::span<const std::byte, 16> iv) const
+{
+    if (input.empty() || input.size() > 64U * 1024U || input.size() % iv.size() != 0)
+        return std::nullopt;
+
+    // Derive a stable, device-local key in its own domain. The accelerator
+    // returns only ciphertext and never exposes key material to the guest.
+    constexpr std::string_view label = "iLEmu backup identifier v1";
+    Secret key;
+    unsigned key_size = 0;
+    if (!HMAC(EVP_sha256(), secret_.data(), static_cast<int>(secret_.size()),
+            reinterpret_cast<const unsigned char*>(label.data()), label.size(),
+            reinterpret_cast<unsigned char*>(key.bytes.data()), &key_size) ||
+        key_size != key.bytes.size())
+        return std::nullopt;
+    std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> context {
+        EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free
+    };
+    if (!context || EVP_EncryptInit_ex(context.get(), EVP_aes_128_cbc(), nullptr,
+            reinterpret_cast<const unsigned char*>(key.bytes.data()),
+            reinterpret_cast<const unsigned char*>(iv.data())) != 1 ||
+        EVP_CIPHER_CTX_set_padding(context.get(), 0) != 1)
+        return std::nullopt;
+    std::vector<std::byte> result(input.size() + EVP_MAX_BLOCK_LENGTH);
+    auto* output = reinterpret_cast<unsigned char*>(result.data());
+    int size = 0;
+    int tail = 0;
+    if (EVP_EncryptUpdate(context.get(), output, &size,
+            reinterpret_cast<const unsigned char*>(input.data()), static_cast<int>(input.size())) != 1 ||
+        EVP_EncryptFinal_ex(context.get(), output + size, &tail) != 1)
+        return std::nullopt;
+    result.resize(static_cast<std::size_t>(size + tail));
+    return result;
 }
 
 std::optional<std::vector<std::byte>> KeyStore::transform(

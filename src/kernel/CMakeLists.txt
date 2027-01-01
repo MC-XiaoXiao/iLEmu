@@ -503,6 +503,7 @@ target_link_libraries(ilemu_kernel_iokit_jpeg PRIVATE
     iLEmu::media)
 
 add_library(ilemu_kernel_iokit_keybag STATIC
+    iokit/keybag/arm64_accelerator.cpp
     iokit/keybag/service.cpp)
 add_library(iLEmu::kernel_iokit_keybag ALIAS
     ilemu_kernel_iokit_keybag)

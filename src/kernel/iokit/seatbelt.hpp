@@ -31,6 +31,9 @@ namespace ilemu::kernel_iokit::seatbelt {
     case Client::PowerRoot:
         client_class = "RootDomainUserClient";
         break;
+    case Client::AesAccelerator:
+        client_class = "IOAESAcceleratorUserClient";
+        break;
     case Client::AppleKeyStore:
         client_class = keybag::user_client_class;
         break;

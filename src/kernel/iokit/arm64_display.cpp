@@ -553,6 +553,7 @@ namespace {
                kind == UserClient::PowerRoot ||
                kind == UserClient::NetworkStack ||
                kind == UserClient::AppleKeyStore ||
+               kind == UserClient::AesAccelerator ||
                (kind == UserClient::CoreSurface && state.arm64_display) ||
                (kind == UserClient::GraphicsAccelerator &&
                    state.graphics_accelerator ==
@@ -821,7 +822,9 @@ namespace {
             port_reply(state, request, id, 0, iokit_abi::bad_argument);
             return;
         }
-        if (!seatbelt::can_open_locked(state, process.pid, kind)) {
+        if (!seatbelt::can_open_locked(state, process.pid, kind) ||
+            (kind == UserClient::AesAccelerator &&
+                !keybag::can_use_backup_key_locked(state, process.pid))) {
             port_reply(state, request, id, 0, iokit_abi::not_permitted);
             return;
         }
@@ -865,7 +868,7 @@ namespace {
                            ? baseband::arm64_connection_type
                        : kind == UserClient::NetworkStack
                            ? iokit_abi::network_stack_service_type
-                       : kind == UserClient::AppleKeyStore
+                       : kind == UserClient::AppleKeyStore || kind == UserClient::AesAccelerator
                            ? keybag::arm64_connection_type
                            : iokit_abi::core_surface_root_service_type)) {
             port_reply(state, request, id, 0, iokit_abi::bad_argument);
@@ -1036,7 +1039,7 @@ namespace {
             status_reply(state, message, id, iokit_abi::ipc_error);
             return;
         }
-        if (kind == UserClient::AppleKeyStore &&
+        if ((kind == UserClient::AppleKeyStore || kind == UserClient::AesAccelerator) &&
             (input.address != 0 || input.size != 0 ||
                 output.address != 0 || output.size != 0)) {
             status_reply(state, message, id, iokit_abi::bad_argument);
@@ -1113,6 +1116,11 @@ namespace {
             result = display::MethodResult { control.return_code,
                 std::move(control.scalar_output),
                 std::move(control.inband_output) };
+        } else if (kind == UserClient::AesAccelerator) {
+            auto method = keybag::dispatch_arm64_aes_method_locked(memory, state, process.pid,
+                request->selector, scalars, request->inband_input,
+                request->scalar_output_capacity, output_capacity);
+            result = display::MethodResult { method.return_code, {}, std::move(method.inband_output) };
         } else if (kind == UserClient::AppleKeyStore) {
             auto method = keybag::dispatch_connect_method_locked(state, process,
                 message.destination, request->selector, scalars, request->inband_input,
@@ -1454,7 +1462,7 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     }
     if (id == static_cast<std::uint32_t>(Routine::ServiceClose)) {
         if (kind == UserClient::Baseband || kind == UserClient::NetworkStack ||
-            kind == UserClient::AppleKeyStore) {
+            kind == UserClient::AppleKeyStore || kind == UserClient::AesAccelerator) {
             if (request.bytes.size() != message_header_size ||
                 is_complex(request)) {
                 status_reply(state, request, id, darwin::mig::bad_arguments);

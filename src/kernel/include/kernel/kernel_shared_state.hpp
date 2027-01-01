@@ -1093,6 +1093,7 @@ struct KernelSharedState {
         PowerRoot,
         Baseband,
         NetworkStack,
+        AesAccelerator,
     };
     struct IOKitService {
         std::string class_name;
@@ -2458,6 +2459,7 @@ struct KernelSharedState {
     std::map<std::uint64_t, std::uint64_t> camera_sensor_variables;
     std::uint32_t mobile_file_integrity_service { };
     std::uint32_t apple_key_store_service { };
+    std::uint32_t aes_accelerator_service { };
     std::uint32_t effaceable_storage_service { };
     std::uint32_t keybag_device_tree_defaults_service { };
     std::uint32_t keybag_device_tree_options_service { };
