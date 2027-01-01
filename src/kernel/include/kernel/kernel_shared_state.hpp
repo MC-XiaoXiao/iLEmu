@@ -2548,6 +2548,8 @@ struct KernelSharedState {
             kevent_notifications->note_process_change();
     }
     std::shared_ptr<KeventNotifications> kevent_notifications;
+    // Indexed by open access mode and protected by filesystem_mutex.
+    std::array<std::weak_ptr<const int>, 3> null_device_descriptors;
     std::shared_ptr<bsd::AdvisoryFileLockRegistry> advisory_file_locks {
         std::make_shared<bsd::AdvisoryFileLockRegistry>()
     };

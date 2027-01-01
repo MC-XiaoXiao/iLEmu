@@ -28,6 +28,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/types.h>
@@ -3105,11 +3106,7 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
             if (!mapping->object_identity) {
                 mapping->object_identity = mapping->io_state;
                 owner = mapping->object_identity;
-            }
-            if (++file_object_insertions_since_prune_ >= 64U) {
-                std::erase_if(file_objects_,
-                    [](const auto& entry) { return entry.second.expired(); });
-                file_object_insertions_since_prune_ = 0;
+                maintain_file_objects_locked();
             }
         }
         return mapping;
@@ -3312,11 +3309,35 @@ std::shared_ptr<const GuestFileIoState> FilePageCache::retain_file_object(int de
     if (identity->file_descriptor < 0)
         return {};
     owner = identity;
-    if (++file_object_insertions_since_prune_ >= 64U) {
-        std::erase_if(file_objects_, [](const auto& entry) { return entry.second.expired(); });
-        file_object_insertions_since_prune_ = 0;
-    }
+    maintain_file_objects_locked();
     return identity;
+}
+
+void FilePageCache::maintain_file_objects_locked()
+{
+    if (++file_object_insertions_since_prune_ < 64U)
+        return;
+    file_object_insertions_since_prune_ = 0;
+
+    // A scan of many small files can leave one pager descriptor per file
+    // in the page LRU after munmap. When vnodes occupy a quarter of the host
+    // descriptor budget, drop private pages held only by the cache. Leave
+    // live mappings, shared writeback and descriptor-free snapshots alone.
+    struct rlimit limit {};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) == 0 &&
+        file_objects_.size() > limit.rlim_cur / 4) {
+        for (auto id = lru_.first; id != no_page;) {
+            const auto& entry = pages_[id];
+            const auto next = entry.newer;
+            if (!entry.key.immutable_snapshot && !entry.key.shared_vnode &&
+                entry.page.use_count() == 1) {
+                unlink_page_locked(lru_, id);
+                erase_indexed_page_locked(id);
+            }
+            id = next;
+        }
+    }
+    std::erase_if(file_objects_, [](const auto& entry) { return entry.second.expired(); });
 }
 
 void FilePageCache::reflect_truncate(const GuestFileGeneration& generation)

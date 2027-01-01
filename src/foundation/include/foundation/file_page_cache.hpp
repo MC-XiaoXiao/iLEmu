@@ -1006,6 +1006,7 @@ private:
     [[nodiscard]] std::shared_ptr<GuestPageBacking> find_page_locked(
         const Key& key);
     void prune_mutable_pages_locked();
+    void maintain_file_objects_locked();
 
     mutable std::shared_mutex mutex_;
     FilePageCacheLimits limits_;

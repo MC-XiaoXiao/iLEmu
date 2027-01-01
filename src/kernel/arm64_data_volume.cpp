@@ -186,6 +186,11 @@ namespace {
         [[nodiscard]] int get() const { return fd_; }
         [[nodiscard]] explicit operator bool() const { return fd_ >= 0; }
         [[nodiscard]] int release() { return std::exchange(fd_, -1); }
+        [[nodiscard]] std::shared_ptr<const int> share() &&
+        {
+            auto owner = std::make_shared<Descriptor>(std::move(*this));
+            return { owner, &owner->fd_ };
+        }
         void reset(int fd)
         {
             if (fd_ >= 0) {
@@ -429,7 +434,7 @@ std::uint32_t Arm64DarwinKernel::check_seatbelt_fd_locked(const SeatbeltLabel& l
         (file.path == "/dev/urandom" &&
             (file.guest_path == "/dev/random" || file.guest_path == "/dev/urandom"))) {
         return check_seatbelt_vnode(label, operation,
-            rootfs_ / std::filesystem::path(file.guest_path).relative_path(), 0666U);
+            rootfs_ / std::filesystem::path(file.guest_path).relative_path(), S_IFCHR | 0666U);
     }
 
     // The saved pathname may name a different vnode after rename or unlink.
@@ -1055,6 +1060,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     };
     auto where = host;
     Descriptor descriptor;
+    std::shared_ptr<const int> device_descriptor;
     bool filesystem_vnode = false;
     const bool packet_filter = pf::minor_for_path(guest.native()).has_value();
     if (guest == bsd::fsevents_device_path || packet_filter) {
@@ -1110,11 +1116,25 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
             return ReturnValue::failure(error::file_exists);
         if (virtual_random && writes)
             return ReturnValue::failure(error::permission_denied);
-        if (const auto status = check_open(0666U))
+        if (const auto status = check_open(S_IFCHR | 0666U))
             return ReturnValue::failure(status);
         where = virtual_null ? "/dev/null" : "/dev/urandom";
-        descriptor.reset(
-            ::open(where.c_str(), host_flags & ~(O_CREAT | O_EXCL | O_TRUNC)));
+        const auto device_flags = host_flags & ~(O_CREAT | O_EXCL | O_TRUNC);
+        // launchd typically redirects three streams per job to /dev/null.
+        // Share only the stateless host handle, never the guest fileglob.
+        if (virtual_null && !(device_flags & (O_DIRECTORY | O_APPEND | O_SYNC | O_DSYNC))) {
+            auto& cached = shared_state_->null_device_descriptors.at(access);
+            device_descriptor = cached.lock();
+            if (!device_descriptor) {
+                descriptor.reset(::open(where.c_str(), device_flags));
+                if (!descriptor)
+                    return ReturnValue::failure(file_error());
+                device_descriptor = std::move(descriptor).share();
+                cached = device_descriptor;
+            }
+        } else {
+            descriptor.reset(::open(where.c_str(), device_flags));
+        }
     } else {
         filesystem_vnode = true;
         const bool writable = writable_guest_path(host);
@@ -1211,7 +1231,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
                 host, true, descriptor.get());
         }
     }
-    if (!descriptor)
+    if (!descriptor && !device_descriptor)
         return ReturnValue::failure(file_error());
 
     // Resolve the vnode identity once while the descriptor and pathname agree.
@@ -1226,6 +1246,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     auto description =
         shared_state_->advisory_file_locks->open(vnode, descriptor.get());
     static_cast<void>(descriptor.release());
+    description->device_descriptor = std::move(device_descriptor);
     OpenFile opened { description, std::move(where),
         guest.generic_string(),
         OpenFileStatusFlags { guest_flags & ~darwin::fcntl_command::single_writer_status },
@@ -1727,7 +1748,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(int fd,
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
     const auto result = file != files_.end()
         ? check_seatbelt_fd_locked(label, "file-write-data", file->second)
-        : check_seatbelt_vnode(label, "file-write-data", rootfs_ / "dev/console", 0666U);
+        : check_seatbelt_vnode(label, "file-write-data", rootfs_ / "dev/console", S_IFCHR | 0666U);
     if (result != 0)
         return ReturnValue::failure(result);
     if (guest_console) {

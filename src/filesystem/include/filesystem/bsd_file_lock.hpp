@@ -89,7 +89,10 @@ public:
     {
         return permanent_file_id_;
     }
-    [[nodiscard]] int host_descriptor() const { return host_descriptor_; }
+    [[nodiscard]] int host_descriptor() const
+    {
+        return device_descriptor ? *device_descriptor : host_descriptor_;
+    }
     [[nodiscard]] bool is_regular_file() const { return regular_file_; }
     [[nodiscard]] const std::shared_ptr<FseventWatch>& fsevent_watch() const
     {
@@ -99,6 +102,9 @@ public:
     {
         fsevent_watch_ = std::move(watch);
     }
+    // A stateless device can share a host handle without sharing guest
+    // open descriptions, lock owners or status flags.
+    std::shared_ptr<const int> device_descriptor;
     // Directory-backed HFS devices share their seek position across dup and fork.
     // ARM64 readers and seekers serialize it with the filesystem mutex.
     std::optional<std::uint64_t> hfs_device_offset;
