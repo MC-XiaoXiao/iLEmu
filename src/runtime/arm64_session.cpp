@@ -55,6 +55,7 @@
 #include "sensor_control.hpp"
 #include "session_device_state.hpp"
 #include "storage/lockdown_hle64.hpp"
+#include "telephony/core_telephony_hle64.hpp"
 
 #include <algorithm>
 #include <array>
@@ -469,6 +470,7 @@ namespace {
         std::optional<LockdownPublicFunctions64> public_functions_;
         MemoryRoutineFunctions64 memory_functions_ {};
         std::optional<CoreBluetoothTransport64> bluetooth_transport_;
+        std::shared_ptr<const CoreTelephonyFunctions64> telephony_functions_;
         bool public_functions_probed_ { };
         std::optional<Arm64MetalBridge::Functions> metal_functions_;
         std::optional<Arm64GlesBridge::Functions> gles_functions_;
@@ -725,6 +727,9 @@ namespace {
                 memory_functions_ = resolve_memory_routines64(*cache);
                 bluetooth_transport_ =
                     resolve_core_bluetooth64(*cache, shared_->darwin_version);
+                if (device_.baseband.device_available &&
+                    device_.baseband.transport == BasebandTransport::Offline)
+                    telephony_functions_ = resolve_core_telephony64(*cache);
                 // Preserve mode leaves all Lockdown queries in firmware.
                 if (public_model_)
                     public_functions_ = resolve_lockdown_public_functions64(*cache);
@@ -737,6 +742,8 @@ namespace {
         if (bluetooth_transport_)
             register_bluetooth_manager_hle64(
                 *registry, *bluetooth_transport_, slide);
+        if (telephony_functions_)
+            register_core_telephony_hle64(*registry, *telephony_functions_, slide);
         if (public_functions_)
             register_lockdown_hle64(*registry, public_model_, *public_functions_,
                 slide,
@@ -2720,6 +2727,8 @@ void run_arm64_session(const BootOptions& options,
     const DarwinConfiguration& configuration, SessionHost& host, Output& output)
 {
     auto device = arm64_session_device(options.device, options.cores);
+    if (options.baseband_input)
+        device.baseband.transport = BasebandTransport::Virtual;
     if (options.display_geometry) {
         const auto previous = device.screen.panel;
         device.screen.panel = *options.display_geometry;

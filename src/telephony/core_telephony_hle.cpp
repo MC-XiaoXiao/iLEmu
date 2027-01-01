@@ -7,6 +7,8 @@
 
 #include "telephony/core_telephony_hle.hpp"
 
+#include "offline_radio.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -29,6 +31,8 @@
 namespace ilemu {
 namespace {
 
+    using offline_radio::equipment_info_unavailable_error;
+
     constexpr std::string_view core_telephony_image {
         "/CoreTelephony.framework/CoreTelephony"
     };
@@ -41,9 +45,6 @@ namespace {
     constexpr std::array<std::string_view, 3> application_image_directories {
         "Applications/", "var/mobile/Applications/",
         "private/var/mobile/Applications/"
-    };
-    constexpr std::string_view offline_sim_status_export {
-        "_kCTSIMSupportSIMStatusReady"
     };
     constexpr std::string_view create_call_from_info {
         "__CTCallCreateFromCallInfo"
@@ -88,10 +89,10 @@ namespace {
     // data and function dependencies separate so shared-cache mappings publish
     // __DATA exports without treating their bytes as executable code.
     constexpr std::array<std::string_view, 6> core_telephony_data_exports {
-        "_kCTRegistrationStatusNotRegistered",
-        "_kCTRegistrationNetworkSelectionModeDisabled",
-        "_kCTRegistrationRadioAccessTechnologyUnknown",
-        offline_sim_status_export,
+        offline_radio::not_registered,
+        offline_radio::selection_disabled,
+        offline_radio::technology_unknown,
+        offline_radio::sim_ready,
         call_status_change_notification,
         call_dictionary_key,
     };
@@ -106,10 +107,6 @@ namespace {
     constexpr std::uint32_t dialing_call_state { 2U };
     constexpr std::uint32_t disconnected_call_state { 4U };
     constexpr std::size_t maximum_dialed_number_bytes { 256U };
-    // The offline transport has no modem to become ready. Report ENODEV in
-    // CoreTelephony's POSIX error domain so firmware can use its native
-    // no-equipment fallback instead of repeatedly sleeping on EAGAIN.
-    constexpr std::uint32_t equipment_info_unavailable_error { 19U };
 
     // SpringBoard's private registration enum predates the public CoreTelephony
     // status objects. On the offline path, value 3 selects the firmware's
@@ -134,18 +131,6 @@ namespace {
         "_CTRegistrationCopyOperatorName",
         "_CTRegistrationCopyServiceProviderName",
         "_CTSettingCopyMyPhoneNumber",
-    };
-
-    // These server queries normally write a retained CFString through
-    // argument 2. The offline profile has no CommCenter-backed values, so
-    // terminate the queries at this HLE boundary.
-    constexpr std::array<std::string_view, 6> offline_server_string_queries {
-        "__CTServerConnectionCopyFirmwareVersion",
-        "__CTServerConnectionCopySIMIdentity",
-        "__CTServerConnectionCopyMobileIdentity",
-        "__CTServerConnectionGetMobileSubscriberCountryCode",
-        "__CTServerConnectionCopyOperatorName",
-        "__CTServerConnectionCopyProviderName",
     };
 
     bool is_offline_ui_client(const UserlandHleCall& call)
@@ -860,13 +845,13 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
     registry.register_function(std::string { core_telephony_image },
         "_CTRegistrationGetStatus", [force_offline](UserlandHleCall& call) {
             return_firmware_object(
-                call, "_kCTRegistrationStatusNotRegistered", force_offline);
+                call, offline_radio::not_registered, force_offline);
         });
     registry.register_function(std::string { core_telephony_image },
         "_CTRegistrationGetNetworkSelectionMode",
         [force_offline](UserlandHleCall& call) {
-            return_firmware_object(call,
-                "_kCTRegistrationNetworkSelectionModeDisabled", force_offline);
+            return_firmware_object(
+                call, offline_radio::selection_disabled, force_offline);
         });
     registry.register_function(std::string { core_telephony_image },
         "_CTRegistrationNetworkNeedReselect",
@@ -886,7 +871,7 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
             // simulator's logical SIM-ready capability instead; explicit
             // replay/virtual transports continue through their native path.
             if (offline_transport) {
-                return_firmware_object(call, offline_sim_status_export, true);
+                return_firmware_object(call, offline_radio::sim_ready, true);
                 return;
             }
             call.resume_original();
@@ -896,7 +881,7 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
             std::string { symbol },
             [](UserlandHleCall& call) { call.set_return(0); });
     }
-    for (const auto symbol : offline_server_string_queries) {
+    for (const auto symbol : offline_radio::empty_strings) {
         registry.register_function(std::string { core_telephony_image },
             std::string { symbol }, [offline_transport](UserlandHleCall& call) {
                 return_server_value(call, 0, offline_transport);
@@ -912,8 +897,7 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
             // An unregistered offline radio has no selected access technology.
             // Use the firmware's own constant, also for daemon audio clients.
             return_server_value(call,
-                exported_object(
-                    call, "_kCTRegistrationRadioAccessTechnologyUnknown"),
+                exported_object(call, offline_radio::technology_unknown),
                 true);
         });
     registry.register_function(std::string { core_telephony_image },
@@ -1028,7 +1012,7 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
         server_query("__CTServerConnectionGetRegistrationStatus", 2U,
             [](UserlandHleCall& call, const auto& args) {
                 return call.write32(args[2],
-                    exported_object(call, "_kCTRegistrationStatusNotRegistered"));
+                    exported_object(call, offline_radio::not_registered));
             });
         for (const auto symbol : {
                  "__CTServerConnectionCopyCellBroadcastAlertTypes",
@@ -1183,15 +1167,7 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
     // These queries require carrier/modem/SIM data. The offline transport
     // cannot provide it, including to system services starting before
     // CommCenter. Let each native client handle the missing hardware result.
-    for (const auto symbol : {
-             "__CTServerConnectionCopyMobileEquipmentInfo",
-             "__CTServerConnectionCopyMobileSubscriberIdentity",
-             "__CTServerConnectionCopyBootloaderVersion",
-             "__CTServerConnectionCopyAudioVocoderInfo",
-             "__CTServerConnectionGetCarrierEntitlements",
-             "__CTServerConnectionCopyGid1",
-             "__CTServerConnectionCopyGid2",
-         }) {
+    for (const auto symbol : offline_radio::unavailable_objects) {
         registry.register_function(std::string { core_telephony_image }, symbol,
             [offline_transport](UserlandHleCall& call) {
                 if (!offline_transport) {
@@ -1209,7 +1185,7 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
         [offline_transport](UserlandHleCall& call) {
             if (offline_transport) {
                 return_server_value(call,
-                    exported_object(call, offline_sim_status_export), true);
+                    exported_object(call, offline_radio::sim_ready), true);
                 return;
             }
             call.resume_original();
