@@ -193,16 +193,27 @@ struct Arm64DarwinKernel::Kqueue {
     bool may_have_timers {};
     bool may_watch_queues {};
     bool may_watch_descriptors {};
+    bool may_watch_specific_descriptors {};
     std::vector<Registration> registrations;
     struct Key {
         std::uint64_t ident;
         std::int16_t filter;
+        std::optional<std::uint64_t> user_data {};
         bool operator==(const Key&) const = default;
     };
+    Key key(const auto& event) const
+    {
+        // Only kevent_qos interprets EV_UDATA_SPECIFIC here. The same
+        // flag bit has a different meaning on the legacy interface.
+        if (wire_format == darwin::kqueue::WireFormat::QualityOfService &&
+            (event.flags & darwin::kqueue::event_udata_specific))
+            return { event.ident, event.filter, event.user_data };
+        return { event.ident, event.filter };
+    }
     struct Hash {
         std::size_t operator()(Key key) const noexcept
         {
-            return std::hash<std::uint64_t> {}(key.ident ^
+            return std::hash<std::uint64_t> {}(key.ident ^ std::rotl(key.user_data.value_or(0), 17) ^
                 (std::uint64_t { static_cast<std::uint16_t>(key.filter) } << 48));
         }
     };
@@ -219,7 +230,7 @@ struct Arm64DarwinKernel::Kqueue {
         if (indices.empty())
             start = 0;
         for (auto i = start; i < registrations.size(); ++i)
-            indices[{ registrations[i].ident, registrations[i].filter }] = i;
+            indices[key(registrations[i])] = i;
     } catch (const std::bad_alloc&) {
         // The registration change has already committed. Fall back to linear search.
         indices.clear();
@@ -228,7 +239,7 @@ struct Arm64DarwinKernel::Kqueue {
     auto erase_registration(std::vector<Registration>::iterator note)
     {
         negative.drop_index();
-        const Key removed { note->ident, note->filter };
+        const auto removed = key(*note);
         const auto next = registrations.erase(note);
         if (registrations.size() <= 16) {
             indices.clear();
@@ -237,13 +248,13 @@ struct Arm64DarwinKernel::Kqueue {
             // Every remaining key already has a slot. Update only shifted
             // registrations, without allocating even on the one-shot path.
             for (auto it = next; it != registrations.end(); ++it)
-                indices.at({ it->ident, it->filter }) =
+                indices.at(key(*it)) =
                     static_cast<std::size_t>(it - registrations.begin());
         }
         return next;
     }
 
-    // A hint only. Erasure can shift indices, so verify both keys on every hit.
+    // A hint only. Erasure can shift indices, so verify the key on every hit.
     std::size_t last_change {};
     std::optional<darwin::kqueue::WireFormat> wire_format;
     std::uint32_t level { };
@@ -389,6 +400,7 @@ struct Arm64DarwinKernel::KqueueScan {
 namespace {
 
     using namespace darwin::kqueue;
+    constexpr std::uint16_t event_dispatch2 = event_dispatch | event_udata_specific;
     namespace error = darwin::error;
     namespace mach_message = darwin::mach_message;
     constexpr std::uint32_t receive_large_identity = 0x0000'0008U;
@@ -591,16 +603,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
     const auto apply_change = [&](const KeventValue& event) -> std::uint32_t {
         const auto flags = event.flags;
         const auto ident = static_cast<std::uint32_t>(event.ident);
-        const auto matches = [&](const auto& current) {
-            return current.ident == event.ident && current.filter == event.filter;
-        };
+        const auto key = kqueue.key(event);
+        const auto matches = [&](const auto& current) { return kqueue.key(current) == key; };
         auto note = kqueue.last_change < notes.size() && matches(notes[kqueue.last_change])
             ? notes.begin() + static_cast<std::ptrdiff_t>(kqueue.last_change)
             : notes.end();
         if (note == notes.end()) {
             if (kqueue.indices.empty()) {
                 note = std::ranges::find_if(notes, matches);
-            } else if (const auto it = kqueue.indices.find({ event.ident, event.filter });
+            } else if (const auto it = kqueue.indices.find(key);
                        it != kqueue.indices.end()) {
                 note = notes.begin() + static_cast<std::ptrdiff_t>(it->second);
             }
@@ -608,7 +619,26 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
         if ((flags & event_delete) != 0) {
             if (note == notes.end())
                 return error::no_entry;
+            // An EV_DISPATCH2 delivery can still be in userspace when a
+            // different thread cancels the source. Keep its cookie alive
+            // until the consumer acknowledges the delivery with EV_ENABLE.
+            if (key.user_data && (note->flags & event_dispatch) && !note->enabled &&
+                !(flags & event_enable)) {
+                note->deferred_delete = true;
+                return error::operation_in_progress;
+            }
             kqueue.erase_registration(note);
+            return 0;
+        }
+        if (note != notes.end() && note->deferred_delete) {
+            // Acknowledge the old delivery without touching the filter.
+            if (flags & event_disable)
+                note->enabled = false;
+            else if (flags & event_enable) {
+                note->enabled = true;
+                if (incremental)
+                    incremental->include(static_cast<std::size_t>(note - notes.begin()));
+            }
             return 0;
         }
         // Darwin 13 touches an existing user or port-set knote even on
@@ -648,6 +678,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             case filter_write:
             case filter_vnode: {
                 kqueue.may_watch_descriptors = true;
+                kqueue.may_watch_specific_descriptors |= key.user_data.has_value();
                 if (event.ident > std::numeric_limits<int>::max())
                     return error::bad_file_descriptor;
                 const auto watched_fd = static_cast<int>(ident);
@@ -1000,10 +1031,42 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             return next_change();
         return reuse ? next_dynamic() : std::next(note);
     };
+    const auto abandon = [&] {
+        negative.valid = false;
+        reuse = false;
+        observe = false;
+        changed_count = 0;
+    };
+    const auto activate = [&](auto& note, Kqueue::Activation activity) {
+        if (note.activation != activity) {
+            note.activation = activity;
+            ++queue.activation_generation;
+        }
+    };
     std::uint32_t count = 0;
     auto note = changed_count ? next_change()
                               : reuse ? next_dynamic() : queue.registrations.begin();
     while (note != queue.registrations.end() && count < capacity) {
+        if (note->enabled && note->deferred_delete) {
+            // Final delivery is synthetic. Do not poll or consume another
+            // message from the underlying source, even for Mach filters.
+            constexpr std::uint16_t flags = event_delete | event_dispatch2 | event_one_shot;
+            invalidate_waits();
+            abandon();
+            activate(*note, { 0, 0, 0, flags });
+            if (peek) {
+                ++count;
+                ++note;
+                continue;
+            }
+            const KeventValue deletion { note->ident, note->filter, flags,
+                0, 0, note->user_data, {}, note->qos };
+            if (!wire.write(memory_, address + count * wire.size(), deletion))
+                return ReturnValue::failure(error::bad_address);
+            ++count;
+            note = queue.erase_registration(note);
+            continue;
+        }
         // An idle user note has no external dependency. Trigger delivery
         // already cleared its activation, and only a change can rearm it.
         if (!note->enabled || (timers_clean && note->filter == filter_timer) ||
@@ -1050,6 +1113,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         // header, user cookie and extension until an actual copyout.
         auto flags = static_cast<std::uint16_t>(
             note->flags & (event_one_shot | event_clear | event_dispatch));
+        if (queue.wire_format == WireFormat::QualityOfService)
+            flags |= note->flags & event_udata_specific;
         std::uint32_t filter_flags = 0;
         std::int64_t data = 0;
         const KernelSharedState::ProcessKeventState* process_event = nullptr;
@@ -1327,20 +1392,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         const bool local = !peek && !(flags & event_one_shot) &&
             ((flags & event_dispatch) ||
                 (clear && (note->filter == filter_user || note->filter == filter_timer)));
-        const auto abandon = [&] {
-            negative.valid = false;
-            reuse = false;
-            observe = false;
-            changed_count = 0;
-        };
         if (!local)
             abandon();
-        const Kqueue::Activation activity { source_generation,
-            note->watched_queue ? 0 : data, filter_flags, flags };
-        if (note->activation != activity) {
-            note->activation = activity;
-            ++queue.activation_generation;
-        }
+        activate(*note, { source_generation, note->watched_queue ? 0 : data, filter_flags, flags });
         if (peek) {
             ++count;
             ++note;
@@ -1393,8 +1447,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         }
         ++count;
         if ((event.flags & event_one_shot) != 0) {
-            note = queue.erase_registration(note);
-            continue;
+            if ((event.flags & event_dispatch2) != event_dispatch2) {
+                note = queue.erase_registration(note);
+                continue;
+            }
+            note->deferred_delete = true;
         }
         if ((event.flags & event_dispatch) != 0) {
             note->enabled = false;
@@ -1798,7 +1855,7 @@ void Arm64DarwinKernel::forget_kevent_descriptor(int fd)
         if (!queue->may_watch_descriptors)
             continue;
         const auto ident = static_cast<std::uint64_t>(fd);
-        if (!queue->indices.empty() &&
+        if (!queue->may_watch_specific_descriptors && !queue->indices.empty() &&
             !queue->indices.contains({ ident, filter_read }) &&
             !queue->indices.contains({ ident, filter_write }) &&
             !queue->indices.contains({ ident, filter_vnode }))
