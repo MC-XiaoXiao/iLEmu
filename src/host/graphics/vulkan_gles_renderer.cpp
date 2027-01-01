@@ -5,6 +5,7 @@
 // Render guest GLES state and shared surfaces through Vulkan.
 
 #include "vulkan_program_transfer.hpp"
+#include "../../kernel/graphics/mobile_framebuffer_composition.hpp"
 #include "graphics/frame_work_counters.hpp"
 #include "vulkan_gles_renderer.hpp"
 #include "vulkan_fetch_batch.hpp"
@@ -36,6 +37,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <initializer_list>
 #include <iterator>
@@ -49,6 +51,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -68,6 +71,7 @@ namespace {
     // Keep a full multi-pass compositor frame in one slot. Ordered quads
     // still need a unique, nonzero eight-bit stencil reference per draw.
     constexpr std::size_t maximum_batch_draws = 192;
+    constexpr unsigned small_batch_recycle_threshold = 32;
     constexpr auto sets_per_slot = maximum_batch_draws + 1; // immutable white set
     constexpr std::size_t guest_slot_count = 6;
     constexpr std::size_t present_slot_count = 2;
@@ -96,6 +100,31 @@ namespace {
         std::numeric_limits<std::uint64_t>::max()
     };
     constexpr float host_quad_edge_tolerance = 0.01F;
+
+    VkClearValue argb_clear_value(std::uint32_t argb)
+    {
+        const auto component = [argb](unsigned shift) {
+            return static_cast<float>((argb >> shift) & 255U) / 255.0F;
+        };
+        VkClearValue value {};
+        value.color = { { component(16), component(8), component(0), component(24) } };
+        return value;
+    }
+
+    bool can_discard_contents(const HostSurface& destination)
+    {
+        const auto reader = destination.reader();
+        if (reader && !reader->ready())
+            return false;
+        const auto through = gles_executing_work_sequence();
+        if (destination.descriptor().kind != PerfSurfaceKind::Scanout || !through)
+            return destination.work_succeeded(through);
+        // begin_write checked the prior scanout writer. The current
+        // composition owns the pending ticket for this overwrite.
+        const auto writer = destination.writer();
+        return !writer || writer->sequence() > through || writer->succeeded() ||
+            (writer->sequence() == through && !writer->ready());
+    }
 
     VkImageAspectFlags stencil_aspect(VkFormat format)
     {
@@ -486,22 +515,109 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
     }
 
 #if defined(__ANDROID__)
-    // The pool, command slots and EGL wrappers share one control block.
-    // Only a retired, exclusively pooled allocation can be written again.
+    // The pool and EGL leases share the outer control block. Vulkan slots
+    // pin the inner storage through their submission fences. An exclusive
+    // lease can return to EGL before slot retirement only with a fresh GPU
+    // wait covering the release. Generic recycling requires both to retire.
     struct AndroidAllocation {
         AndroidAllocation(VkPhysicalDevice physical, VkDevice device,
             std::uint32_t width, std::uint32_t height)
-            : image { physical, device, width, height } {}
+            : image { std::make_shared<VulkanProgramTargetAllocation>(physical, device, width, height) } {}
 
-        VulkanProgramTargetAllocation image;
+        std::shared_ptr<VulkanProgramTargetAllocation> image;
         std::weak_ptr<HostSurface> published;
-        std::uint64_t incarnation {}, revision {}, cpu {}, gpu {};
+        std::optional<std::uint32_t> final_clear;
+        std::uint64_t incarnation {}, revision {}, cpu {}, gpu {}, release_serial {};
         bool inverted {};
     };
+    // Each acquisition owns one ready fd. Only writable acquisitions have
+    // a publication callback, and a sample has no path to become a writer.
+    class AndroidImage final : public AndroidProgramTarget, public GlesProgramImageState {
+    public:
+        using Publish = std::function<bool(const std::shared_ptr<HostSurface>&,
+            const std::shared_ptr<AndroidAllocation>&, int, int)>;
+        AndroidImage(std::shared_ptr<GlesRenderer> owner, std::shared_ptr<HostSurface> surface,
+            std::shared_ptr<AndroidAllocation> allocation, ProgramTargetFence& ready, bool flip, Publish publish)
+            : AndroidProgramTarget { std::move(owner), std::move(surface) }
+            , allocation_ { std::move(allocation) }, ready_ { ready.take() }, publish_ { std::move(publish) }
+        {
+            flip_rows = flip;
+        }
+
+        AHardwareBuffer* buffer() const override { return allocation_->image->buffer(); }
+        std::optional<std::uint32_t> initial_color() const override { return allocation_->image->initial_color; }
+        int take_ready_fd() override { return ready_.take(); }
+        std::shared_ptr<void> retained_import() const override { return allocation_->image->retained_import(); }
+        void retain_import(std::shared_ptr<void> image) override
+        {
+            allocation_->image->retain_import(std::move(image));
+        }
+        void sampled_until(std::shared_ptr<ProgramTargetFence> fence) override
+        {
+            // Never turn a failed retirement into a reusable allocation.
+            static const auto unretired = std::make_shared<ProgramTargetFence>(-1);
+            allocation_->image->sampled_fence = fence ? std::move(fence) : unretired;
+        }
+        bool publish(int fd) override
+        {
+            ProgramTargetFence owned { fd };
+            if (!publish_)
+                return false;
+            allocation_->final_clear = solid_color;
+            auto publish = std::exchange(publish_, {});
+            return publish(surface_, allocation_, owned.take(), -1);
+        }
+        bool publish_covered(int borrowed_fd) override
+        {
+            if (!publish_ || borrowed_fd < 0)
+                return false;
+            allocation_->final_clear = solid_color;
+            auto publish = std::exchange(publish_, {});
+            return publish(surface_, allocation_, -1, borrowed_fd);
+        }
+
+    private:
+        std::shared_ptr<AndroidAllocation> allocation_;
+        ProgramTargetFence ready_;
+        Publish publish_;
+    };
+
+    struct AndroidScratch final : GlesProgramScratch {
+        // The device must outlive the allocation even on renderer teardown.
+        std::shared_ptr<GlesRenderer> owner;
+        std::shared_ptr<AndroidAllocation> allocation;
+        std::shared_ptr<void> reusable_storage(const GlesRenderer& renderer) noexcept override
+        {
+            if (owner.get() != &renderer || allocation.use_count() != 1 ||
+                allocation->image.use_count() != 1)
+                return {};
+            return allocation;
+        }
+    };
+
+    std::optional<std::uint32_t> uniform_argb(std::span<const std::uint32_t> pixels)
+    {
+        if (pixels.empty() || pixels.front() != pixels.back() ||
+            pixels.front() != pixels[pixels.size() / 2])
+            return {};
+        const auto color = pixels.front();
+        if (std::ranges::all_of(pixels, [color](auto pixel) { return pixel == color; }))
+            return color;
+        return {};
+    }
+
+    void clear_transfer_image(VkCommandBuffer command, VkImage image, std::uint32_t argb)
+    {
+        const auto value = argb_clear_value(argb);
+        const VkImageSubresourceRange range { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        vkCmdClearColorImage(command, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.color, 1, &range);
+    }
 #endif
 
     class VulkanGlesRenderer final : public GlesRenderer, public PanelPresenter, public FramebufferTransfer
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__ANDROID__)
+        , public GlesProgramBatchPublisher, public GlesProgramDestinationCapture
+#elif defined(__linux__)
         , public VulkanFdProgramOwner
 #endif
     {
@@ -529,11 +645,15 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             std::shared_ptr<HostSurface> surface,
             bool inverted_vertical, ProgramTargetLoad load) override;
         void capture_program_samples(std::span<ProgramCapture> batch) override;
+        std::shared_ptr<GlesProgramTarget> capture_destination(
+            const std::shared_ptr<HostSurface>& surface, bool inverted,
+            ProgramTargetLoad load, DisplayFrame& baseline,
+            std::shared_ptr<GlesProgramScratch>* scratch) override;
         void capture_android_targets(std::span<ProgramCapture> batch,
-            bool inverted_vertical, ProgramTargetLoad load);
-        bool publish_program_target(const std::shared_ptr<HostSurface>& surface,
-            std::shared_ptr<AndroidAllocation> allocation,
-            int ready_fd, bool inverted_vertical);
+            bool inverted_vertical, ProgramTargetLoad load, DisplayFrame* baseline = nullptr,
+            std::shared_ptr<GlesProgramScratch>* scratch = nullptr);
+        void publish_targets(GlesProgramRenderer& producer,
+            std::span<ProgramPublication*> batch, bool defer_import) override;
 #elif defined(__linux__)
         GlesProgramTarget::Api program_target_api() const override
         {
@@ -589,6 +709,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         [[nodiscard]] bool software_fallback_allowed() const override
         {
             return false;
+        }
+        [[nodiscard]] bool flush_is_clean() const
+        {
+            return !command_recording_.load(std::memory_order_acquire) &&
+                   failure_reason() == PerfFallbackReason::None;
         }
         [[nodiscard]] PerfFallbackReason failure_reason() const override
         {
@@ -852,6 +977,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             bool valid { };
             bool direct_read_since_cache { };
             std::optional<HostRectangle> dirty;
+
+            // Readback may advance the CPU generation past the last upload
+            // without changing the GPU image. Use the same test for scheduling
+            // and recording, including a published, deferred AHB import.
+            [[nodiscard]] bool current_for(HostSurface::Generations versions) const
+            {
+                return valid && (versions.cpu <= cpu_generation || versions.cpu <= versions.gpu);
+            }
         };
 
         // Target bindings live in a map. Resize and retirement flush the
@@ -960,6 +1093,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 
         void collect_retired_resources()
         {
+            // Pool trimming can evict images. Leave completed retirements
+            // alone until the current import is on the queue.
+            if (imports_pending())
+                return;
             std::erase_if(retired_resources_, [this](const auto& retired) {
                 if (!retired->detached ||
                     (retired->completion &&
@@ -993,7 +1130,24 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             Buffer depth_stencil_readback;
 #if defined(__ANDROID__)
             VkSemaphore program_target_ready { };
-            VkSemaphore program_target_written { };
+            bool ready_export_failed {};
+            std::optional<ProgramTargetFence> program_release;
+            // One temporary SYNC_FD payload per wait. Reuse only after
+            // retirement of this slot's submission fence.
+            std::vector<VkSemaphore> program_target_written;
+            std::vector<VkPipelineStageFlags> program_wait_stages;
+            // A single EGL flush can cover several imported images. Keep
+            // the wait count separate from the per-image lifetime records.
+            std::size_t program_wait_count {};
+            struct Import {
+                Target* target;
+                std::shared_ptr<AndroidAllocation> allocation;
+                // A capture can return the released AHB directly to EGL.
+                // Its next owner decides which pool (if any) to enter.
+                bool handed_back {};
+            };
+            std::vector<Import> pending_imports;
+            bool imports_published {};
 #endif
 #if defined(__ANDROID__) || defined(__linux__)
             std::vector<std::shared_ptr<void>> program_targets;
@@ -1047,6 +1201,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         void upload(Buffer& buffer, const void* data, std::size_t size,
             VkDeviceSize offset = 0,
             PerfSurfaceKind surface = PerfSurfaceKind::Unknown) const;
+        void upload_rectangle(Buffer& buffer, VkDeviceSize offset,
+            const std::uint32_t* pixels, std::uint32_t pitch, HostRectangle area,
+            PerfSurfaceKind surface = PerfSurfaceKind::Unknown) const;
         [[nodiscard]] std::span<const std::byte> mapped_download(
             const Buffer& buffer, std::size_t size, PerfSurfaceKind surface) const;
         void download(const Buffer& buffer, void* destination, std::size_t size,
@@ -1058,6 +1215,20 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT,
             VkSemaphore signal_semaphore = VK_NULL_HANDLE,
             PerfGlesSync sync = PerfGlesSync::Flush);
+        bool imports_pending()
+        {
+#if defined(__ANDROID__)
+            return command_recording_ && !command_slot().pending_imports.empty();
+#else
+            return false;
+#endif
+        }
+        void flush_imports()
+        {
+            if (imports_pending())
+                submit_commands(false, PerfSubmitReason::GlesSync, VK_NULL_HANDLE,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_NULL_HANDLE, PerfGlesSync::TargetImport);
+        }
         void wait_for_slot(CommandSlot& slot);
         [[nodiscard]] bool try_wait_for_slot(CommandSlot& slot);
         void wait_for_all_slots();
@@ -1074,7 +1245,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             HostSurface& destination, HostRectangle source_rectangle,
             HostRectangle destination_rectangle, HostCompositeMode mode,
             std::uint8_t global_alpha, HostFilter filter, HostRotation rotation,
-            std::optional<HostRectangle> clip, const ColorBlit* transfer = nullptr);
+            std::optional<HostRectangle> clip, const ColorBlit* transfer = nullptr,
+            const VkClearValue* panel_clear = nullptr);
         [[nodiscard]] bool encode_fill_triangles(HostSurface& destination,
             std::span<const HostPoint> positions, HostRectangle scissor,
             std::uint32_t argb, HostCompositeMode mode,
@@ -1101,7 +1273,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             HostRectangle scissor, HostCompositeMode mode,
             std::uint8_t global_alpha, VkSampler sampler, bool ordered_quad = false,
             std::optional<HostRectangle> source_clamp = std::nullopt,
-            bool panel = false, bool opaque = false);
+            bool panel = false, bool opaque = false, const VkClearValue* panel_clear = nullptr);
         [[nodiscard]] Target& prepare_host_surface(HostSurface& surface,
             const DisplayFrame& cpu_frame, std::uint64_t cpu_generation,
             std::uint64_t gpu_generation,
@@ -1124,10 +1296,22 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         void record_panel_blit(Target& target, std::uint32_t image_index);
         void checkpoint_pipeline_cache(
             std::unique_lock<std::mutex>* recording = nullptr) noexcept;
-        VkResult wait_device_idle()
+        VkResult wait_submitted_work()
         {
             std::lock_guard queue_lock { queue_mutex_ };
             return vkDeviceWaitIdle(device_);
+        }
+        // Requires the recording lock or exclusive ownership during shutdown.
+        VkResult wait_device_idle()
+        {
+            try {
+                flush_imports();
+            } catch (...) {
+                last_failure_reason_.store(PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
+                const auto idle = wait_submitted_work();
+                return idle == VK_SUCCESS ? VK_ERROR_UNKNOWN : idle;
+            }
+            return wait_submitted_work();
         }
         void discard_recording() noexcept;
         void discard_commands() noexcept;
@@ -1155,8 +1339,31 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         VkInstance instance_ { };
         bool native_program_target_ { };
 #if defined(__ANDROID__)
+        struct AndroidImport {
+            VulkanGlesRenderer* renderer {};
+            std::shared_ptr<HostSurface> surface;
+            std::shared_ptr<AndroidAllocation> allocation;
+            std::optional<ProgramTargetFence> fence;
+            // Local to one synchronous publication. Only the leader owns
+            // the fd. No pointer to this batch escapes into a command slot.
+            AndroidImport* leader {};
+            bool waited {};
+            Target* target {};
+            bool inverted {}, accepted {};
+        };
+        // The existing EGL publication callback is synchronous. Collect its
+        // fence on this FIFO thread only, never across renderer calls or waits.
+        inline static thread_local AndroidImport* collecting_import_ {};
+        bool publish_program_target(const std::shared_ptr<HostSurface>& surface,
+            std::shared_ptr<AndroidAllocation> allocation, int ready_fd, bool inverted, int covered_fd);
+        void submit_program_imports(std::span<AndroidImport> imports, bool defer = false);
+        VkResult prepare_program_signal(CommandSlot& slot);
+        VkResult export_program_signal(CommandSlot& slot, int& fd);
+        int submit_program_release(PerfGlesSync sync, bool cache_only = false);
+        unsigned cache_import_releases_ {};
         // ProgramTargetPool counts RGBA8 pixels, not bytes.
-        ProgramTargetPool<AndroidAllocation, 16U * mebibyte / 4U> program_pool_;
+        static constexpr std::uint64_t program_pool_pixels = 16U * mebibyte / 4U;
+        ProgramTargetPool<AndroidAllocation, program_pool_pixels> program_pool_;
         ProgramTargetPool<AndroidAllocation, 32U * mebibyte / 4U> sample_pool_;
         PFN_vkGetSemaphoreFdKHR get_semaphore_fd_ {};
         PFN_vkImportSemaphoreFdKHR import_semaphore_fd_ {};
@@ -1202,6 +1409,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         VkPhysicalDeviceMemoryProperties memory_properties_ { };
         VkCommandPool command_pool_ { };
         VkRenderPass render_pass_ { };
+        VkRenderPass clear_render_pass_ { };
         VkRenderPass stencil_render_pass_ { };
         VkRenderPass depth_render_pass_ { };
         VkDescriptorSetLayout descriptor_layout_ { };
@@ -1254,13 +1462,16 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         void complete_slot(CommandSlot& slot)
         {
             slot.in_flight = false;
+#if defined(__ANDROID__)
+            slot.program_release.reset();
+#endif
             // Recycle only after this slot's fence. Reallocate on demand after
             // 32 consecutive low-use submissions, never on an isolated dip.
-            if (slot.small_staging_batches >= 32) {
+            if (slot.small_staging_batches >= small_batch_recycle_threshold) {
                 slot.staging = {};
                 slot.small_staging_batches = 0;
             }
-            if (slot.small_vertex_batches >= 32) {
+            if (slot.small_vertex_batches >= small_batch_recycle_threshold) {
                 slot.vertex = {};
                 slot.small_vertex_batches = 0;
             }
@@ -1450,7 +1661,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         sampler = VK_NULL_HANDLE;
     }
 
-    class VulkanGlesRenderer::Encoder final : public CommandEncoder {
+    class VulkanGlesRenderer::Encoder final : public ScanoutCommandEncoder {
     public:
         explicit Encoder(VulkanGlesRenderer& renderer)
             : renderer_ { renderer }
@@ -1462,8 +1673,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         {
             // Leave allocation, slot waits and busy presentation to the
             // worker. This is a scheduling hint. The encoder rechecks state.
-            const auto source_cpu = source ? source->cpu_generation() : 0;
-            const auto target_cpu = destination.cpu_generation();
+            const auto source_versions = source ? source->generations() : HostSurface::Generations {};
+            const auto target_versions = destination.generations();
             std::unique_lock lock { renderer_.mutex_, std::try_to_lock };
             if (!lock)
                 return false;
@@ -1474,32 +1685,48 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             const auto matches = [](const Target& image, HostSurfaceDescriptor size) {
                 return image.image.width == size.width && image.image.height == size.height;
             };
-            if (target == renderer_.targets_.end() || !target->second.valid ||
-                target->second.cpu_generation < target_cpu ||
+            if (target == renderer_.targets_.end() || !target->second.current_for(target_versions) ||
                 !matches(target->second, destination.descriptor()))
                 return false;
-            // encode_fill uses vkCmdClearAttachments for an unblended
-            // rectangle. It needs neither a pipeline nor vertex storage.
+            // An unblended clear needs neither a pipeline nor vertex storage.
             if (!source)
                 return mode == HostCompositeMode::Copy && !ordered_quad;
-            if (slot.draw_count >= maximum_batch_draws ||
-                slot.vertex_bytes_used + 6 * sizeof(GpuVertex) > slot.vertex.size ||
-                (ordered_quad && !target->second.stencil_framebuffer) ||
-                !renderer_.pipelines_.contains(host_texture_pipeline_key(mode, ordered_quad)))
-                return false;
-
             const auto size = source->descriptor();
+            const auto output = destination.descriptor();
+            const bool scanout = output.kind == PerfSurfaceKind::Scanout && !ordered_quad;
+            if (scanout) {
+                // Queue present runs outside mutex_. Don't volunteer the
+                // guest thread for a submit behind a busy native presenter.
+                std::unique_lock queue_lock { renderer_.queue_mutex_, std::try_to_lock };
+                if (!queue_lock)
+                    return false;
+            }
+            // A full panel copy uses vkCmdCopyImage. There is no shader,
+            // vertex arena or draw descriptor to warm on this path.
+            const bool transfer = scanout && mode == HostCompositeMode::Copy &&
+                size.width == output.width && size.height == output.height;
+            // The compositor probes each plane before recording any of them.
+            // Budget for the entire bounded group at each probe.
+            const auto draws = scanout ? 3U : 1U;
+            if (!transfer && (slot.draw_count + draws > maximum_batch_draws ||
+                    (slot.in_flight && slot.small_vertex_batches >= small_batch_recycle_threshold) ||
+                    slot.vertex_bytes_used + draws * 6 * sizeof(GpuVertex) > slot.vertex.size ||
+                    (ordered_quad && !target->second.stencil_framebuffer) ||
+                    !renderer_.pipelines_.contains(host_texture_pipeline_key(mode, ordered_quad))))
+                return false;
             const auto input = renderer_.targets_.find(source->key());
             if (input != renderer_.targets_.end()) {
                 // Resizing a live binding can force a wait for every slot.
                 if (!matches(input->second, size))
                     return false;
-                if (input->second.valid && input->second.cpu_generation >= source_cpu)
+                if (input->second.current_for(source_versions))
                     return true;
             } else if (!renderer_.target_pool_.contains({ size.width, size.height })) {
                 return false;
             }
 
+            if (scanout && !transfer)
+                return false;
             // Bound CPU work even if damage expands to the whole image.
             // The existing slot must accommodate the upload without a flush.
             constexpr VkDeviceSize upload_limit = 64U * 1024U;
@@ -1508,6 +1735,23 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                                ~(staging_alignment - 1U);
             return pixels <= upload_limit / sizeof(std::uint32_t) &&
                    start + pixels * sizeof(std::uint32_t) <= slot.staging.size;
+        }
+
+        bool flush_is_clean() const override { return renderer_.flush_is_clean(); }
+
+        bool clear_and_blend_panel(HostSurface& source, HostSurface& destination,
+            std::uint32_t background) override
+        {
+            const auto output = destination.descriptor();
+            const HostRectangle full { 0, 0, output.width, output.height };
+            const auto clear = argb_clear_value(background);
+            if (!renderer_.encode_copy(source, destination, full, full,
+                    HostCompositeMode::PremultipliedSourceOver, 255, HostFilter::Nearest,
+                    HostRotation::Identity, std::nullopt, nullptr, &clear))
+                return false;
+            performance_counters().record_host_fill();
+            performance_counters().record_host_copy();
+            return true;
         }
 
         bool fill(const std::shared_ptr<HostSurface>& destination,
@@ -1621,7 +1865,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 renderer_.last_failure_reason_.store(
                     PerfFallbackReason::BackendFailure,
                     std::memory_order_relaxed);
-                static_cast<void>(renderer_.wait_device_idle());
                 renderer_.discard_commands();
                 return false;
             }
@@ -2108,6 +2351,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             require_success(vkCreateRenderPass(device_, &color_info,
                                 nullptr, &render_pass_),
                 "vkCreateRenderPass");
+            // Load/store operations don't affect render pass compatibility.
+            // Share the framebuffer, pipelines, layouts and feedback dependencies.
+            auto clear_attachment = attachment;
+            clear_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            color_info.pAttachments = &clear_attachment;
+            require_success(vkCreateRenderPass(device_, &color_info,
+                                nullptr, &clear_render_pass_),
+                "vkCreateRenderPass(clear)");
 
             std::array<VkAttachmentDescription, 2> stencil_attachments { };
             stencil_attachments[0] = attachment;
@@ -2325,7 +2576,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR
         };
         for (const auto candidate : composite_candidates) {
-            if ((capabilities.supportedCompositeAlpha & candidate) != 0) {
+            if ((capabilities.supportedCompositeAlpha &
+                 static_cast<VkCompositeAlphaFlagsKHR>(candidate)) != 0) {
                 composite_alpha = candidate;
                 break;
             }
@@ -2698,6 +2950,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             if (render_pass_ != VK_NULL_HANDLE) {
                 vkDestroyRenderPass(device_, render_pass_, nullptr);
             }
+            if (clear_render_pass_ != VK_NULL_HANDLE) {
+                vkDestroyRenderPass(device_, clear_render_pass_, nullptr);
+            }
             if (stencil_render_pass_ != VK_NULL_HANDLE) {
                 vkDestroyRenderPass(device_, stencil_render_pass_, nullptr);
             }
@@ -2713,9 +2968,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 if (slot.program_target_ready != VK_NULL_HANDLE)
                     vkDestroySemaphore(
                         device_, slot.program_target_ready, nullptr);
-                if (slot.program_target_written != VK_NULL_HANDLE)
-                    vkDestroySemaphore(
-                        device_, slot.program_target_written, nullptr);
+                for (auto semaphore : slot.program_target_written)
+                    vkDestroySemaphore(device_, semaphore, nullptr);
 #endif
                 if (slot.image_available != VK_NULL_HANDLE) {
                     vkDestroySemaphore(device_, slot.image_available, nullptr);
@@ -3362,6 +3616,26 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             buffer.dirty_end = std::max(buffer.dirty_end, offset + size);
     }
 
+    void VulkanGlesRenderer::upload_rectangle(Buffer& buffer, VkDeviceSize offset,
+        const std::uint32_t* pixels, std::uint32_t pitch, HostRectangle area,
+        PerfSurfaceKind surface) const
+    {
+        const auto* source = pixels + static_cast<std::size_t>(area.y) * pitch +
+                             static_cast<std::size_t>(area.x);
+        const auto row_bytes = area.width * sizeof(*source);
+        const auto bytes = row_bytes * area.height;
+        if (area.width == pitch || area.height == 1)
+            return upload(buffer, source, bytes, offset, surface);
+        if (offset > buffer.size || bytes > buffer.size - offset)
+            throw std::runtime_error { "Vulkan rectangle upload exceeds allocation" };
+        auto* destination = static_cast<std::byte*>(buffer.mapped) + offset;
+        for (std::size_t row = 0; row < area.height; ++row)
+            std::memcpy(destination + row * row_bytes, source + row * pitch, row_bytes);
+        performance_counters().record_upload(bytes, surface);
+        if (!buffer.coherent)
+            buffer.dirty_end = std::max(buffer.dirty_end, offset + bytes);
+    }
+
     std::span<const std::byte> VulkanGlesRenderer::mapped_download(
         const Buffer& buffer, std::size_t size, PerfSurfaceKind surface) const
     {
@@ -3487,6 +3761,17 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         collect_retired_resources();
         auto& slot = command_slot();
         wait_for_slot(slot);
+#if defined(__ANDROID__)
+        // Device-idle recovery can retire a slot without complete_slot().
+        slot.program_release.reset();
+        // A failed SYNC_FD export leaves the semaphore signaled. It cannot
+        // be signaled again, or destroyed before the submission retires.
+        if (slot.ready_export_failed) {
+            vkDestroySemaphore(device_, slot.program_target_ready, nullptr);
+            slot.program_target_ready = VK_NULL_HANDLE;
+            slot.ready_export_failed = false;
+        }
+#endif
         require_success(
             vkResetCommandBuffer(slot.command, 0), "vkResetCommandBuffer");
         slot.depth_stencil_allocations.clear();
@@ -3508,9 +3793,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         // Recycling only requires completion. A CPU download still waits
         // on its retained submission independently for host visibility.
         const auto status = slot.fence->status();
-        if (status == VK_NOT_READY)
+        if (status == VK_NOT_READY) {
+            const GlesWorkTrace trace { "Vulkan command slot wait" };
             require_success(slot.fence->wait(fence_timeout_nanoseconds), "vkWaitForFences");
-        else
+        } else
             require_success(status, "vkGetFenceStatus");
         complete_slot(slot);
 #if defined(__ANDROID__) || defined(__linux__)
@@ -3565,6 +3851,17 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             return;
         }
         auto& submitted = command_slot();
+#if defined(__ANDROID__)
+        // A deferred IOSurface import normally rides a compositor submit.
+        // Once an early reacquire has needed a separate queue signal, cover
+        // nearby releases with their existing submit instead. Don't charge
+        // steady-state animations that never need an early handback.
+        const bool cache_release = !wait && signal_semaphore == VK_NULL_HANDLE &&
+            cache_import_releases_ && !submitted.pending_imports.empty() &&
+            prepare_program_signal(submitted) == VK_SUCCESS;
+        if (cache_release)
+            signal_semaphore = submitted.program_target_ready;
+#endif
         try {
             end_render_pass();
             require_success(
@@ -3577,6 +3874,21 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 submit.pWaitSemaphores = &wait_semaphore;
                 submit.pWaitDstStageMask = &wait_stage;
             }
+#if defined(__ANDROID__)
+            if (!submitted.pending_imports.empty()) {
+                // Swapchain acquire waits use a separate presenter slot.
+                // Never replace a caller's wait or wait on a payload twice.
+                const auto imports = submitted.program_wait_count;
+                if (submit.waitSemaphoreCount || !imports || imports > submitted.pending_imports.size() ||
+                    imports > UINT32_MAX ||
+                    imports > submitted.program_target_written.size() ||
+                    imports > submitted.program_wait_stages.size())
+                    throw std::logic_error("invalid Vulkan import waits");
+                submit.waitSemaphoreCount = static_cast<std::uint32_t>(imports);
+                submit.pWaitSemaphores = submitted.program_target_written.data();
+                submit.pWaitDstStageMask = submitted.program_wait_stages.data();
+            }
+#endif
             submit.commandBufferCount = 1;
             submit.pCommandBuffers = &submitted.command;
             if (signal_semaphore != VK_NULL_HANDLE) {
@@ -3609,6 +3921,32 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 discard_recording();
             throw;
         }
+#if defined(__ANDROID__)
+        if (cache_release) {
+            --cache_import_releases_;
+            int fd = -1;
+            if (export_program_signal(submitted, fd) == VK_SUCCESS)
+                submitted.program_release.emplace(fd);
+        }
+        // Keep the semaphores and AHB allocations in the in-flight slot.
+        // Pool admission (and any resulting eviction) follows queue acceptance.
+        for (const auto& imported : submitted.pending_imports) {
+            if (imported.handed_back)
+                continue;
+            const auto width = imported.target->image.width;
+            const auto height = imported.target->image.height;
+            // Both pools support exact handback. Use the larger existing
+            // budget when three screen images cannot fit in the smaller one.
+            if (imported.target->kind == PerfSurfaceKind::CoreSurface &&
+                std::uint64_t { width } * height > program_pool_pixels / 3U)
+                sample_pool_.retain(imported.allocation, width, height);
+            else
+                program_pool_.retain(imported.allocation, width, height);
+        }
+        submitted.pending_imports.clear();
+        submitted.program_wait_count = 0;
+        submitted.imports_published = false;
+#endif
         guest_snapshots_.clear();
         command_recording_.store(false, std::memory_order_release);
         submitted.serial = batch_sequence_;
@@ -3646,6 +3984,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 
     void VulkanGlesRenderer::discard_commands() noexcept
     {
+        // Failure recovery must never submit a partially encoded command.
+        // Wait only for accepted work, then invalidate deferred publications.
+        static_cast<void>(wait_submitted_work());
         for (auto& slot : command_slots_) {
             if (slot.in_flight) {
                 static_cast<void>(slot.fence->wait(fence_timeout_nanoseconds));
@@ -3675,6 +4016,21 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         if (command_recording_) {
             static_cast<void>(vkResetCommandBuffer(slot.command, 0));
+#if defined(__ANDROID__)
+            if (!slot.pending_imports.empty()) {
+                // A deferred generation may already be visible. Never
+                // substitute its pre-import pixels after a failed submit.
+                if (slot.imports_published)
+                    for (const auto& imported : slot.pending_imports)
+                        imported.target->valid = false;
+                slot.pending_imports.clear();
+                slot.program_wait_count = 0;
+                slot.imports_published = false;
+                for (auto semaphore : slot.program_target_written)
+                    vkDestroySemaphore(device_, semaphore, nullptr);
+                slot.program_target_written.clear();
+            }
+#endif
 #if defined(__ANDROID__) || defined(__linux__)
             slot.program_targets.clear();
 #endif
@@ -4346,6 +4702,26 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
     {
         if (!surface.work_succeeded(gles_executing_work_sequence()))
             return false;
+#if defined(__ANDROID__)
+        // The prepared texture fallback can run inside a shared EGL draw.
+        // A newer CPU image needs no native acknowledgement. In particular,
+        // don't submit unrelated deferred imports in synchronize_impl().
+        if (reason == PerfCpuMapReason::SoftwareFallback && !surface.generations().gpu_newer()) {
+            const auto mapping = surface.map_cpu(false, reason);
+            if (mapping.generation() > mapping.gpu_generation() && !mapping.needs_full_readback()) {
+                const auto& frame = mapping.frame();
+                snapshot.cpu_generation = mapping.generation();
+                snapshot.gpu_generation = mapping.gpu_generation();
+                snapshot.needs_full_readback = false;
+                snapshot.frame = { frame.width, frame.height, frame.sequence, frame.pixels };
+                stamp = {};
+                if (readback_damage)
+                    readback_damage->reset();
+                last_failure_reason_.store(PerfFallbackReason::None, std::memory_order_relaxed);
+                return true;
+            }
+        }
+#endif
         return synchronize_impl(snapshot.frame, surface.key(), readback_damage,
             &stamp, &surface, &snapshot, reason);
     }
@@ -4362,6 +4738,12 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             readback_damage->reset();
         std::unique_lock lock { mutex_ };
         collect_readbacks();
+        try {
+            flush_imports();
+        } catch (...) {
+            last_failure_reason_.store(PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
+            return false;
+        }
         last_failure_reason_.store(
             PerfFallbackReason::None, std::memory_order_relaxed);
         const auto found = targets_.find(target);
@@ -4566,7 +4948,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             // reset later commands, or touch a Target that may now be reused.
             if (!lock.owns_lock())
                 return false;
-            wait_device_idle();
             discard_commands();
             for (auto& [key, texture] : texture_cache_) {
                 static_cast<void>(key);
@@ -4618,15 +4999,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         // Linearize an idle flush at the recording flag. Writers set it before
         // recording commands and clear it only after submission or discard.
         // Leave failure bookkeeping on the serialized path.
-        if (!command_recording_.load(std::memory_order_acquire) &&
-            failure_reason() == PerfFallbackReason::None) {
+        if (flush_is_clean()) {
             performance_counters().record_gles_sync(PerfGlesSync::CleanElided);
             return true;
         }
         std::lock_guard lock { mutex_ };
         last_failure_reason_.store(
             PerfFallbackReason::None, std::memory_order_relaxed);
-        if (!targets_.contains(target))
+        if (!targets_.contains(target) && !imports_pending())
             return true;
         try {
             submit_commands(false, PerfSubmitReason::GlesSync);
@@ -4634,7 +5014,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         } catch (...) {
             last_failure_reason_.store(
                 PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
-            wait_device_idle();
             discard_commands();
             return false;
         }
@@ -4658,7 +5037,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::unique_lock lock { mutex_ };
         last_failure_reason_.store(
             PerfFallbackReason::None, std::memory_order_relaxed);
-        if (target && !targets_.contains(*target))
+        if (target && !targets_.contains(*target) && !imports_pending())
             return true;
         try {
             submit_commands(false, reason, VK_NULL_HANDLE, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -4689,7 +5068,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             // callers by reacquiring the mutex for device-idle recovery.
             if (!lock.owns_lock())
                 return false;
-            static_cast<void>(wait_device_idle());
             discard_commands();
             return false;
         }
@@ -4729,6 +5107,12 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             PerfLatencyKind::GlesTargetRelease
         };
         std::lock_guard lock { mutex_ };
+        try {
+            flush_imports();
+        } catch (...) {
+            last_failure_reason_.store(PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
+            return false;
+        }
         collect_retired_resources();
         if (owner != 0 && std::ranges::any_of(retired_resources_,
                 [owner](const auto& entry) {
@@ -5099,7 +5483,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         if (!valid) {
             lock.unlock();
-            const auto idle = wait_device_idle();
+            const auto idle = wait_submitted_work();
             lock.lock();
             require_success(idle, "vkDeviceWaitIdle");
             destroy_presentation_swapchain();
@@ -5181,9 +5565,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         if (snapshot)
             *snapshot = TargetSnapshot::capture(target);
         // A stale CPU shadow must never overwrite a newer native image.
-        if ((target.valid && (cpu_generation <= target.cpu_generation ||
-                (gpu_generation != 0 && cpu_generation == gpu_generation))) ||
-            cpu_generation < gpu_generation ||
+        if (cpu_generation < gpu_generation || target.current_for({ cpu_generation, gpu_generation }) ||
             cpu_frame.width != descriptor.width ||
             cpu_frame.height != descriptor.height ||
             cpu_frame.pixels.size() !=
@@ -5217,6 +5599,32 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         const auto full_upload = upload_rectangles.size() == 1 &&
                                  upload_rectangles.front() == full_rectangle;
+#if defined(__ANDROID__)
+        // Blank layers and full CPU clears need no staging arena or slot
+        // rotation. Record the clear in the caller's existing command batch.
+        if (full_upload && cpu_frame.pixels.size() >= 4096) {
+            if (const auto color = uniform_argb(cpu_frame.pixels)) {
+                begin_commands();
+                snapshot_guest_target(target);
+                end_render_pass();
+                auto command = command_slot().command;
+                transition_image(command, target.image.image, target.layout,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                clear_transfer_image(command, target.image.image, *color);
+                target.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                advance_revision(target);
+                target.solid_color = color;
+                target.kind = descriptor.kind;
+                target.cpu_generation = cpu_generation;
+                target.valid = true;
+                target.dirty.reset();
+                target.direct_read_since_cache = false;
+                return target;
+            }
+        }
+#endif
         std::size_t upload_pixel_count { };
         for (const auto rectangle : upload_rectangles) {
             const auto rectangle_pixels =
@@ -5227,26 +5635,13 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             }
             upload_pixel_count += rectangle_pixels;
         }
-        std::vector<std::uint32_t> upload_pixels;
-        const std::uint32_t* upload_source = cpu_frame.pixels.data();
-        if (!full_upload) {
-            upload_pixels.reserve(upload_pixel_count);
-            for (const auto rectangle : upload_rectangles) {
-                for (std::uint32_t row = 0; row < rectangle.height; ++row) {
-                    const auto begin =
-                        cpu_frame.pixels.data() +
-                        static_cast<std::size_t>(
-                            static_cast<std::uint32_t>(rectangle.y) + row) *
-                            descriptor.width +
-                        static_cast<std::uint32_t>(rectangle.x);
-                    upload_pixels.insert(
-                        upload_pixels.end(), begin, begin + rectangle.width);
-                }
-            }
-            upload_source = upload_pixels.data();
-        }
+        if (upload_pixel_count > std::numeric_limits<std::size_t>::max() / sizeof(std::uint32_t))
+            return target;
         const auto byte_count = static_cast<VkDeviceSize>(upload_pixel_count) *
                                 sizeof(std::uint32_t);
+        const GlesWorkTrace trace { descriptor.kind == PerfSurfaceKind::CoreSurface
+            ? (full_upload ? "Vulkan IOSurface upload" : "Vulkan IOSurface patch")
+            : (full_upload ? "Vulkan target upload" : "Vulkan target patch") };
         const auto align_staging = [](VkDeviceSize value) {
             return (value + staging_alignment - 1U) & ~(staging_alignment - 1U);
         };
@@ -5264,10 +5659,13 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             std::max(required_end, minimum_staging_arena_bytes),
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         const auto staging_offset = align_staging(commands.staging_bytes_used);
-        upload(commands.staging, upload_source,
-            static_cast<std::size_t>(byte_count), staging_offset,
-            descriptor.kind);
-        commands.staging_bytes_used = staging_offset + byte_count;
+        auto write_offset = staging_offset;
+        for (const auto rectangle : upload_rectangles) {
+            upload_rectangle(commands.staging, write_offset, cpu_frame.pixels.data(),
+                descriptor.width, rectangle, descriptor.kind);
+            write_offset += VkDeviceSize { rectangle.width } * rectangle.height * sizeof(std::uint32_t);
+        }
+        commands.staging_bytes_used = write_offset;
 
         begin_commands();
         snapshot_guest_target(target);
@@ -5330,13 +5728,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         {
             std::lock_guard lock { mutex_ };
             const auto target = targets_.find(surface.key());
-            if (target != targets_.end() && target->second.valid &&
+            if (target != targets_.end() && target->second.current_for(versions) &&
                 target->second.image.width == descriptor.width &&
-                target->second.image.height == descriptor.height &&
-                (preparation.cpu_generation <= target->second.cpu_generation ||
-                    (preparation.gpu_generation != 0 &&
-                        preparation.cpu_generation ==
-                            preparation.gpu_generation))) {
+                target->second.image.height == descriptor.height) {
                 return preparation;
             }
         }
@@ -5366,8 +5760,19 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         capture_android_targets(batch, true, ProgramTargetLoad::Sample);
     }
 
+    std::shared_ptr<GlesProgramTarget> VulkanGlesRenderer::capture_destination(
+        const std::shared_ptr<HostSurface>& surface, bool inverted,
+        ProgramTargetLoad load, DisplayFrame& baseline,
+        std::shared_ptr<GlesProgramScratch>* scratch)
+    {
+        ProgramCapture item { surface, {} };
+        capture_android_targets({ &item, 1 }, inverted, load, &baseline, scratch);
+        return std::move(item.image);
+    }
+
     void VulkanGlesRenderer::capture_android_targets(std::span<ProgramCapture> batch,
-        bool inverted_vertical, ProgramTargetLoad load)
+        bool inverted_vertical, ProgramTargetLoad load, DisplayFrame* baseline,
+        std::shared_ptr<GlesProgramScratch>* scratch)
     {
         if (batch.empty())
             return;
@@ -5376,152 +5781,400 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             throw std::invalid_argument("invalid shader capture batch");
         FrameWorkTimer timer { frame_work.capture_ns };
         const bool allow_clear = load != ProgramTargetLoad::Sample;
+        const GlesWorkTrace trace { !allow_clear ? "GLES sample batch" :
+            load == ProgramTargetLoad::Overwrite ? "GLES destination overwrite" : "GLES destination preserve" };
         // A writable batch is a singleton. Do not map, upload or transition
         // canonical pixels that EGL will replace. Publication is the commit.
-        const bool overwrite = load == ProgramTargetLoad::Overwrite ||
-            (allow_clear && batch.front().surface->initial_zero_fill());
-        std::array<SurfacePreparation, limit> preparations;
+        const bool fresh = load == ProgramTargetLoad::Preserve && batch.front().surface->initial_zero_fill();
+        bool overwrite = load == ProgramTargetLoad::Overwrite || fresh;
+        std::uint32_t initial_color = 0;
+        // Destinations and one-texture draws only need one frame and damage
+        // vector. Construct the remaining storage only for a sample batch.
+        SurfacePreparation first_preparation;
+        std::optional<std::array<SurfacePreparation, limit - 1>> other_preparations;
+        if (batch.size() > 1)
+            other_preparations.emplace();
         std::array<std::shared_ptr<AndroidAllocation>, limit> allocations;
-        if (!overwrite)
-            for (std::size_t i = 0; i < batch.size(); ++i)
-                preparations[i] = capture_surface_preparation(*batch[i].surface);
+        bool cpu_input = false;
+        bool probe_synchronized = false;
+        // Freeze a complete CPU baseline without holding the Vulkan mutex.
+        // An EGL upload never acknowledges damage on the canonical image.
+        const auto snapshot_cpu = [](HostSurface& surface, SurfacePreparation& preparation,
+                                      std::uint64_t gpu) {
+            const GlesWorkTrace upload { "AHB CPU preserve snapshot" };
+            const auto mapping = surface.map_cpu(false, PerfCpuMapReason::HostUpload);
+            if (mapping.generation() < mapping.gpu_generation() ||
+                mapping.gpu_generation() != gpu || mapping.needs_full_readback())
+                return false;
+            preparation.cpu_generation = mapping.generation();
+            preparation.gpu_generation = mapping.gpu_generation();
+            preparation.cpu_frame = mapping.frame();
+            return true;
+        };
+        if (!overwrite) {
+            for (std::size_t i = 0; i < batch.size(); ++i) {
+                auto& surface = *batch[i].surface;
+                auto& preparation = i ? (*other_preparations)[i - 1] : first_preparation;
+                const auto versions = surface.generations();
+                if (!allow_clear || versions.gpu_newer()) {
+                    // A CPU writer can win after a sample miss was batched.
+                    // Leave its slot empty for the prepared CPU texture path.
+                    preparation.cpu_generation = versions.cpu;
+                    preparation.gpu_generation = versions.gpu;
+                    continue;
+                }
+                bool direct = baseline != nullptr;
+                if (direct && versions.gpu) {
+                    // A partial CPU patch can coexist with unacknowledged
+                    // native damage outside it. Preserve the merged image.
+                    std::lock_guard lock { mutex_ };
+                    const auto target = targets_.find(surface.key());
+                    if (target != targets_.end() && target->second.valid) {
+                        if (target->second.dirty || target->second.direct_read_since_cache)
+                            direct = false;
+                        else if (versions.cpu == versions.gpu) {
+                            // Readback alone does not invalidate a published
+                            // AHB. Try the exact lease before copying pixels.
+                            preparation.cpu_generation = versions.cpu;
+                            preparation.gpu_generation = versions.gpu;
+                            probe_synchronized = true;
+                            continue;
+                        }
+                    }
+                }
+                cpu_input = direct && snapshot_cpu(surface, preparation, versions.gpu);
+                if (!cpu_input)
+                    preparation = capture_surface_preparation(surface);
+            }
+        }
 
-        bool exporting = false;
-        std::lock_guard lock { mutex_ };
+        if (allow_clear && !overwrite && !first_preparation.gpu_generation) {
+            // A newly allocated IOSurface may already have a CPU clear.
+            // Only trust a complete, uniform first image. Later CPU damage
+            // can be partial and must preserve the canonical GPU pixels.
+            const auto size = batch.front().surface->descriptor();
+            const auto& pixels = first_preparation.cpu_frame.pixels;
+            if (const auto color = uniform_argb(pixels);
+                color && pixels.size() == std::uint64_t { size.width } * size.height) {
+                initial_color = *color;
+                overwrite = true;
+                cpu_input = false;
+            }
+        }
+        std::array<bool, limit> needs_fence {};
+        std::array<bool, limit> flip_rows {};
+        std::array<std::optional<ProgramTargetFence>, limit> releases;
+        std::size_t export_count = 0;
+        bool copied = false;
+        std::unique_lock lock { mutex_ };
+        // GPU-only captures can follow an import in the same recording.
+        // A CPU merge may rotate the staging slot before capture.
+        if (allow_clear && !overwrite && !cpu_input && !first_preparation.cpu_frame.pixels.empty())
+            flush_imports();
         for (std::size_t i = 0; i < batch.size(); ++i) {
-            ++frame_work.captures;
             auto& surface = batch[i].surface;
             const auto descriptor = surface->descriptor();
-            auto& preparation = preparations[i];
-            auto& target = overwrite
-                ? ensure_target(surface->key(), descriptor.width, descriptor.height)
-                : prepare_host_surface(*surface, preparation.cpu_frame,
+            auto& preparation = i ? (*other_preparations)[i - 1] : first_preparation;
+            if (!allow_clear && preparation.cpu_generation >= preparation.gpu_generation) {
+                batch[i].image.reset();
+                continue;
+            }
+            ++frame_work.captures;
+            // A discarded scratch FBO may never be observed by Vulkan.
+            // Allocate its canonical image only if EGL actually publishes.
+            auto* canonical = overwrite || cpu_input || probe_synchronized ? nullptr :
+                &prepare_host_surface(*surface, preparation.cpu_frame,
                       preparation.cpu_generation, preparation.gpu_generation,
                       std::move(preparation.cpu_damage));
-            if (!overwrite && !target.valid)
+            if (canonical && !canonical->valid)
                 throw std::runtime_error("shader input has no current native image");
+            // If a readback supplied a CPU fallback, try the unchanged
+            // published image first. Never allocate a Vulkan target just
+            // to service a CPU upload.
+            const bool synchronized = preparation.gpu_generation &&
+                preparation.cpu_generation == preparation.gpu_generation;
+            if (synchronized && (cpu_input || (probe_synchronized &&
+                    surface->pixel_generation() == preparation.gpu_generation))) {
+                const auto prior = targets_.find(surface->key());
+                if (prior != targets_.end() && prior->second.valid &&
+                    prior->second.image.width == descriptor.width && prior->second.image.height == descriptor.height)
+                    canonical = &prior->second;
+            }
             // Both pools may feed EGL samplers. A null fence means never
             // bound. Each bind installs an unsignaled sentinel until retired.
-            const auto ready = [](const AndroidAllocation& item) {
-                if (item.image.sampled_fence && !item.image.sample_retired())
+            const char* miss = "AHB no exclusive snapshot";
+            const auto available = [](const AndroidAllocation& item, bool read_only,
+                                       const std::shared_ptr<HostSurface>& prior, const char** reason = nullptr) {
+                if (item.image->sampled_fence && !item.image->sample_retired()) {
+                    if (reason)
+                        *reason = "AHB sampler busy";
                     return false;
-                if (const auto prior = item.published.lock()) {
+                }
+                // A scanout lease or another HostSurface reader protects the
+                // pixels from writes. Only an exact, immutable hit can share
+                // them. Recycling storage for a new sample is itself a write.
+                if (read_only)
+                    return true;
+                if (prior) {
                     const auto reader = prior->reader();
                     // A fused destination may itself be the recorded reader.
-                    if (prior->presentation_leased() || (reader && !reader->ready() &&
-                            reader->sequence() != gles_executing_work_sequence()))
+                    if (prior->presentation_leased()) {
+                        if (reason)
+                            *reason = "AHB presentation lease";
                         return false;
+                    }
+                    if (reader && !reader->ready() && reader->sequence() != gles_executing_work_sequence()) {
+                        if (reason)
+                            *reason = "AHB reader busy";
+                        return false;
+                    }
                 }
                 return true;
             };
-            const auto take_program = [&] {
-                return program_pool_.take(descriptor.width, descriptor.height, ready);
-            };
-            const auto take_sample = [&] {
-                return sample_pool_.take(descriptor.width, descriptor.height, ready);
+            const auto ready = [&](const AndroidAllocation& item, bool protect_current) {
+                if (item.image.use_count() != 1)
+                    return false;
+                const auto prior = item.published.lock();
+                if (!available(item, false, prior))
+                    return false;
+                // A dimension-only hit for B must not consume A's baseline
+                // between turns of a scanout ring. Keep current snapshots in
+                // the bounded LRU, even when the requester is a sampler.
+                if (!prior || prior == surface || (!protect_current &&
+                        (prior->descriptor().kind != PerfSurfaceKind::CoreSurface ||
+                            !prior->scanout_presentation_sequence())))
+                    return true;
+                const auto found = targets_.find(prior->key());
+                return found == targets_.end() || !found->second.valid ||
+                    found->second.incarnation != item.incarnation || found->second.revision != item.revision ||
+                    prior->pixel_generation() != item.gpu;
             };
             const auto reuse = [&] {
-                auto item = allow_clear ? take_program() : take_sample();
-                return item ? item : allow_clear ? take_sample() : take_program();
+                // Prefer dead or superseded storage from either pool over
+                // consuming another live offscreen pass's exact snapshot.
+                for (const bool protect : { true, false }) {
+                    const auto take = [&](auto& pool) {
+                        return pool.take(descriptor.width, descriptor.height,
+                            [&](const auto& item) { return ready(item, protect); });
+                    };
+                    auto item = allow_clear ? take(program_pool_) : take(sample_pool_);
+                    if (!item)
+                        item = allow_clear ? take(sample_pool_) : take(program_pool_);
+                    if (item)
+                        return item;
+                }
+                return std::shared_ptr<AndroidAllocation> {};
             };
-            // Publication returned this RGBA8 image to FOREIGN in GENERAL.
-            // A completed slot covers the EGL producer and Vulkan's read.
-            // The very same HostSurface fixes the format as well as the size.
-            const bool preserve = allow_clear && !overwrite &&
-                preparation.gpu_generation > preparation.cpu_generation;
+            // A completed CPU readback advances only the shadow to the
+            // existing GPU generation. It does not change the Vulkan image
+            // or the AHB. Any CPU write advances beyond that generation.
+            const bool preserve = canonical && (synchronized ||
+                preparation.gpu_generation > preparation.cpu_generation);
+            const auto matches = [&](const AndroidAllocation& item) {
+                if (item.published.lock() != surface)
+                    return false;
+                if (item.incarnation != canonical->incarnation)
+                    miss = "AHB target replaced";
+                else if (item.revision != canonical->revision)
+                    miss = "AHB Vulkan revision changed";
+                else if (item.cpu != preparation.cpu_generation &&
+                    !(synchronized && item.cpu < item.gpu))
+                    miss = "AHB CPU generation changed";
+                else if (item.gpu != preparation.gpu_generation)
+                    miss = "AHB GPU generation changed";
+                else if (allow_clear && item.inverted != inverted_vertical)
+                    miss = "AHB row order changed";
+                else
+                    return available(item, !allow_clear, surface, &miss);
+                return false;
+            };
+            // Both pools can contain exact snapshots. take() still requires
+            // sole ownership of the EGL lease. A second EGL context
+            // must never replace the first context's outstanding read fence.
             const auto take_current = [&] {
-                return program_pool_.take(descriptor.width, descriptor.height,
-                    [&](const AndroidAllocation& item) {
-                        return item.incarnation == target.incarnation && item.revision == target.revision &&
-                            item.cpu == preparation.cpu_generation && item.gpu == preparation.gpu_generation &&
-                            item.inverted == inverted_vertical && item.published.lock() == surface && ready(item);
-                    });
+                auto item = program_pool_.take(descriptor.width, descriptor.height, matches);
+                return item ? item : sample_pool_.take(descriptor.width, descriptor.height, matches);
             };
-            auto allocation = preserve ? take_current() : reuse();
+            std::shared_ptr<AndroidAllocation> allocation;
+            if (preserve && imports_pending()) {
+                // This allocation has not entered a pool or a sample cache.
+                // Submit its EGL wait, Vulkan blit and FOREIGN release once,
+                // then give EGL a fresh wait on that release. The slot keeps
+                // the storage alive, but never loans it to a second consumer.
+                for (auto& pending : command_slot().pending_imports) {
+                    if (!pending.handed_back && pending.target == canonical && pending.allocation.use_count() == 1 &&
+                        matches(*pending.allocation)) {
+                        pending.handed_back = true;
+                        allocation = pending.allocation;
+                        break;
+                    }
+                }
+            }
+            if (scratch && *scratch) {
+                if (!canonical && !probe_synchronized && scratch->use_count() == 1)
+                    allocation = std::static_pointer_cast<AndroidAllocation>((*scratch)->reusable_storage(*this));
+                // A hit reuses the receipt as well as the allocation. A miss
+                // must never associate the old receipt with a different AHB.
+                if (canonical || probe_synchronized || !allocation)
+                    scratch->reset();
+            }
+            if (!allocation && preserve)
+                allocation = take_current();
+            if (probe_synchronized && !allocation && (!canonical || !canonical->solid_color)) {
+                // Only a single writable destination can take this branch.
+                // No Vulkan object has been borrowed on a miss. Re-resolve
+                // storage after dropping the lock if the shadow was released.
+                canonical = nullptr;
+                lock.unlock();
+                cpu_input = snapshot_cpu(*surface, preparation, preparation.gpu_generation);
+                if (!cpu_input)
+                    preparation = capture_surface_preparation(*surface);
+                lock.lock();
+                if (!cpu_input) {
+                    if (!preparation.cpu_frame.pixels.empty())
+                        flush_imports();
+                    canonical = &prepare_host_surface(*surface, preparation.cpu_frame,
+                        preparation.cpu_generation, preparation.gpu_generation,
+                        std::move(preparation.cpu_damage));
+                    if (!canonical->valid)
+                        throw std::runtime_error("shader input has no current native image");
+                }
+            }
+            const bool current = preserve && allocation;
+            if (!allocation)
+                allocation = reuse();
             if (!allocation) {
-                // A completed transfer may still hold the last non-pool reference
-                // until its slot rotates. Release completed slots without waiting.
+                // Slot retirement can free generic storage, but cannot
+                // change the outer lease count checked by take_current().
                 bool released = false;
                 for (auto& slot : command_slots_)
                     if (slot.in_flight && !slot.program_targets.empty() && try_wait_for_slot(slot))
                         released = true;
                 if (released)
-                    allocation = preserve ? take_current() : reuse();
+                    allocation = reuse();
             }
-            const bool current = preserve && allocation;
-            if (preserve && !current)
-                allocation = reuse();
             if (allocation) {
-                allocation->published.reset();
-                allocation->image.sampled_fence.reset();
+                if (!current || allow_clear)
+                    allocation->published.reset();
+                allocation->image->sampled_fence.reset();
                 if (allow_clear) {
                     ++frame_work.reused;
                     performance_counters().record_gles_sync(PerfGlesSync::TargetReused);
                 } else
                     ++frame_work.sample_pool_hits;
             } else {
+                const GlesWorkTrace allocate { "Vulkan AHB allocation" };
                 allocation = std::make_shared<AndroidAllocation>(
                     physical_device_, device_, descriptor.width, descriptor.height);
             }
+            // The receipt is eligible only after a successful, unpublished
+            // discard. An exact acquisition also qualifies once exclusively
+            // owned. Any outstanding Vulkan slot still pins the inner image.
+            if (scratch && !*scratch && (!canonical || current)) {
+                auto receipt = std::make_shared<AndroidScratch>();
+                receipt->owner = shared_from_this();
+                receipt->allocation = allocation;
+                *scratch = std::move(receipt);
+            }
             if (current) {
-                // Consume neither a stale clear nor an already consumed fd.
-                allocation->image.initial_color.reset();
+                const GlesWorkTrace hit { "AHB exact snapshot" };
+                flip_rows[i] = allocation->inverted != inverted_vertical;
+                // An in-flight slot pins the physical image independently.
+                // Poll without waiting. If it is still busy, signal after
+                // its release on the same queue, never blit the pixels back.
+                const auto release = allocation->release_serial;
+                if (release > completed_serial_ && release != batch_sequence_) {
+                    for (auto& slot : command_slots_) {
+                        if (slot.in_flight && slot.serial == release) {
+                            if (!try_wait_for_slot(slot) && slot.program_release) {
+                                // The slot can rotate while preparing another
+                                // sampler. Take our own fd before continuing.
+                                const int fd = slot.program_release->get();
+                                const int copy = fd < 0 ? -1 : dup(fd);
+                                if (fd < 0 || copy >= 0)
+                                    releases[i].emplace(copy);
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (release > completed_serial_ && !releases[i]) {
+                    if (release != batch_sequence_)
+                        cache_import_releases_ = 16;
+                    begin_commands();
+                    needs_fence[i] = true;
+                    ++export_count;
+                }
+                allocation->image->initial_color.reset();
                 allocations[i] = std::move(allocation);
                 continue;
             }
-            // A proven full overwrite needs no old color. Use the same EGL
-            // initialization as a solid fill, retaining normal pool retirement
-            // and the immediate publish fence for every destination.
-            allocation->image.initial_color = overwrite
-                ? std::optional<std::uint32_t> { 0U }
-                : allow_clear ? target.solid_color : std::nullopt;
-            if (allocation->image.initial_color) {
-                if (overwrite)
-                    ++frame_work.overwrite_exports;
-                else
-                    ++frame_work.clear_imports;
-                performance_counters().record_gles_sync(PerfGlesSync::ClearElidedExport);
+            if (cpu_input) {
+                baseline->pixels = std::move(preparation.cpu_frame.pixels);
+                allocation->image->initial_color.reset();
                 allocations[i] = std::move(allocation);
                 continue;
             }
-            exporting = true;
+            // Only a proven overwrite may skip initialization. A first
+            // partial draw still requires zero outside its written area.
+            if (load == ProgramTargetLoad::Overwrite) {
+                allocation->image->initial_color.reset();
+                ++frame_work.overwrite_exports;
+                performance_counters().record_gles_sync(PerfGlesSync::CoveredElided);
+                allocations[i] = std::move(allocation);
+                continue;
+            }
+            // A complete GPU clear also describes an immutable sampler.
+            // EGL initializes its full-sized storage on the first bind.
+            allocation->image->initial_color = overwrite
+                ? std::optional<std::uint32_t> { initial_color } : canonical->solid_color;
+            if (allocation->image->initial_color) {
+                ++frame_work.clear_imports;
+                performance_counters().record_gles_sync(fresh
+                    ? PerfGlesSync::CoveredElided : PerfGlesSync::ClearElidedExport);
+                allocations[i] = std::move(allocation);
+                continue;
+            }
+            const GlesWorkTrace blit { preserve ? miss : "AHB merged CPU damage" };
+            needs_fence[i] = true;
+            ++export_count;
+            copied = true;
+            auto& target = *canonical;
             begin_commands();
             snapshot_guest_target(target);
             auto& slot = command_slot();
-            if (slot.program_target_ready == VK_NULL_HANDLE) {
-                auto exported = make_vulkan_structure<VkExportSemaphoreCreateInfo>(
-                    VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO);
-                exported.handleTypes =
-                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-                auto semaphore = make_vulkan_structure<VkSemaphoreCreateInfo>(
-                    VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
-                semaphore.pNext = &exported;
-                require_success(vkCreateSemaphore(device_, &semaphore, nullptr,
-                                    &slot.program_target_ready),
-                    "create shader input fence");
-            }
-            slot.program_targets.push_back(allocation);
+            slot.program_targets.push_back(allocation->image);
             end_render_pass();
             transition_image(slot.command, target.image.image, target.layout,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             target.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            allocation->image.encode(
+            allocation->image->encode(
                 slot.command, target.image.image, queue_family_, inverted_vertical);
+            if (!allow_clear) {
+                // An evicted worker cache entry can be rediscovered after
+                // both the copy slot and its last EGL sampler have retired.
+                allocation->published = surface;
+                allocation->incarnation = target.incarnation;
+                allocation->revision = target.revision;
+                allocation->release_serial = batch_sequence_;
+                allocation->cpu = preparation.cpu_generation;
+                allocation->gpu = preparation.gpu_generation;
+                allocation->inverted = inverted_vertical;
+            }
             allocations[i] = std::move(allocation);
         }
 
         int fd { -1 };
-        if (exporting) {
-            const auto ready = command_slot().program_target_ready;
-            submit_commands(false, PerfSubmitReason::GlesSync, VK_NULL_HANDLE,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, ready, PerfGlesSync::TargetExport);
-            auto info = make_vulkan_structure<VkSemaphoreGetFdInfoKHR>(
-                VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR);
-            info.semaphore = ready;
-            info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-            require_success(get_semaphore_fd_(device_, &info, &fd), "export shader input fence");
+        if (export_count) {
+            const GlesWorkTrace submit { !copied ? "Vulkan AHB handback" :
+                allow_clear ? "Vulkan preserve export" : "Vulkan sample export" };
+            // A handback folded into a pending import is one import submit.
+            // Standalone signals still cost a Vulkan export submission.
+            const auto sync = !copied && imports_pending()
+                ? PerfGlesSync::TargetImport : PerfGlesSync::TargetExport;
+            fd = submit_program_release(sync);
         }
         // Export once. Each EGL import consumes its descriptor independently,
         // even if a cached image is first sampled in a later draw.
@@ -5529,88 +6182,315 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         for (std::size_t i = 0; i < batch.size(); ++i) {
             auto& surface = batch[i].surface;
             auto& allocation = allocations[i];
+            if (!allocation)
+                continue;
             if (!allow_clear) {
                 const auto descriptor = surface->descriptor();
                 sample_pool_.retain(allocation, descriptor.width, descriptor.height);
             }
-            const bool duplicate = i + 1 < batch.size() && fence.get() >= 0;
-            ProgramTargetFence owned { duplicate ? dup(fence.get()) : fence.take() };
+            if (needs_fence[i])
+                --export_count;
+            const bool duplicate = needs_fence[i] && export_count && fence.get() >= 0;
+            ProgramTargetFence owned { releases[i] ? releases[i]->take() :
+                !needs_fence[i] ? -1 : duplicate ? dup(fence.get()) : fence.take() };
             if (duplicate && owned.get() < 0)
                 throw std::runtime_error("duplicate shader input fence");
-            std::function<bool(int)> publish =
-                [this, surface, allocation, inverted_vertical](int ready_fd) {
-                    return publish_program_target(surface, allocation, ready_fd, inverted_vertical);
+            AndroidImage::Publish publish;
+            if (allow_clear)
+                publish = [this, inverted_vertical](const auto& target, const auto& storage,
+                              int ready_fd, int covered_fd) {
+                    return publish_program_target(target, storage, ready_fd, inverted_vertical, covered_fd);
                 };
-            batch[i].image = make_android_program_target(shared_from_this(), surface,
-                std::shared_ptr<VulkanProgramTargetAllocation> { allocation, &allocation->image },
-                owned.take(), std::move(publish));
+            batch[i].image = std::make_shared<AndroidImage>(shared_from_this(), surface,
+                std::move(allocation), owned, flip_rows[i], std::move(publish));
         }
     }
 
+    VkResult VulkanGlesRenderer::prepare_program_signal(CommandSlot& slot)
+    {
+        auto& ready = slot.program_target_ready;
+        if (ready == VK_NULL_HANDLE) {
+            auto exported = make_vulkan_structure<VkExportSemaphoreCreateInfo>(
+                VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO);
+            exported.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+            auto semaphore = make_vulkan_structure<VkSemaphoreCreateInfo>(
+                VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
+            semaphore.pNext = &exported;
+            VkSemaphore created {};
+            const auto result = vkCreateSemaphore(device_, &semaphore, nullptr, &created);
+            if (result != VK_SUCCESS)
+                return result;
+            ready = created;
+        }
+        return VK_SUCCESS;
+    }
+
+    VkResult VulkanGlesRenderer::export_program_signal(CommandSlot& slot, int& fd)
+    {
+        auto info = make_vulkan_structure<VkSemaphoreGetFdInfoKHR>(
+            VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR);
+        info.semaphore = slot.program_target_ready;
+        info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        const auto result = get_semaphore_fd_(device_, &info, &fd);
+        slot.ready_export_failed = result != VK_SUCCESS;
+        return result;
+    }
+
+    int VulkanGlesRenderer::submit_program_release(PerfGlesSync sync, bool cache_only)
+    {
+        auto& slot = command_slot();
+        const auto prepared = prepare_program_signal(slot);
+        if (prepared != VK_SUCCESS && cache_only) {
+            flush_imports();
+            return -1;
+        }
+        require_success(prepared, "create shader input fence");
+        // An export can also submit unrelated deferred imports. Its signal
+        // covers all their FOREIGN releases, so keep a duplicate for those
+        // images instead of submitting a later fence-only handback.
+        const bool retain_release = !cache_only && std::ranges::any_of(slot.pending_imports,
+            [](const auto& pending) { return !pending.handed_back; });
+        submit_commands(false, PerfSubmitReason::GlesSync, VK_NULL_HANDLE,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, slot.program_target_ready, sync);
+        int fd = -1;
+        const auto result = export_program_signal(slot, fd);
+        if (cache_only) {
+            // Publication already succeeded. Failure to cache a wait simply
+            // takes the normal poll / fresh signal path on a later capture.
+            if (result == VK_SUCCESS)
+                slot.program_release.emplace(fd);
+            return -1;
+        }
+        require_success(result, "export shader input fence");
+        if (retain_release) {
+            const int copy = fd < 0 ? -1 : dup(fd);
+            if (fd < 0 || copy >= 0)
+                slot.program_release.emplace(copy);
+        }
+        return fd;
+    }
+
+    void VulkanGlesRenderer::publish_targets(GlesProgramRenderer& producer,
+        std::span<ProgramPublication*> batch, bool defer_import)
+    {
+        if (batch.empty())
+            return;
+        AndroidImport single;
+        constexpr std::size_t inline_imports = 8;
+        std::optional<std::array<AndroidImport, inline_imports>> local;
+        // Fence owners are immovable. Size overflow storage before installing
+        // the first leader pointer or invoking any publication callback.
+        std::vector<AndroidImport> overflow(batch.size() > inline_imports ? batch.size() : 0);
+        std::span<AndroidImport> imports { &single, 1 };
+        if (!overflow.empty())
+            imports = overflow;
+        else if (batch.size() > 1)
+            imports = std::span { local.emplace() }.first(batch.size());
+        AndroidImport* leader = nullptr;
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            auto& item = *batch[i];
+            auto& pending = imports[i];
+            pending.renderer = this;
+            pending.surface = item.surface;
+            item.succeeded = false;
+            // EGL still validates the FBO and retires its samples. Never hold
+            // the Vulkan mutex while entering EGL or exporting native fences.
+            struct Collect {
+                AndroidImport* previous;
+                ~Collect() { collecting_import_ = previous; }
+            } collect { std::exchange(collecting_import_, &pending) };
+            // Include EGL native-fence export and its implicit flush. The
+            // separate Vulkan import timer starts after this loop.
+            FrameWorkTimer timer { frame_work.publish_ns };
+            const GlesWorkTrace trace { "EGL publication fence" };
+            try {
+                pending.leader = leader;
+                const bool ready = leader ? producer.readback_after_fence(item.frame, item.key, leader->fence->get())
+                                          : producer.readback(item.frame, item.key);
+                if (ready && item.frame.host_surface == item.surface && pending.allocation &&
+                    (pending.fence || pending.leader)) {
+                    // All entries belong to one producer. No draw or other
+                    // context can intervene before the remaining exports.
+                    if (!leader && pending.fence && pending.fence->get() >= 0)
+                        leader = &pending;
+                    continue;
+                }
+            } catch (...) {
+                // Failure of one EGL export does not consume sibling targets.
+            }
+            pending.fence.reset();
+            pending.leader = nullptr;
+        }
+        submit_program_imports(imports, defer_import);
+        for (std::size_t i = 0; i < batch.size(); ++i)
+            batch[i]->succeeded = imports[i].accepted;
+    }
+
     bool VulkanGlesRenderer::publish_program_target(const std::shared_ptr<HostSurface>& surface,
-        std::shared_ptr<AndroidAllocation> allocation, int ready_fd,
-        bool inverted_vertical)
+        std::shared_ptr<AndroidAllocation> allocation, int ready_fd, bool inverted, int covered_fd)
+    {
+        ProgramTargetFence owned { ready_fd };
+        AndroidImport single;
+        auto& pending = collecting_import_ ? *collecting_import_ : single;
+        if (collecting_import_ && (pending.renderer != this ||
+                pending.surface != surface || pending.fence))
+            return false;
+        if (covered_fd >= 0) {
+            // Never accept a borrowed fd outside this producer's batch or
+            // treat a missing fence as an already-completed GPU submission.
+            if (!collecting_import_ || !pending.leader || !pending.leader->fence ||
+                pending.leader->fence->get() != covered_fd)
+                return false;
+        } else {
+            pending.leader = nullptr;
+            pending.fence.emplace(owned.take());
+        }
+        pending.surface = surface;
+        pending.allocation = std::move(allocation);
+        pending.inverted = inverted;
+        if (collecting_import_)
+            return true;
+        submit_program_imports({ &single, 1 });
+        return single.accepted;
+    }
+
+    void VulkanGlesRenderer::submit_program_imports(std::span<AndroidImport> imports, bool defer)
     {
         FrameWorkTimer timer { frame_work.publish_ns };
-        try {
-            std::lock_guard lock { mutex_ };
-            const auto descriptor = surface->descriptor();
-            auto& target = ensure_target(
-                surface->key(), descriptor.width, descriptor.height);
-            begin_commands();
-            snapshot_guest_target(target);
-            auto& slot = command_slot();
-            if (slot.program_target_written == VK_NULL_HANDLE) {
-                auto semaphore = make_vulkan_structure<VkSemaphoreCreateInfo>(
-                    VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
-                require_success(vkCreateSemaphore(device_, &semaphore, nullptr,
-                                    &slot.program_target_written),
-                    "create shader output fence");
+        const GlesWorkTrace trace { defer ? "Vulkan deferred AHB import" : "Vulkan immediate AHB import" };
+        std::lock_guard lock { mutex_ };
+        // Adjacent deferred IOSurface batches can join the same recording.
+        // Bound retained AHBs and keep one temporary semaphore for each
+        // independent EGL fence, including the earlier batches.
+        constexpr std::size_t max_deferred_imports = 8;
+        if (!defer || (imports_pending() &&
+                command_slot().pending_imports.size() + imports.size() > max_deferred_imports))
+            flush_imports();
+        // Resize may rotate the recording. Resolve every distinct destination
+        // before importing any semaphore or encoding a FOREIGN acquire.
+        std::size_t count = 0, fences = 0;
+        for (auto& pending : imports) {
+            if (!pending.fence && !pending.leader)
+                continue;
+            if (pending.fence)
+                ++fences;
+            const auto descriptor = pending.surface->descriptor();
+            auto& target = ensure_target(pending.surface->key(), descriptor.width, descriptor.height);
+            if (target.revision == std::numeric_limits<std::uint64_t>::max())
+                continue;
+            pending.target = &target;
+            ++count;
+        }
+        if (!count)
+            return;
+        begin_commands();
+        auto& slot = command_slot();
+        auto& waits = slot.program_target_written;
+        auto& stages = slot.program_wait_stages;
+        const auto preceding = slot.pending_imports.size();
+        const auto total = preceding + count;
+        slot.pending_imports.reserve(total);
+        const auto required_waits = slot.program_wait_count + fences;
+        waits.reserve(required_waits);
+        // The EGL fence precedes the FOREIGN ownership acquire as well as
+        // the blit. The legacy acquire barrier starts at TOP_OF_PIPE.
+        if (stages.size() < required_waits)
+            stages.resize(required_waits, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        slot.program_targets.reserve(slot.program_targets.size() + count);
+        guest_snapshots_.reserve(guest_snapshots_.size() + count);
+        while (waits.size() < required_waits) {
+            auto info = make_vulkan_structure<VkSemaphoreCreateInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
+            VkSemaphore semaphore {};
+            require_success(vkCreateSemaphore(device_, &info, nullptr, &semaphore),
+                "create shader output fence");
+            waits.push_back(semaphore);
+        }
+
+        for (auto& pending : imports) {
+            if (!pending.target)
+                continue;
+            auto& source = pending.leader ? *pending.leader : pending;
+            if (!source.waited) {
+                auto imported = make_vulkan_structure<VkImportSemaphoreFdInfoKHR>(
+                    VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR);
+                imported.semaphore = waits[slot.program_wait_count];
+                imported.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+                imported.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+                imported.fd = source.fence->get();
+                if (import_semaphore_fd_(device_, &imported) != VK_SUCCESS) {
+                    pending.target = nullptr; // The leader still owns the fd.
+                    continue;
+                }
+                static_cast<void>(source.fence->take());
+                source.waited = true;
+                ++slot.program_wait_count;
             }
-            slot.program_targets.push_back(allocation);
-            auto imported = make_vulkan_structure<VkImportSemaphoreFdInfoKHR>(
-                VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR);
-            imported.semaphore = slot.program_target_written;
-            imported.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
-            imported.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-            imported.fd = ready_fd;
-            require_success(import_semaphore_fd_(device_, &imported),
-                "import shader output fence");
-            ready_fd = -1;
+            auto& target = *pending.target;
+            slot.pending_imports.push_back({ &target, pending.allocation });
+            snapshot_guest_target(target);
+            // An immediate submit admits the image to its pool before the
+            // publication metadata below is committed.
+            target.kind = pending.surface->descriptor().kind;
+            // Pin the GPU allocation, not the registry lease which owns the
+            // renderer. Target retirement transfers the canonical image to
+            // RetiredResources with this submission's fence.
+            slot.program_targets.push_back(pending.allocation->image);
             end_render_pass();
             transition_image(slot.command, target.image.image, target.layout,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
                 VK_ACCESS_TRANSFER_WRITE_BIT);
+            // Leave TRANSFER_DST tracked. encode_copy and draw_host_texture
+            // transition from TRANSFER_WRITE to TRANSFER_READ or SHADER_READ
+            // in this very recording, including the opaque panel fast path.
             target.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            allocation->image.encode_publish(slot.command, target.image.image,
-                queue_family_, inverted_vertical);
-            submit_commands(
-                false, PerfSubmitReason::GlesSync, slot.program_target_written,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_NULL_HANDLE, PerfGlesSync::TargetImport);
+            // A proven final clear has no source pixels to read. Keep the
+            // EGL fence wait and storage pin, leaving the AHB in FOREIGN.
+            if (const auto solid = pending.allocation->final_clear)
+                clear_transfer_image(slot.command, target.image.image, *solid);
+            else
+                pending.allocation->image->encode_publish(slot.command, target.image.image,
+                    queue_family_, pending.inverted);
+        }
+        if (slot.pending_imports.size() == preceding)
+            return;
+        const auto release = batch_sequence_;
+        // Private FBOs are often consumed on the very next draw. Export
+        // their release in the import submission itself. Deferred scanout
+        // batches only need a signal when a capture actually requests one.
+        if (!defer && std::ranges::any_of(imports, [](const auto& item) {
+                return item.target && item.surface->descriptor().kind == PerfSurfaceKind::GlesRenderTarget;
+            }))
+            static_cast<void>(submit_program_release(PerfGlesSync::TargetImport, true));
+        else if (!defer || slot.pending_imports.size() - preceding != imports.size())
+            flush_imports();
+        else
+            slot.imports_published = true;
+        for (auto& pending : imports) {
+            if (!pending.target)
+                continue;
+            auto& target = *pending.target;
+            const auto& surface = pending.surface;
+            const auto& allocation = pending.allocation;
+            const auto descriptor = surface->descriptor();
             target.valid = true;
-            target.kind = descriptor.kind;
             ++frame_work.publishes;
-            program_pool_.retain(allocation, descriptor.width, descriptor.height);
-            // Publication replaces the entire image. A later partial CPU
-            // upload must preserve its GPU pixels outside that new damage.
             target.cpu_generation = surface->cpu_generation();
-            const HostRectangle damage { 0, 0, descriptor.width,
-                descriptor.height };
+            const HostRectangle damage { 0, 0, descriptor.width, descriptor.height };
             record_damage(target, damage);
+            // Only a final full clear survives publication. Never infer the
+            // result of a pass from the initial load of this allocation.
+            target.solid_color = allocation->final_clear;
+            allocation->image->initial_color.reset();
             allocation->gpu = surface->mark_gpu_write(damage);
             allocation->cpu = target.cpu_generation;
             allocation->incarnation = target.incarnation;
             allocation->revision = target.revision;
-            allocation->inverted = inverted_vertical;
+            allocation->release_serial = release;
+            allocation->inverted = pending.inverted;
             allocation->published = surface;
-            return true;
-        } catch (...) {
-            if (ready_fd >= 0)
-                close(ready_fd);
-            throw;
+            pending.accepted = true;
         }
     }
 #elif defined(__linux__)
@@ -5803,10 +6683,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 
         const HostRectangle full { 0, 0, descriptor.width, descriptor.height };
         const bool whole = rectangle == full;
-        const auto reader = whole ? destination.reader() : nullptr;
-        const bool full_overwrite = whole &&
-            (!reader || reader->ready()) &&
-            destination.work_succeeded(gles_executing_work_sequence());
+        const bool full_overwrite = whole && can_discard_contents(destination);
         SurfacePreparation destination_preparation;
         if (full_overwrite) {
             const auto versions = destination.generations();
@@ -5816,11 +6693,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             destination_preparation = capture_surface_preparation(destination);
         }
 
-        VkClearValue value { };
-        value.color.float32[0] = static_cast<float>((argb >> 16U) & 0xffU) / 255.0F;
-        value.color.float32[1] = static_cast<float>((argb >> 8U) & 0xffU) / 255.0F;
-        value.color.float32[2] = static_cast<float>(argb & 0xffU) / 255.0F;
-        value.color.float32[3] = static_cast<float>((argb >> 24U) & 0xffU) / 255.0F;
+        const auto value = argb_clear_value(argb);
         try {
             {
                 std::lock_guard lock { mutex_ };
@@ -5836,72 +6709,64 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 const auto gpu_generation = destination_preparation.gpu_generation;
                 const bool cpu_upload_was_needed = !target.valid ||
                     (cpu_generation > target.cpu_generation && cpu_generation > gpu_generation);
-                if (full_overwrite && cpu_upload_was_needed && cpu_generation >= gpu_generation) {
-                    begin_commands();
-                    snapshot_guest_target(target);
+                const bool replace_upload = full_overwrite && cpu_upload_was_needed &&
+                    cpu_generation >= gpu_generation;
+                if (!target.valid && !replace_upload)
+                    return false;
+                begin_commands();
+                snapshot_guest_target(target);
+                if (replace_upload) {
                     end_render_pass();
                     // Preserve previous render, copy and sampling accesses
                     // without loading the CPU image that this clear replaces.
                     const bool fresh = target.layout == VK_IMAGE_LAYOUT_UNDEFINED;
                     transition_image(command_slot().command, target.image.image, target.layout,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                         fresh ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                         fresh ? 0U : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-                        VK_ACCESS_TRANSFER_WRITE_BIT);
-                    VkImageSubresourceRange range { };
-                    range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-                    range.levelCount = 1;
-                    range.layerCount = 1;
-                    vkCmdClearColorImage(command_slot().command, target.image.image,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.color, 1, &range);
-                    target.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+                    target.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                     target.cpu_generation = cpu_generation;
                     target.valid = true;
                     target.direct_read_since_cache = false;
-                } else {
-                    if (!target.valid)
-                        return false;
-                    begin_commands();
-                    snapshot_guest_target(target);
-                    if (render_pass_open_ &&
-                        (render_pass_target_ != destination.key() ||
-                            render_pass_framebuffer_ != target.framebuffer)) {
-                        end_render_pass();
+                }
+                if (render_pass_open_ && (render_pass_target_ != destination.key() ||
+                        render_pass_framebuffer_ != target.framebuffer ||
+                        target.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL))
+                    end_render_pass();
+                const bool clear_on_load = whole && !render_pass_open_;
+                if (!render_pass_open_) {
+                    prepare_color_attachment(command_slot().command, target);
+                    auto begin = make_vulkan_structure<VkRenderPassBeginInfo>(
+                        VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
+                    begin.renderPass = clear_on_load ? clear_render_pass_ : render_pass_;
+                    begin.framebuffer = target.framebuffer;
+                    begin.renderArea.extent = { descriptor.width, descriptor.height };
+                    if (clear_on_load) {
+                        begin.clearValueCount = 1;
+                        begin.pClearValues = &value;
                     }
-                    if (target.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-                        end_render_pass();
-                        prepare_color_attachment(command_slot().command, target);
-                    }
-                    if (!render_pass_open_) {
-                        auto begin = make_vulkan_structure<VkRenderPassBeginInfo>(
-                            VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
-                        begin.renderPass = render_pass_;
-                        begin.framebuffer = target.framebuffer;
-                        begin.renderArea.extent = { descriptor.width,
-                            descriptor.height };
-                        vkCmdBeginRenderPass(command_slot().command, &begin,
-                            VK_SUBPASS_CONTENTS_INLINE);
-                        render_pass_open_ = true;
-                        render_pass_framebuffer_ = begin.framebuffer;
-                        render_pass_target_ = destination.key();
-                    }
+                    vkCmdBeginRenderPass(command_slot().command, &begin, VK_SUBPASS_CONTENTS_INLINE);
+                    render_pass_open_ = true;
+                    render_pass_framebuffer_ = begin.framebuffer;
+                    render_pass_target_ = destination.key();
+                }
+                const VkRect2D bounds { { rectangle.x, rectangle.y }, { rectangle.width, rectangle.height } };
+                if (!clear_on_load) {
                     VkClearAttachment attachment { };
                     attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
                     attachment.colorAttachment = 0;
                     attachment.clearValue = value;
-                    VkClearRect clear { };
-                    clear.rect.offset = { rectangle.x, rectangle.y };
-                    clear.rect.extent = { rectangle.width, rectangle.height };
-                    clear.layerCount = 1;
+                    const VkClearRect clear { bounds, 0, 1 };
                     vkCmdClearAttachments(
                         command_slot().command, 1, &attachment, 1, &clear);
-                    if (isolate_feedback_)
-                        track_color_write(clear.rect);
                 }
+                if (isolate_feedback_)
+                    track_color_write(bounds);
+                const bool uniform = whole || target.solid_color == argb;
                 record_damage(target, rectangle);
-                if (!rectangle.x && !rectangle.y && rectangle.width == descriptor.width &&
-                    rectangle.height == descriptor.height)
+                if (uniform)
                     target.solid_color = argb;
             }
             destination.mark_gpu_synchronized(
@@ -5912,7 +6777,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             last_failure_reason_.store(
                 PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
             std::lock_guard lock { mutex_ };
-            static_cast<void>(wait_device_idle());
             discard_commands();
             return false;
         }
@@ -6087,7 +6951,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             last_failure_reason_.store(
                 PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
             std::lock_guard lock { mutex_ };
-            static_cast<void>(wait_device_idle());
             discard_commands();
             return false;
         }
@@ -6228,7 +7091,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             last_failure_reason_.store(
                 PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
             std::lock_guard lock { mutex_ };
-            static_cast<void>(wait_device_idle());
             discard_commands();
             return false;
         }
@@ -6240,7 +7102,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::span<const GpuVertex> vertices, HostRectangle viewport,
         HostRectangle scissor, HostCompositeMode mode,
         std::uint8_t global_alpha, VkSampler sampler, bool ordered_quad,
-        std::optional<HostRectangle> source_clamp, bool panel, bool opaque)
+        std::optional<HostRectangle> source_clamp, bool panel, bool opaque,
+        const VkClearValue* panel_clear)
     {
         if (vertices.size() < 3 || (ordered_quad && vertices.size() != 6) ||
             vertices.size() >
@@ -6301,7 +7164,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         // color, depth and stencil attachments for the same target. Layout
         // transitions still require a barrier outside the render pass.
         if (render_pass_open_ &&
-            (render_pass_target_ != destination_key ||
+            (panel_clear || render_pass_target_ != destination_key ||
                 render_pass_framebuffer_ != framebuffer ||
                 source.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
                 destination.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL))
@@ -6330,7 +7193,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             auto render_begin = make_vulkan_structure<VkRenderPassBeginInfo>(
                 VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
             std::array<VkClearValue, 2> clear_values { };
-            if (panel) {
+            if (panel_clear) {
+                render_begin.clearValueCount = 1;
+                render_begin.pClearValues = panel_clear;
+            } else if (panel) {
                 clear_values[0].color.float32[3] = 1.0F;
                 render_begin.clearValueCount = 1;
                 render_begin.pClearValues = clear_values.data();
@@ -6338,7 +7204,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 render_begin.clearValueCount = 2;
                 render_begin.pClearValues = clear_values.data();
             }
-            render_begin.renderPass =
+            render_begin.renderPass = panel_clear ? clear_render_pass_ :
                 panel ? panel_pass_ : ordered_quad ? stencil_render_pass_ : render_pass_;
             render_begin.framebuffer = framebuffer;
             render_begin.renderArea.extent = { destination_descriptor.width,
@@ -6404,7 +7270,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         HostSurface& destination, HostRectangle source_rectangle,
         HostRectangle destination_rectangle, HostCompositeMode mode,
         std::uint8_t global_alpha, HostFilter filter, HostRotation rotation,
-        std::optional<HostRectangle> clip, const ColorBlit* transfer)
+        std::optional<HostRectangle> clip, const ColorBlit* transfer,
+        const VkClearValue* panel_clear)
     {
         const bool flip = rotation == HostRotation::FlipVertical;
         const bool flip_x = transfer && transfer->flip_x;
@@ -6459,8 +7326,18 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             static_cast<std::uint32_t>(scissor_bottom - scissor_top) };
 
         auto source_preparation = capture_surface_preparation(source);
-        const bool overwrite = transfer && scissor_rectangle ==
-            HostRectangle { 0, 0, destination_descriptor.width, destination_descriptor.height };
+        // The panel's opaque copy and preservation copy replace all pixels
+        // of a leased scanout. Avoid uploading its obsolete CPU shadow.
+        const bool scanout_copy = destination_descriptor.kind == PerfSurfaceKind::Scanout &&
+            mode == HostCompositeMode::Copy && global_alpha == 255 && !clip &&
+            rotation == HostRotation::Identity && filter == HostFilter::Nearest;
+        const HostRectangle full { 0, 0, destination_descriptor.width, destination_descriptor.height };
+        if (panel_clear && (scissor_rectangle != full || transfer ||
+                mode != HostCompositeMode::PremultipliedSourceOver ||
+                destination_descriptor.kind != PerfSurfaceKind::Scanout))
+            return false;
+        const bool overwrite = scissor_rectangle == full &&
+            (transfer || scanout_copy || (panel_clear && can_discard_contents(destination)));
         SurfacePreparation destination_preparation;
         if (overwrite) {
             const auto versions = destination.generations();
@@ -6484,7 +7361,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     destination_preparation.cpu_generation,
                     destination_preparation.gpu_generation,
                     std::move(destination_preparation.cpu_damage));
-                if (!source_target.valid || (!overwrite && !destination_target.valid))
+                // Preserve the full fill's failure on a lost GPU-only
+                // binding. A failed deferred import cannot supply a baseline.
+                if (!source_target.valid || (!destination_target.valid &&
+                        (!overwrite || (panel_clear && destination_preparation.gpu_generation >
+                            destination_preparation.cpu_generation))))
                     return false;
                 // Both rectangles are in bounds, so a full extent implies zero origin.
                 const bool same_size = source_rectangle.width == destination_rectangle.width &&
@@ -6583,75 +7464,58 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                             destination_rectangle, scissor_rectangle, mode,
                             global_alpha, transfer ? (filter == HostFilter::Linear
                                 ? host_linear_sampler_ : host_clamp_sampler_) : source_target.image.sampler,
-                            false, {}, false, opaque))
+                            false, {}, false, opaque, panel_clear))
                         return false;
                 } else {
                     begin_commands();
                     source_target.last_use_serial = batch_sequence_;
                     snapshot_guest_target(destination_target);
                     end_render_pass();
-                    if (source_target.layout !=
-                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                    // Both independent images enter the same transfer. Issue
+                    // one dependency, keeping each image's access masks and
+                    // the WAW barrier for a repeated transfer destination.
+                    std::array<VkImageMemoryBarrier, 2> barriers;
+                    std::uint32_t barrier_count = 0;
+                    VkPipelineStageFlags stages = 0;
+                    const auto prepare = [&](Target& target, VkImageLayout layout, VkAccessFlags access) {
+                        auto& barrier = barriers[barrier_count++];
+                        barrier = make_vulkan_structure<VkImageMemoryBarrier>(
+                            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
+                        barrier.image = target.image.image;
+                        barrier.oldLayout = target.layout;
+                        barrier.newLayout = layout;
+                        barrier.dstAccessMask = access;
+                        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+                        switch (target.layout) {
+                        case VK_IMAGE_LAYOUT_UNDEFINED:
+                            stages |= VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+                            break;
+                        case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+                            stages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+                            barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                            break;
+                        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+                            stages |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+                            barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                            break;
+                        default:
+                            stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+                            barrier.srcAccessMask = target.layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                                ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+                            break;
+                        }
+                        target.layout = layout;
+                    };
+                    if (source_target.layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
                         snapshot_guest_target(source_target);
-                        VkPipelineStageFlags source_stage =
-                            VK_PIPELINE_STAGE_TRANSFER_BIT;
-                        VkAccessFlags source_access =
-                            source_target.layout ==
-                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-                                ? VK_ACCESS_TRANSFER_WRITE_BIT
-                                : VK_ACCESS_TRANSFER_READ_BIT;
-                        if (source_target.layout ==
-                            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-                            source_stage =
-                                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-                            source_access =
-                                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
-                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-                        } else if (source_target.layout ==
-                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-                            source_stage =
-                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-                            source_access = VK_ACCESS_SHADER_READ_BIT;
-                        }
-                        transition_image(command_slot().command,
-                            source_target.image.image, source_target.layout,
-                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, source_stage,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT, source_access,
-                            VK_ACCESS_TRANSFER_READ_BIT);
-                        source_target.layout =
-                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                        prepare(source_target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT);
                     }
-                    // A repeated transfer destination still needs a WAW barrier.
-                    {
-                        VkPipelineStageFlags source_stage =
-                            VK_PIPELINE_STAGE_TRANSFER_BIT;
-                        VkAccessFlags source_access =
-                            destination_target.layout ==
-                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-                                ? VK_ACCESS_TRANSFER_READ_BIT
-                                : VK_ACCESS_TRANSFER_WRITE_BIT;
-                        if (destination_target.layout ==
-                            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-                            source_stage =
-                                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-                            source_access =
-                                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
-                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-                        } else if (destination_target.layout ==
-                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-                            source_stage =
-                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-                            source_access = VK_ACCESS_SHADER_READ_BIT;
-                        }
-                        transition_image(command_slot().command,
-                            destination_target.image.image,
-                            destination_target.layout,
-                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, source_stage,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT, source_access,
-                            VK_ACCESS_TRANSFER_WRITE_BIT);
-                        destination_target.layout =
-                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                    }
+                    prepare(destination_target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT);
+                    vkCmdPipelineBarrier(command_slot().command, stages, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, 0, nullptr, 0, nullptr, barrier_count, barriers.data());
 
                     if (same_size && !flip && !flip_x) {
                         VkImageCopy copy { };
@@ -6729,7 +7593,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             last_failure_reason_.store(
                 PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
             std::lock_guard lock { mutex_ };
-            static_cast<void>(wait_device_idle());
             discard_commands();
             return false;
         }
@@ -6835,7 +7698,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             last_failure_reason_.store(
                 PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
             std::lock_guard lock { mutex_ };
-            static_cast<void>(wait_device_idle());
             discard_commands();
             return false;
         }
@@ -6846,6 +7708,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
     {
         const auto gpu_generation = surface.gpu_generation();
         std::lock_guard lock { mutex_ };
+        try {
+            const_cast<VulkanGlesRenderer*>(this)->flush_imports();
+        } catch (...) {
+            return {};
+        }
         const auto found = targets_.find(surface.key());
         if (found == targets_.end() || !found->second.valid)
             return { };
@@ -7561,20 +8428,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         const auto pixels = mip->upload_pixels(scratch);
                         if (pixels.size() != std::size_t { mip->width } * mip->height)
                             return false;
-                        const auto first = static_cast<std::size_t>(area.y) * mip->width +
-                                           static_cast<std::size_t>(area.x);
-                        const auto size = std::size_t { area.width } * area.height;
-                        const auto* data = pixels.data() + first;
-                        std::vector<std::uint32_t> packed;
-                        if (area.width != mip->width) {
-                            packed.resize(size);
-                            for (std::size_t row = 0; row < area.height; ++row)
-                                std::copy_n(data + row * mip->width, area.width,
-                                    packed.data() + row * area.width);
-                            data = packed.data();
-                        }
-                        upload(commands.staging, data, size * sizeof(*data), mip_offset);
-                        mip_offset += size * sizeof(*data);
+                        upload_rectangle(commands.staging, mip_offset, pixels.data(), mip->width, area);
+                        mip_offset += VkDeviceSize { area.width } * area.height * sizeof(std::uint32_t);
                     }
                 }
                 commands.staging_bytes_used = offset + byte_count;
@@ -8000,13 +8855,21 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         } catch (...) {
             last_failure_reason_.store(
                 PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
-            wait_device_idle();
             discard_commands();
             return false;
         }
     }
 
 } // namespace
+
+#if defined(__ANDROID__)
+GlesProgramImageState* vulkan_program_image_state(GlesProgramTarget& target) noexcept
+{
+    // AndroidImage is final. An exact type check keeps legacy AHB targets
+    // on their original path without a multiple-inheritance RTTI traversal.
+    return typeid(target) == typeid(AndroidImage) ? static_cast<AndroidImage*>(&target) : nullptr;
+}
+#endif
 
 std::unique_ptr<GlesRenderer> create_vulkan_gles_renderer(
     const std::filesystem::path& pipeline_cache,

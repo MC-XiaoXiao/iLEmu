@@ -28,6 +28,7 @@
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace ilemu {
@@ -139,14 +140,16 @@ struct XnuScheduledSlice {
 };
 
 struct XnuThreadSchedulingInfo {
+    // Candidate selection reads this prefix together on every queue visit.
+    XnuThreadState state { XnuThreadState::Waiting };
+    bool realtime { };
+    std::int32_t scheduled_priority { xnu::scheduler::default_base_priority };
+    std::uint64_t realtime_deadline { };
+    std::optional<std::size_t> bound_processor;
     std::int32_t effective_base_priority { };
     std::uint32_t user_promotions { };
     XnuUserPromotionToken user_promotion;
-    XnuThreadState state { XnuThreadState::Waiting };
     std::int32_t base_priority { xnu::scheduler::default_base_priority };
-    std::int32_t scheduled_priority {
-        xnu::scheduler::default_base_priority
-    };
     XnuThreadQosPolicy requested_qos;
     // QoS donations never overwrite the requested base priority.
     std::optional<std::int32_t> qos_override_priority;
@@ -156,18 +159,15 @@ struct XnuThreadSchedulingInfo {
     std::uint64_t scheduling_usage { };
     std::uint64_t cpu_usage { };
     std::uint64_t scheduler_stamp { };
-    std::optional<std::size_t> bound_processor;
     std::optional<std::size_t> last_processor;
     std::uint64_t realtime_period { };
     std::uint64_t realtime_computation { };
     std::uint64_t realtime_constraint { };
-    std::uint64_t realtime_deadline { };
     std::uint64_t computation_metered { };
     std::uint64_t failsafe_release_tick { };
     std::uint32_t remaining_timeslices { };
     std::optional<std::size_t> timeslice_processor;
     bool timeshare { true };
-    bool realtime { };
     bool realtime_preemptible { };
     bool failsafe { };
     bool depressed { };
@@ -364,12 +364,92 @@ public:
     // though reserve_native_slice cannot take it. Return true to stop early.
     template<class Visit>
     void visit_native_candidates(Visit visit, std::size_t queue_limit,
-        std::optional<XnuThreadId> preferred) const
+        std::optional<XnuThreadId> preferred, std::optional<std::uint32_t> only_process = {}) const
     {
-        visit_candidates([&](const ThreadRecord& record) {
-            return !record.execution_pending &&
-                visit(queue_candidate(record), record.info.bound_processor);
-        }, queue_limit, preferred);
+        if (!runnable_count_ || (!queue_limit && !preferred))
+            return;
+        const auto candidate = [&](const ThreadRecord& record) -> bool {
+            if (record.execution_pending)
+                return false;
+            // Admission can request the original runnable age as well.
+            // Reprioritizing a queued thread changes its FIFO key only.
+            if constexpr (requires { visit(queue_candidate(record), record.info.bound_processor); })
+                return visit(queue_candidate(record), record.info.bound_processor);
+            else
+                return visit(queue_candidate(record), record.info.bound_processor, record.runnable_enqueue_sequence);
+        };
+        if (runnable_count_ == 1) {
+            const auto& only = *age_order_.first;
+            if ((!only_process || *only_process == only.id.process) && (queue_limit || preferred == only.id))
+                candidate(only);
+            return;
+        }
+        // With one exact pick and just one peer, the local/global queue
+        // walk can only return the other record. Respect the extra pick
+        // even when the speculative budget is zero or its token is busy.
+        if (runnable_count_ == 2 && preferred && !only_process) {
+            const auto* a = age_order_.first;
+            const auto* b = age_order_.last;
+            if (b->id == *preferred)
+                std::swap(a, b);
+            if (a->id == *preferred) {
+                if (!candidate(*a) && queue_limit)
+                    candidate(*b);
+                return;
+            }
+        }
+        if (!queue_limit) {
+            if (!only_process || preferred->process == *only_process) {
+                if (const auto* pick = queued_pick(*preferred))
+                    candidate(*pick);
+            }
+            return;
+        }
+        if (!only_process) {
+            visit_candidates(candidate, queue_limit, preferred);
+            return;
+        }
+        // Only one VM can use a reserved control slot. Its rank list covers
+        // bound and unbound records, including an arbitrarily deep exact pick.
+        const auto* task = find_task_history(*only_process);
+        if (!task || !task->rank.first)
+            return;
+        auto* item = task->rank.first;
+        if (preferred && preferred->process == only_process) {
+            if (item->id == *preferred) {
+                if (candidate(*item))
+                    return;
+                item = item->rank.next;
+            } else if (const auto found = threads_.find(*preferred);
+                       found != threads_.end() && found->second.queued && candidate(found->second)) {
+                return;
+            }
+        }
+        for (; item && queue_limit; item = item->rank.next) {
+            if (item->id != preferred && (candidate(*item) || !--queue_limit))
+                return;
+        }
+    }
+
+    // A suspended and resumed carrier may be queued before its old token
+    // commits. Skip it, and VMs without a free placement, for this grant only.
+    template<class Eligible>
+    [[nodiscard]] std::optional<XnuThreadId> oldest_native_candidate(
+        std::optional<XnuThreadId> yielded, Eligible eligible) const
+    {
+        for (auto* item = age_order_.first; item; item = item->age.next)
+            if (!item->execution_pending && item->id != yielded && eligible(item->id))
+                return item->id;
+        return {};
+    }
+
+    [[nodiscard]] bool has_native_candidate(std::uint32_t pid) const
+    {
+        const auto* task = find_task_history(pid);
+        for (auto* item = task ? task->rank.first : nullptr; item; item = item->rank.next)
+            if (!item->execution_pending)
+                return true;
+        return false;
     }
 
     // Read-only dispatch hint. Search only queued records, preserving local
@@ -431,6 +511,13 @@ public:
     void synchronize_time(std::uint64_t elapsed_ticks);
 
     [[nodiscard]] bool contains(XnuThreadId thread) const;
+    [[nodiscard]] bool idle_waiter(XnuThreadId thread) const
+    {
+        const auto found = threads_.find(thread);
+        return found != threads_.end() && !found->second.execution_pending &&
+            !found->second.host_await && !found->second.wake_pending &&
+            found->second.info.state == XnuThreadState::Waiting;
+    }
     // The dispatch path needs only a small projection of the accounting record.
     struct DispatchInfo {
         XnuThreadState state;
@@ -507,6 +594,17 @@ public:
         std::optional<XnuThreadId> excluded = std::nullopt) const;
     [[nodiscard]] std::optional<XnuThreadId> oldest_runnable_thread(
         std::span<const XnuThreadId> candidates) const;
+    // An indexed set of many provider PIDs can probe the shorter global
+    // age list. Include pending records just like oldest_runnable_thread.
+    template<class Contains>
+    [[nodiscard]] std::optional<XnuThreadId> oldest_runnable_matching(
+        Contains contains, std::optional<XnuThreadId> excluded = {}) const
+    {
+        for (auto* item = age_order_.first; item; item = item->age.next)
+            if (item->id != excluded && contains(item->id.process))
+                return item->id;
+        return {};
+    }
     // A bounded foreground handoff can depend on a lower-priority worker in
     // another task. Query FIFO runnable age without changing guest priority,
     // quantum, queue membership or eligibility.
@@ -587,6 +685,7 @@ private:
         bool execution_pending { };
         // A partially used quantum stays at the queue head.
         bool front_continuation { };
+        std::int32_t queued_priority { };
         XnuThreadSchedulingInfo info;
         std::int32_t importance { };
         std::int32_t legacy_daemon_saved_importance { };
@@ -596,13 +695,16 @@ private:
         XnuSchedulerLoad::Bucket load_bucket { XnuSchedulerLoad::Bucket::Fixed };
         XnuRealtimePolicy realtime_policy;
         std::uint64_t execution_token { };
-        std::int32_t queued_priority { };
+        // Enqueue and FIFO age comparisons also update both intrusive
+        // indices. Keep their keys, links and task pointer together.
         std::uint64_t runnable_enqueue_sequence { };
+        Links age, rank;
+        TaskHistory* task {};
+        std::optional<std::size_t> queued_processor;
         std::chrono::steady_clock::time_point enqueued_at;
         std::uint64_t runnable_generation { };
         std::optional<RealtimeQueueKey> realtime_queue_key;
         std::optional<std::uint32_t> priority_usage_shift;
-        std::optional<std::size_t> queued_processor;
         std::optional<std::uint64_t> depression_deadline;
         std::uint32_t suspend_count { };
         std::array<std::uint32_t,
@@ -617,8 +719,6 @@ private:
         bool failsafe_saved_realtime { };
         std::size_t usage_index { no_usage_index };
         RealtimeQueue::node_type realtime_node;
-        Links age, rank;
-        TaskHistory* task {};
         void index_rank();
         void refresh_rank();
     };
@@ -640,6 +740,19 @@ private:
             record.info.bound_processor.has_value() };
     }
 
+    const ThreadRecord* queued_pick(XnuThreadId preferred) const
+    {
+        if (age_order_.first && age_order_.first->id == preferred)
+            return age_order_.first;
+        if (preferred.process < task_history_direct_.size()) {
+            const auto* task = task_history_direct_[preferred.process];
+            if (task && task->rank.first && task->rank.first->id == preferred)
+                return task->rank.first;
+        }
+        const auto found = threads_.find(preferred);
+        return found != threads_.end() && found->second.queued ? &found->second : nullptr;
+    }
+
     template<class Visit>
     void visit_candidates(Visit visit, std::size_t queue_limit,
         std::optional<XnuThreadId> preferred) const
@@ -652,12 +765,12 @@ private:
         }
         const ThreadRecord* pick = nullptr;
         if (preferred) {
-            const auto found = threads_.find(*preferred);
-            if (found != threads_.end() && found->second.queued) {
-                pick = &found->second;
-                if (visit(*pick))
-                    return;
-            }
+            // Policy commonly selects the task's highest-ranked runnable
+            // thread. The rank list contains queued records only. A different
+            // hint (or a large pid) still uses the exact thread lookup.
+            pick = queued_pick(*preferred);
+            if (pick && visit(*pick))
+                return;
         }
         if (!queue_limit)
             return;
@@ -673,8 +786,35 @@ private:
                     break;
             }
         }
-        if (processor_set_run_queue_.count)
-            scan_queue(processor_set_run_queue_, queue_limit, pick, visit);
+        const auto& queue = processor_set_run_queue_;
+        if (!queue.count || (queue.count == 1 && pick && !pick->queued_processor))
+            return;
+        // Native refills usually exhaust several ordinary priority bands.
+        // Local queues are already consumed. Walk only populated shared
+        // FIFOs, without a per-record realtime test or speculative counter.
+        if (queue_limit >= queue.count && queue.high_queue < xnu::scheduler::realtime_queue_priority) {
+            auto priority = static_cast<std::size_t>(queue.high_queue);
+            auto left = queue.count;
+            for (;;) {
+                for (const auto& record : queue.queues[priority])
+                    if (&record != pick && visit(record))
+                        return;
+                left -= queue.counts[priority];
+                if (!left)
+                    return;
+                priority = next_priority(queue, priority);
+            }
+        }
+        scan_queue(queue, queue_limit, pick, visit);
+    }
+
+    static std::size_t next_priority(const RunQueue& queue, std::size_t priority)
+    {
+        auto word = priority / 32U;
+        auto bits = queue.bitmap[word] & ((std::uint32_t { 1 } << (priority % 32U)) - 1U);
+        while (!bits)
+            bits = queue.bitmap[--word];
+        return word * 32U + static_cast<unsigned>(std::bit_width(bits) - 1);
     }
 
     // The preferred record is extra to each queue's speculative budget.
@@ -718,11 +858,7 @@ private:
             left -= count;
             if (!left)
                 return nullptr;
-            auto word = priority / 32U;
-            auto bits = queue.bitmap[word] & ((std::uint32_t { 1 } << (priority % 32U)) - 1U);
-            while (!bits)
-                bits = queue.bitmap[--word];
-            priority = word * 32U + static_cast<unsigned>(std::bit_width(bits) - 1);
+            priority = next_priority(queue, priority);
         }
     }
 

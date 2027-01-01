@@ -118,6 +118,7 @@ public:
         return completed_mask_.load(std::memory_order_acquire) != 0 ||
             completed_count_.load(std::memory_order_acquire) != 0;
     }
+    [[nodiscard]] bool has_completed_async_in_mask(std::uint64_t channel_mask) const noexcept;
     void try_collect_completed(std::vector<std::size_t>& completed);
     void interrupt_channel(std::size_t channel);
     void wait_any(std::chrono::steady_clock::time_point deadline,

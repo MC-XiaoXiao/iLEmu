@@ -53,6 +53,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <boost/container/flat_map.hpp>
+#include <boost/container/small_vector.hpp>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -69,6 +71,7 @@
 #include <shared_mutex>
 #include <span>
 #include <string>
+#include <tsl/robin_map.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -326,6 +329,8 @@ struct PendingMachReceive {
     // that ipc_mqueue_post would select, rather than whichever emulated CPU is
     // polled first.
     std::uint64_t wait_queue_sequence { };
+    // Set when inserted into PendingMachReceives, alongside its object index.
+    std::uint16_t queue_bucket { };
 };
 
 struct PendingKevent {
@@ -1536,8 +1541,26 @@ struct KernelSharedState {
     // N51 configures CGA quiet mode. This setting is separate from SEND's
     // active state, which requires CGA setup in the IPv6 protocol backend.
     std::uint32_t ipv6_send_configured_mode { 1 };
-    std::shared_ptr<darwin::necp::Clients> network_policy_clients {
-        std::make_shared<darwin::necp::Clients>()
+    // Policy refresh is the only producer of *new* results for attached
+    // NECP knotes. Initial clients are visible only at attach/touch. Keep
+    // select/poll on the general descriptor epoch for their different
+    // treatment of initial results and drains.
+    struct NetworkPolicyClients : darwin::necp::Clients {
+        std::shared_ptr<IoObjectGeneration> events;
+        const std::uint32_t object { allocate_io_object_id() };
+        std::atomic_uint64_t revision { 1 };
+        bool refresh(const Evaluator& evaluate)
+        {
+            if (!Clients::refresh(evaluate))
+                return false;
+            revision.fetch_add(1, std::memory_order_release);
+            if (events)
+                events->note_enqueue(object);
+            return true;
+        }
+    };
+    std::shared_ptr<NetworkPolicyClients> network_policy_clients {
+        std::make_shared<NetworkPolicyClients>()
     };
     std::map<std::string, NetworkInterface> network_interfaces {
         { "lo0", { darwin::network::interface_flag_loopback |
@@ -1581,10 +1604,73 @@ struct KernelSharedState {
     std::uint32_t next_mach_object { first_synthetic_mach_object };
     std::uint32_t default_processor_set_name_object { };
     std::uint32_t default_processor_set_control_object { };
-    xnu::ipc::MachNamespaceTable mach_namespaces;
+    // Keep the registry alive until the last ipc_space has retired its
+    // one-shot name wake. All changes are serialized under mach_mutex.
+    xnu::ipc::ReceiveQueueGeneration mach_queue_generation;
+    xnu::ipc::IndexedMachNamespaceTable mach_namespaces;
+    // Under mach_mutex. Colliding PIDs only rebuild an extra wait list.
+    // A queue enqueue epoch misses ticket cancellation and MAKE_SEND_ONCE.
+    struct MachWaitChanges {
+        std::array<std::uint64_t, 256> tasks {};
+        std::uint64_t membership {};
+        // Only a published, pending display owner can have a cached FIFO
+        // observation. The masks are writer-only under mach_mutex. Hash
+        // collisions invalidate an extra snapshot, never suppress a wake.
+        std::uint64_t display_owners {}, display_ports {};
+        std::atomic_uint64_t display_ipc { 1 };
+        static constexpr std::uint64_t port_bit(std::uint32_t object)
+        {
+            return std::uint64_t { 1 } << ((object ^ (object >> 8U)) & 63U);
+        }
+        void change_receiver(std::uint32_t pid)
+        {
+            if (display_owners & display_owner_bit(pid))
+                display_ipc.fetch_add(1, std::memory_order_release);
+        }
+        void change_port(std::uint32_t object)
+        {
+            if (display_ports && (!object || (display_ports & port_bit(object))))
+                display_ipc.fetch_add(1, std::memory_order_release);
+        }
+        std::uint64_t& task(std::uint32_t pid) { return tasks[pid % tasks.size()]; }
+    } mach_wait_changes;
+    struct MachWaitProviderCache {
+        struct Object {
+            explicit Object(std::uint32_t object) : id(object) {}
+            std::uint32_t id;
+            bool truncated {};
+            std::uint64_t revision {};
+            boost::container::small_vector<std::uint32_t, 1> holders;
+        };
+        std::uint32_t sender {};
+        std::uint64_t task_generation {}, membership {}, names {};
+        std::optional<std::uint64_t> earliest_wait_deadline;
+        boost::container::small_vector<Object, 4> objects;
+        bool truncated {};
+        bool valid {};
+        // A pure receive pass can reuse the ordered holder list without
+        // probing the sender map for blocked sends and queued assertions.
+        bool receives_only {};
+        std::uint64_t outgoing {};
+    };
     // Global ipc_port objects. Per-task names and rights live exclusively in
     // MachNamespaceTable and resolve to keys in this table.
-    xnu::ipc::PortObjectTable mach_port_objects;
+    struct MachPortObjects : xnu::ipc::PortObjectTable {
+        MachWaitChanges& changes;
+        // Only the first token can add a candidate. Recheck surviving
+        // candidates live on release, destruction and receive-right loss.
+        void make_send_once(std::uint32_t object)
+        {
+            auto* port = find(object);
+            if (port && ++port->send_once_rights == 1U)
+                ++changes.task(port->receive_owner);
+        }
+        [[nodiscard]] bool set_receive_owner(std::uint32_t object, std::uint32_t owner)
+        {
+            ++changes.task(owner);
+            return PortObjectTable::set_receive_owner(object, owner);
+        }
+    } mach_port_objects { {}, mach_wait_changes };
     // XNU exposes an opaque context value on receive rights. The value
     // follows the ipc_port object when its receive right moves between tasks.
     std::unordered_map<std::uint32_t, std::uint64_t> mach_port_contexts;
@@ -1611,20 +1697,37 @@ struct KernelSharedState {
         std::uint32_t set_object { };
         std::uint64_t wait_queue_sequence { };
     };
-    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> mach_port_sets;
+    // Synthetic object IDs advance by 0x100. Fold those bits into the
+    // power-of-two table index. No set iterator escapes a locked operation.
+    struct MachObjectHash {
+        std::size_t operator()(std::uint32_t object) const noexcept
+        {
+            return object ^ (object >> 8U);
+        }
+    };
+    template<class T>
+    using MachObjectMap = tsl::robin_map<std::uint32_t, T, MachObjectHash>;
+    MachObjectMap<std::vector<std::uint32_t>> mach_port_sets;
     // XNU links a port's wait queue to every containing port-set wait
     // queue. The links share FIFO order with direct receive waiters, so the
     // reverse topology and its insertion sequence are semantic state rather
     // than a derived lookup cache.
-    std::unordered_map<std::uint32_t, std::vector<MachPortSetLink>>
-        mach_port_set_links_by_member;
+    MachObjectMap<std::vector<MachPortSetLink>> mach_port_set_links_by_member;
     // XNU keeps a prepost queue for each port set. A member is linked
     // while its message queue is non-empty and is moved to the tail after a
     // receive, so a busy timer port cannot starve an input port in the same
     // set. Keep this ready-member order separate from the membership order
     // returned by mach_port_get_set_status.
-    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>>
-        mach_port_set_preposts;
+    using MachPreposts = boost::container::small_vector<std::uint32_t, 2>;
+    MachObjectMap<MachPreposts> mach_port_set_preposts;
+    void rotate_mach_prepost_locked(std::uint32_t set, MachPreposts& posts, MachPreposts::iterator member)
+    {
+        // Selection rotates even if MACH_RCV_LARGE leaves the head queued.
+        if (posts.size() > 1U) {
+            std::rotate(member, member + 1, posts.end());
+            mach_queue_generation.note_enqueue(set);
+        }
+    }
     std::uint64_t next_mach_wait_queue_sequence { 1 };
 
     [[nodiscard]] std::uint64_t allocate_mach_wait_queue_sequence_locked()
@@ -1639,6 +1742,7 @@ struct KernelSharedState {
 
     [[nodiscard]] bool create_mach_port_set_locked(std::uint32_t set_object)
     {
+        ++mach_wait_changes.membership;
         return mach_port_sets.try_emplace(set_object).second;
     }
 
@@ -1651,7 +1755,8 @@ struct KernelSharedState {
                 set->second.end()) {
             return false;
         }
-        set->second.push_back(member_object);
+        ++mach_wait_changes.membership;
+        set.value().push_back(member_object);
         mach_port_set_links_by_member[member_object].push_back(MachPortSetLink {
             set_object, allocate_mach_wait_queue_sequence_locked() });
         if (const auto queue = mach_queues.find(member_object);
@@ -1674,22 +1779,18 @@ struct KernelSharedState {
             std::find(set->second.begin(), set->second.end(), member_object);
         if (member == set->second.end())
             return false;
-        set->second.erase(member);
+        ++mach_wait_changes.membership;
+        set.value().erase(member);
         if (const auto links =
                 mach_port_set_links_by_member.find(member_object);
             links != mach_port_set_links_by_member.end()) {
-            std::erase_if(links->second, [set_object](const auto& link) {
+            std::erase_if(links.value(), [set_object](const auto& link) {
                 return link.set_object == set_object;
             });
             if (links->second.empty())
                 mach_port_set_links_by_member.erase(links);
         }
-        if (const auto preposts = mach_port_set_preposts.find(set_object);
-            preposts != mach_port_set_preposts.end()) {
-            std::erase(preposts->second, member_object);
-            if (preposts->second.empty())
-                mach_port_set_preposts.erase(preposts);
-        }
+        remove_mach_prepost_locked(set_object, member_object);
         note_mach_queue_topology_change_locked(member_object);
         note_mach_queue_topology_change_locked(set_object);
         return true;
@@ -1701,20 +1802,15 @@ struct KernelSharedState {
         const auto links = mach_port_set_links_by_member.find(member_object);
         if (links == mach_port_set_links_by_member.end())
             return false;
+        ++mach_wait_changes.membership;
         note_mach_queue_topology_change_locked(member_object);
         for (const auto& link : links->second) {
             note_mach_queue_topology_change_locked(link.set_object);
             if (const auto set = mach_port_sets.find(link.set_object);
                 set != mach_port_sets.end()) {
-                std::erase(set->second, member_object);
+                std::erase(set.value(), member_object);
             }
-            if (const auto preposts =
-                    mach_port_set_preposts.find(link.set_object);
-                preposts != mach_port_set_preposts.end()) {
-                std::erase(preposts->second, member_object);
-                if (preposts->second.empty())
-                    mach_port_set_preposts.erase(preposts);
-            }
+            remove_mach_prepost_locked(link.set_object, member_object);
         }
         mach_port_set_links_by_member.erase(links);
         return true;
@@ -1725,12 +1821,13 @@ struct KernelSharedState {
         const auto set = mach_port_sets.find(set_object);
         if (set == mach_port_sets.end())
             return false;
+        ++mach_wait_changes.membership;
         for (const auto member_object : set->second) {
             note_mach_queue_topology_change_locked(member_object);
             if (const auto links =
                     mach_port_set_links_by_member.find(member_object);
                 links != mach_port_set_links_by_member.end()) {
-                std::erase_if(links->second, [set_object](const auto& link) {
+                std::erase_if(links.value(), [set_object](const auto& link) {
                     return link.set_object == set_object;
                 });
                 if (links->second.empty())
@@ -1748,7 +1845,7 @@ struct KernelSharedState {
     std::map<std::uint32_t, std::uint32_t> task_port_pids;
     // Published by each ARM64 kernel for the lifetime of its guest map.
     std::map<std::uint32_t, AddressSpace64*> arm64_task_address_spaces;
-    std::map<std::uint32_t, std::uint32_t> task_resume_port_pids;
+    boost::container::flat_map<std::uint32_t, std::uint32_t> task_resume_port_pids;
     std::function<void(std::uint32_t, bool)> task_runnable_handler;
     std::function<void(std::uint32_t)> task_wait_handler;
     void note_task_wait_locked(std::uint32_t task)
@@ -1764,7 +1861,39 @@ struct KernelSharedState {
     // thread slot. Task-local names are produced only when a caller receives
     // task_threads(), preserving ipc_space separation.
     MachThreadObjectRegistry task_thread_port_objects;
-    QueuedMachDependencies queued_mach_dependencies;
+    using MachSendWaiters = MachSendWaitQueue<MachMessage>;
+    struct MachDependencies : QueuedMachDependencies<MachSendWaiters> {
+        MachWaitChanges& changes;
+        // New sends invalidate the receive-only shortcut, without forcing
+        // an unrelated rescan of every member of the client's port sets.
+        std::array<std::uint64_t, 256> outgoing_changes {};
+        std::uint64_t& outgoing(std::uint32_t pid) { return outgoing_changes[pid % outgoing_changes.size()]; }
+        void track_send_wait(const MachSendWaiters::Handle& ticket, const auto& virtual_clock)
+        {
+            ++outgoing(ticket->task);
+            QueuedMachDependencies::track_send_wait(ticket, virtual_clock);
+        }
+        void track(std::uint32_t sender, std::uint32_t destination, std::uint32_t reply,
+            const std::shared_ptr<xnu::ipc::TaskImportance>& sender_task,
+            const std::shared_ptr<xnu::ipc::ImportancePort>& reply_port,
+            const std::shared_ptr<xnu::ipc::ImportanceAssertion>& importance)
+        {
+            ++outgoing(sender);
+            QueuedMachDependencies::track(sender, destination, reply, sender_task, reply_port, importance);
+        }
+        template<class Live>
+        void track_wait(std::uint32_t sender, std::uint64_t sequence,
+            std::size_t threshold, Live&& live)
+        {
+            ++changes.task(sender);
+            QueuedMachDependencies::track_wait(sender, sequence, threshold, std::forward<Live>(live));
+        }
+        void erase_sender(std::uint32_t sender)
+        {
+            ++changes.task(sender);
+            QueuedMachDependencies::erase_sender(sender);
+        }
+    } queued_mach_dependencies { {}, mach_wait_changes };
     // A server may dequeue a foreground request long before its worker
     // replies. Keep a short dispatch hint under mach_mutex across that gap.
     struct ForegroundIpcBoostEntry {
@@ -1778,6 +1907,23 @@ struct KernelSharedState {
     };
     std::vector<ForegroundIpcBoostEntry> foreground_ipc_boosts;
     std::atomic<bool> foreground_ipc_boosts_active { false };
+    std::size_t recent_foreground_boost {};
+    // Erasure and lease extension can only make this lower bound earlier.
+    std::chrono::steady_clock::time_point foreground_boost_expiry {
+        std::chrono::steady_clock::time_point::max() };
+
+    void prune_foreground_ipc_boosts_locked(std::chrono::steady_clock::time_point now)
+    {
+        if (now < foreground_boost_expiry)
+            return;
+        foreground_boost_expiry = std::chrono::steady_clock::time_point::max();
+        std::erase_if(foreground_ipc_boosts, [&](const auto& entry) {
+            if (entry.deadline <= now)
+                return true;
+            foreground_boost_expiry = std::min(foreground_boost_expiry, entry.deadline);
+            return false;
+        });
+    }
 
     void note_foreground_ipc_boost_locked(std::uint32_t sender_pid,
         std::uint32_t target_pid, bool direct,
@@ -1802,24 +1948,31 @@ struct KernelSharedState {
             if (boost.deadline <= now)
                 return;
         }
-        std::erase_if(boosts,
-            [now](const auto& entry) { return entry.deadline <= now; });
-        const auto found = std::find_if(boosts.begin(), boosts.end(),
-            [=](const auto& entry) {
-                return entry.pid == target_pid && entry.reply_object == reply_object;
-            });
+        prune_foreground_ipc_boosts_locked(now);
+        foreground_boost_expiry = std::min(foreground_boost_expiry, boost.deadline);
+        // Both enqueue paths can note the same call. A reply or a prune
+        // may have compacted the vector, so always verify the full key.
+        const auto matches = [&](const auto& entry) {
+            return entry.pid == target_pid && entry.reply_object == reply_object;
+        };
+        const auto found = recent_foreground_boost < boosts.size() && matches(boosts[recent_foreground_boost])
+            ? boosts.begin() + static_cast<std::ptrdiff_t>(recent_foreground_boost)
+            : std::find_if(boosts.begin(), boosts.end(), matches);
         if (found != boosts.end()) {
+            recent_foreground_boost = static_cast<std::size_t>(found - boosts.begin());
             found->deadline = std::max(found->deadline, boost.deadline);
             found->propagate_until = std::max(found->propagate_until, boost.propagate_until);
             found->relay_until = std::max(found->relay_until, boost.relay_until);
         } else if (boosts.size() == limit) {
             const auto earliest = std::min_element(boosts.begin(), boosts.end(),
                 [](const auto& a, const auto& b) { return a.deadline < b.deadline; });
+            recent_foreground_boost = static_cast<std::size_t>(earliest - boosts.begin());
             *earliest = boost;
         } else {
             try {
                 boosts.reserve(limit);
                 boosts.push_back(boost);
+                recent_foreground_boost = boosts.size() - 1U;
             } catch (const std::bad_alloc&) {
                 // The message is already committed. Dispatch hints are optional.
                 return;
@@ -1872,8 +2025,7 @@ struct KernelSharedState {
         if (!foreground_ipc_boosts_active.load(std::memory_order_acquire))
             return;
         std::lock_guard lock { mach_mutex };
-        std::erase_if(foreground_ipc_boosts,
-            [now](const auto& entry) { return entry.deadline <= now; });
+        prune_foreground_ipc_boosts_locked(now);
         if (foreground_ipc_boosts.empty())
             foreground_ipc_boosts_active.store(false, std::memory_order_release);
         for (const auto& entry : foreground_ipc_boosts)
@@ -1883,7 +2035,7 @@ struct KernelSharedState {
 
     // launchd's actual temporary-owner binding; the importance model remains
     // authoritative when a port changes owner, enters transit or is rebound.
-    std::map<std::uint32_t, std::uint32_t> mach_importance_watch_tasks;
+    std::unordered_map<std::uint32_t, std::uint32_t> mach_importance_watch_tasks;
     std::map<std::uint32_t, std::map<std::uint32_t, std::uint32_t>>
         task_special_ports;
     std::map<std::uint32_t, std::uint32_t> host_special_ports;
@@ -1893,10 +2045,53 @@ struct KernelSharedState {
     // Host exception handlers belong to the kernel host, independent of any
     // task's lifetime or namespace.
     TaskExceptionActions host_exception_actions { };
-    using MachSendWaiters = MachSendWaitQueue<MachMessage>;
     MachSendWaiters mach_send_waiters;
-    using MachReceiveWaiters = MachReceiveWaitQueue<MachMessage, PendingMachReceive>;
-    MachReceiveWaiters mach_receive_waiters;
+    struct MachReceiveWaiters : MachReceiveWaitQueue<MachMessage, PendingMachReceive> {
+        MachWaitChanges& changes;
+        // Only wait() adds an entry to the FIFO. A miss therefore survives
+        // completion, cancellation and removal. Never cache ticket pointers.
+        std::array<std::uint32_t, 64> empty_fifos {};
+        void wait(std::uint32_t task, const PendingMachReceive& receive, bool wide = false)
+        {
+            empty_fifos[MachObjectHash {}(*receive.receive_object) % empty_fifos.size()] = 0;
+            MachReceiveWaitQueue::wait(task, receive, wide);
+            changes.change_receiver(task);
+        }
+        Ticket* first(std::uint32_t object)
+        {
+            auto& empty = empty_fifos[MachObjectHash {}(object) % empty_fifos.size()];
+            if (object && empty == object)
+                return nullptr;
+            auto* ticket = MachReceiveWaitQueue::first(object);
+            if (!ticket)
+                empty = object;
+            return ticket;
+        }
+        void complete(Ticket& ticket, State state)
+        {
+            ++changes.task(ticket.task);
+            changes.change_receiver(ticket.task);
+            MachReceiveWaitQueue::complete(ticket, state);
+        }
+        template<class... Args>
+        void retire(std::uint64_t sequence, Args&&... args)
+        {
+            const auto* ticket = find(sequence);
+            if (!ticket)
+                return;
+            if (ticket->state == State::Waiting)
+                ++changes.task(ticket->task);
+            changes.change_receiver(ticket->task);
+            MachReceiveWaitQueue::retire(sequence, std::forward<Args>(args)...);
+        }
+        template<class Discard>
+        void cancel(std::uint32_t task, std::optional<std::uint32_t> processor, Discard discard)
+        {
+            ++changes.task(task);
+            changes.change_receiver(task);
+            MachReceiveWaitQueue::cancel(task, processor, std::move(discard));
+        }
+    } mach_receive_waiters { {}, mach_wait_changes };
     std::optional<std::size_t> preferred_pending_mach_receiver_locked(
         std::uint32_t task, std::uint32_t object) const;
     [[nodiscard]] MachReceiveWaiters::Ticket* preferred_mach_receive_waiter_locked(
@@ -1914,11 +2109,6 @@ struct KernelSharedState {
     // receiver wake. Consumers may leave stale candidates; the wake boundary
     // rechecks their contents under mach_mutex and prunes empty matches.
     std::set<std::uint32_t> mach_graphics_input_queue_candidates;
-    // Queue producers may run on host input/device threads while guest kernels
-    // poll from the scheduler. Keep the cheap readiness snapshot lock-free;
-    // the queue and every generation transition remain serialized by
-    // mach_mutex.
-    xnu::ipc::ReceiveQueueGeneration mach_queue_generation;
     // Timer/deadline topology can change at any Guest kernel entry. Keep this
     // conservative generation separate from descriptor readiness: ordinary
     // syscalls must not invalidate every unrelated blocked kqueue.
@@ -2009,6 +2199,7 @@ struct KernelSharedState {
                     posts.push_back(destination);
             }
         }
+        mach_wait_changes.change_port(destination);
         mach_queue_generation.note_enqueue(destination);
         if (links != mach_port_set_links_by_member.end()) {
             for (const auto& link : links->second)
@@ -2027,11 +2218,31 @@ struct KernelSharedState {
         return (queue == mach_queues.end() ? 0U : queue->second.size()) + mach_send_waiters.reserved(object);
     }
 
+    // A canceled notification may leave a stale entry ahead of the head.
+    // Return true only when removing this member exposes another prepost.
+    bool remove_mach_prepost_locked(std::uint32_t set, std::uint32_t member)
+    {
+        const auto it = mach_port_set_preposts.find(set);
+        if (it == mach_port_set_preposts.end())
+            return false;
+        auto& posts = it.value();
+        const auto end = std::remove(posts.begin(), posts.end(), member);
+        const bool removed = end != posts.end();
+        posts.erase(end, posts.end());
+        if (!posts.empty())
+            return removed;
+        mach_port_set_preposts.erase(it);
+        return false;
+    }
+
     // Remove empty members from every prepost queue after delivery/discard.
     void note_mach_message_dequeued_locked(std::uint32_t destination)
     {
         auto queue = mach_queues.find(destination);
         if (queue != mach_queues.end() && queue->second.empty()) {
+            // Removing the last pulse changes the unread dependency even
+            // though an ordinary empty receive needs no enqueue wake.
+            mach_wait_changes.change_port(destination);
             mach_queues.erase(queue);
             queue = mach_queues.end();
         }
@@ -2053,15 +2264,7 @@ struct KernelSharedState {
         if (links == mach_port_set_links_by_member.end())
             return;
         for (const auto& link : links->second) {
-            const auto preposts = mach_port_set_preposts.find(link.set_object);
-            if (preposts == mach_port_set_preposts.end())
-                continue;
-            // A canceled notification can leave an empty member ahead of
-            // the first readable one. Do not infer visibility from front().
-            const auto removed = std::erase(preposts->second, destination);
-            if (preposts->second.empty())
-                mach_port_set_preposts.erase(preposts);
-            else if (removed)
+            if (remove_mach_prepost_locked(link.set_object, destination))
                 mach_queue_generation.note_enqueue(link.set_object);
         }
     }
@@ -2070,6 +2273,7 @@ struct KernelSharedState {
     // newly visible without enqueueing another message.
     void note_mach_queue_topology_change_locked(std::uint32_t object = 0U)
     {
+        mach_wait_changes.change_port(object);
         mach_receive_waiters.topology_changed(object);
         // A known object's rights or membership change only invalidates
         // receivers of that object. Membership helpers also notify each set.
@@ -2402,15 +2606,16 @@ struct KernelSharedState {
     DisplayConsole display_console;
     std::map<std::uint32_t, IOKitInterestNotification>
         iokit_interest_notifications;
-    // Keyed by the global IOUserClient connection object. The notification
-    // port is also a global ipc_port object, never a task-local Mach name.
-    // Published with the display schedule under mach_mutex. Collisions
-    // only cause an extra locked lookup, never a false negative.
-    std::atomic<std::uint64_t> display_vsync_enabled_mask {};
+    // Only notifications awaiting a callback or SwapEnd can contribute
+    // scheduling hints. Recompute the union under mach_mutex so that one
+    // registration cannot retire another owner's colliding PID bit.
+    std::atomic<std::uint64_t> display_vsync_pending_mask {};
     static constexpr std::uint64_t display_owner_bit(std::uint32_t pid)
     {
         return std::uint64_t { 1 } << (pid & 63U);
     }
+    // Keyed by the global IOUserClient connection object. The notification
+    // port is also a global ipc_port object, never a task-local Mach name.
     std::map<std::uint32_t, IOKitDisplayVSync> iokit_display_vsync;
     std::atomic_uint64_t display_vsync_generation { 1 }, next_display_vsync_deadline_ns { UINT64_MAX };
     std::atomic_uint32_t next_display_vsync_owner_pid { };
@@ -2542,7 +2747,82 @@ struct KernelSharedState {
     std::vector<std::string> package_extensions;
     PersonaRegistry personas;
     nexus::Registry nexus_registry;
-    std::map<std::uint32_t, ProcessRecord> processes;
+    // Keep PID-ordered enumeration and stable records. IPC probes repeatedly
+    // revisit the same client/server nodes under mach_mutex. Insertions and
+    // in-place exec preserve iterators, and all erase paths retire the hint.
+    class ProcessTable : private std::map<std::uint32_t, ProcessRecord> {
+        using Table = std::map<std::uint32_t, ProcessRecord>;
+        // Store live map iterators at insertion, including sparse PIDs.
+        // An IPC miss is exact and never has to descend the ordered tree.
+        static constexpr std::size_t direct_pids = 1024;
+        std::array<Table::iterator, direct_pids> direct_;
+        tsl::robin_map<std::uint32_t, Table::iterator> sparse_;
+
+        auto install(std::pair<Table::iterator, bool> result)
+        {
+            if (result.second) {
+                const auto pid = result.first->first;
+                if (pid < direct_pids)
+                    direct_[pid] = result.first;
+                else {
+                    try {
+                        sparse_.try_emplace(pid, result.first);
+                    } catch (...) {
+                        Table::erase(result.first);
+                        throw;
+                    }
+                }
+            }
+            return result;
+        }
+        void forget(std::uint32_t pid)
+        {
+            if (pid < direct_pids)
+                direct_[pid] = end();
+            else
+                sparse_.erase(pid);
+        }
+
+    public:
+        ProcessTable() { direct_.fill(end()); }
+        ProcessTable(const ProcessTable&) = delete;
+        ProcessTable& operator=(const ProcessTable&) = delete;
+        using Table::at;
+        using Table::begin;
+        using Table::contains;
+        using Table::empty;
+        using Table::end;
+        using Table::find;
+        using Table::rbegin;
+        using Table::rend;
+        using Table::size;
+        auto try_emplace(std::uint32_t pid, auto&&... args)
+        {
+            return install(Table::try_emplace(pid, std::forward<decltype(args)>(args)...));
+        }
+        auto insert_or_assign(std::uint32_t pid, ProcessRecord record)
+        {
+            return install(Table::insert_or_assign(pid, std::move(record)));
+        }
+        ProcessRecord& operator[](std::uint32_t pid) { return try_emplace(pid).first->second; }
+        Table::iterator find_ipc(std::uint32_t pid)
+        {
+            if (pid < direct_pids)
+                return direct_[pid];
+            const auto entry = sparse_.find(pid);
+            return entry == sparse_.end() ? end() : entry->second;
+        }
+        Table::iterator erase(Table::const_iterator entry)
+        {
+            forget(entry->first);
+            return Table::erase(entry);
+        }
+        std::size_t erase(std::uint32_t pid)
+        {
+            forget(pid);
+            return Table::erase(pid);
+        }
+    } processes;
     // EVFILT_PROC is edge-triggered and may outlive the process-table zombie.
     // Retain compact per-PID generations so an exec/exit between kevent
     // registration and the next scheduler poll cannot be lost.
@@ -2603,18 +2883,23 @@ struct KernelSharedState {
     void clear_display_observations_locked(std::uint32_t pid,
         std::optional<std::uint32_t> processor = { })
     {
+        bool changed = false;
         for (auto& [connection, registration] : iokit_display_vsync) {
             if (registration.owner_pid != pid)
                 continue;
             if (!processor || registration.last_callback_processor == processor) {
+                changed |= registration.last_callback_processor.has_value();
                 registration.last_callback_processor.reset();
                 registration.callback_thread_object = 0;
             }
             if (!processor || registration.last_receiver_processor == processor) {
+                changed |= registration.last_receiver_processor.has_value();
                 registration.last_receiver_processor.reset();
                 registration.last_receiver_thread_object = 0;
             }
         }
+        if (changed)
+            display_vsync_generation.fetch_add(1, std::memory_order_release);
     }
 
     void begin_display_callback_locked(IOKitDisplayVSync& registration,
@@ -2726,6 +3011,9 @@ struct KernelSharedState {
         registration.receiver_pulse = notification_sequence == registration.sequence
             ? registration.notification_pulse : IOKitDisplayVSync::Pulse {};
         registration.receiver_sequence = notification_sequence;
+        // Direct handoff never occupies a queue. Even a repeated sequence
+        // can have a different receiver or thread identity.
+        display_vsync_generation.fetch_add(1, std::memory_order_release);
     }
 
     // The caller holds mach_mutex. Retire only callback work that has reached
@@ -2734,6 +3022,7 @@ struct KernelSharedState {
     void observe_display_vsync_swap_end_locked(
         std::uint32_t process_id, std::uint32_t framebuffer_refcon)
     {
+        bool retired = false;
         for (auto& [connection_object, registration] : iokit_display_vsync) {
             static_cast<void>(connection_object);
             if (registration.owner_pid != process_id ||
@@ -2742,9 +3031,13 @@ struct KernelSharedState {
                     framebuffer_refcon) {
                 continue;
             }
-            registration.swap_sequence = std::max(
-                registration.swap_sequence, registration.callback_sequence);
+            if (registration.swap_sequence < registration.callback_sequence) {
+                registration.swap_sequence = registration.callback_sequence;
+                retired = true;
+            }
         }
+        if (retired)
+            publish_display_schedule_locked();
     }
 
     [[nodiscard]] static std::uint64_t

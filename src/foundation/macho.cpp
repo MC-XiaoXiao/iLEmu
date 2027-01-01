@@ -19,7 +19,6 @@
 #include <limits>
 #include <list>
 #include <mutex>
-#include <set>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -547,10 +546,29 @@ namespace {
             }
         };
         static constexpr std::uint64_t mib = 1024U * 1024U;
-        static constexpr std::uint64_t heap_budget = 32 * mib; // Per segment.
+        static constexpr std::uint64_t heap_budget = 16 * mib; // Per segment.
         std::mutex mutex;
         Segment regular { 64, 64 * mib };
         Segment large { 6, 128 * mib };
+        // Daemons commonly exec once per boot. Remember their identities
+        // without retaining a second copy of every symbol and section. Dyld
+        // and libraries stay eligible on the first parse.
+        std::array<ContentIdentity, 256> recent_executables {};
+        std::size_t next_executable {};
+
+        bool admit(const MachOImage& image)
+        {
+            constexpr std::uint32_t mh_execute = 2;
+            if (image.file_type() != mh_execute)
+                return true;
+            std::lock_guard lock { mutex };
+            if (std::ranges::find(recent_executables, image.content_identity()) !=
+                recent_executables.end())
+                return true;
+            recent_executables[next_executable] = image.content_identity();
+            next_executable = (next_executable + 1) % recent_executables.size();
+            return false;
+        }
 
         // Route by the opened container, including for selected FAT slices.
         Segment& segment(const GuestFileGeneration& generation)
@@ -664,7 +682,7 @@ namespace {
         std::array<std::byte, InterpreterScript::maximum_line> prefix {};
         std::size_t received = 0;
         if (parsed) {
-            const auto length = std::min<std::size_t>(prefix.size(), file_stat.st_size);
+            const auto length = std::min(prefix.size(), static_cast<std::size_t>(file_stat.st_size));
             while (received < length) {
                 const auto count = ::pread(input.value, prefix.data() + received,
                     length - received, static_cast<off_t>(received));
@@ -894,6 +912,26 @@ namespace {
     }
 
 } // namespace
+
+// Loader-only fast path. Probe the LRU before opening so cold misses still
+// use the parser's single descriptor for script detection and snapshotting.
+// A catalog generation is a hint until checked against the opened vnode.
+std::shared_ptr<const MachOImage> cached_process_image(const std::filesystem::path& path,
+    ArmArchitectureVersion architecture, const GuestFileGeneration& generation,
+    const ContentIdentity& identity)
+{
+    auto image = parsed_images.find(path, generation,
+        static_cast<std::uint64_t>(architecture), identity);
+    if (!image)
+        return {};
+    ScopedFileDescriptor input;
+    do {
+        input.value = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    } while (input.value < 0 && errno == EINTR);
+    if (input.value < 0 || file_descriptor_generation(input.value) != generation)
+        return {};
+    return image;
+}
 
 bool MachOImage64::supports(const std::filesystem::path& path)
 {
@@ -1284,8 +1322,11 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
     if (image.file_generation_ && image.bytes_) {
         if (!image.fat_container_ && map_snapshot &&
             image.bytes_->size() >= mapped_snapshot_threshold) {
-            image.immutable_file_view_ = ImmutableFileView::open(path,
-                *image.file_generation_, image.content_identity_, image.bytes_->size());
+            // read_file_snapshot already tried this view for a validated
+            // identity. Only a newly computed identity needs the first open.
+            if (!known_identity)
+                image.immutable_file_view_ = ImmutableFileView::open(path,
+                    *image.file_generation_, image.content_identity_, image.bytes_->size());
             if (!image.immutable_file_view_)
                 image.immutable_file_view_ = ImmutableFileView::snapshot(
                     *image.file_generation_, image.content_identity_, *image.bytes_);
@@ -1333,45 +1374,14 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
     std::optional<std::pair<std::uint32_t, std::uint32_t>> code_signature;
     std::optional<std::pair<std::uint32_t, std::uint32_t>> function_starts;
     std::optional<std::uint64_t> main_entry_offset;
-    std::set<std::uint32_t> known_generic {
-        0x2,
-        0x3,
-        0x6,
-        0x7,
-        0x8,
-        0x9,
-        0xa,
-        0xb,
-        0x11,
-        0x12,
-        0x13,
-        0x14,
-        0x15,
-        0x16,
-        0x17,
-        0x19,
-        0x1a,
-        0x1b,
-        0x1d,
-        0x1e,
-        0x80000022U,
-        0x24,
-        0x25,
-        0x26,
-        0x29,
-        0x2a,
-        0x2b,
-        0x2c,
-        0x2d,
-        0x2e,
-        0x2f,
-        0x30,
-        0x31,
-        0x32,
-        0x80000033U,
-        0x34,
-        0x35,
+    std::size_t addressed_symbols = 0;
+    static constexpr std::uint32_t known_generic[] {
+        0x2, 0x3, 0x6, 0x7, 0x8, 0x9, 0xa, 0xb, 0x11, 0x12, 0x13, 0x14,
+        0x15, 0x16, 0x17, 0x19, 0x1a, 0x1b, 0x1d, 0x1e, 0x24, 0x25, 0x26,
+        0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x34,
+        0x35, 0x80000022U, 0x80000033U,
     };
+    static_assert(std::ranges::is_sorted(known_generic));
 
     for (std::uint32_t index = 0; index < image.command_count_; ++index) {
         if (offset > commands_end || commands_end - offset < 8) {
@@ -1465,6 +1475,7 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
                                     symbol_index * 12U;
                 image.symbols_.push_back(read_symbol(bytes.subspan(symbol, 12U),
                     bytes.subspan(string_offset, string_size)));
+                addressed_symbols += image.symbols_.back().value != 0;
             }
         } else if (command == lc_dysymtab) {
             if (command_size < 80) {
@@ -1546,7 +1557,7 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
                 bytes.begin() + static_cast<std::ptrdiff_t>(offset + 8U),
                 uuid.size(), uuid.begin());
             image.uuid_ = uuid;
-        } else if (!known_generic.contains(command)) {
+        } else if (!std::ranges::binary_search(known_generic, command)) {
             image.unknown_commands_.push_back(command);
         }
         offset += command_size;
@@ -1625,11 +1636,14 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
                 auto symbol = read_symbol(
                     locals->entries.subspan(entry, 12U), locals->strings);
                 symbol.cache_local = true;
+                addressed_symbols += symbol.value != 0;
                 image.symbols_.push_back(std::move(symbol));
             }
         }
     }
-    image.symbol_file_locations_.reserve(image.symbols_.size());
+    // Undefined imports have no address. Avoid retaining a full location
+    // array for stripped executables whose symbol table is mostly imports.
+    image.symbol_file_locations_.reserve(addressed_symbols);
     for (std::size_t index = 0; index < image.symbols_.size(); ++index) {
         const auto& symbol = image.symbols_[index];
         if (symbol.value == 0U)
@@ -1666,8 +1680,9 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
         if (image.segment_ranges_validated_) {
             if (code_signature)
                 image.signature_cache_ = std::make_shared<SignatureCache>();
-            parsed_images.insert(image, static_cast<std::uint64_t>(architecture),
-                image.cache_heap_bytes(), image.immutable_file_view_ ? image.file_size() : 0U);
+            if (parsed_images.admit(image))
+                parsed_images.insert(image, static_cast<std::uint64_t>(architecture),
+                    image.cache_heap_bytes(), image.immutable_file_view_ ? image.file_size() : 0U);
         }
     }
     return image;

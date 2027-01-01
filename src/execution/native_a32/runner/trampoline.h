@@ -325,16 +325,31 @@ static bool translate_trampoline(mcontext_t *context, bool svc)
                 : ((context->arm_cpsr & (1U << 30)) != 0);
             context->arm_cpsr = (context->arm_cpsr & ~0xf8000000U) | (context->arm_ip & 0xf8000000U);
             if (succeeded) {
-                // r0-r1 already hold the committed clock value; finish return.
+                // r0-r1 already hold the committed clock value; finish BX LR
+                // without leaving a Thumb tag bit in PC or forging an SVC stop.
+                const uint32_t lr = context->arm_lr;
                 context->arm_ip = ~2U;
-                context->arm_pc = context->arm_lr;
-                return true;
+                if (lr & 1U) {
+                    context->arm_cpsr |= THUMB;
+                    context->arm_pc = lr & ~1U;
+                } else {
+                    context->arm_cpsr &= ~THUMB;
+                    context->arm_pc = lr & ~3U;
+                }
+                return false;
             }
         } else {
-            // Fast-return path after MSR apsr_nzcvq, ip: finish return cleanly.
+            // Fast-return path after MSR apsr_nzcvq, ip: finish BX LR cleanly.
+            const uint32_t lr = context->arm_lr;
             context->arm_ip = ~2U;
-            context->arm_pc = context->arm_lr;
-            return true;
+            if (lr & 1U) {
+                context->arm_cpsr |= THUMB;
+                context->arm_pc = lr & ~1U;
+            } else {
+                context->arm_cpsr &= ~THUMB;
+                context->arm_pc = lr & ~3U;
+            }
+            return false;
         }
     } else if (pc >= (uintptr_t)runner_tod_stored && pc < (uintptr_t)runner_tod_committed_end) {
         // The single copyout has committed. Finish the return instead of

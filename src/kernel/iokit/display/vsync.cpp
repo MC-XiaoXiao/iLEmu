@@ -31,6 +31,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <utility>
 
 namespace ilemu::kernel_iokit::display {
 namespace {
@@ -43,6 +44,7 @@ namespace {
     constexpr std::uint32_t mig_reply_identifier_delta = 100;
     constexpr std::uint32_t reply_size = 36;
     constexpr std::uint32_t mobile_framebuffer_service_type = 0;
+
     std::uint32_t write_simple_reply(AddressSpace& memory,
         std::uint32_t address, std::uint32_t local_port,
         std::uint32_t message_id, std::uint32_t result)
@@ -117,10 +119,8 @@ namespace {
         });
         if (messages.size() == old_size)
             return;
-        if (!state.io_object_generation) {
-            state.note_mach_queue_topology_change_locked();
-            return;
-        }
+        // The destination and its containing sets are the complete set of
+        // affected receivers, including when no descriptor index is attached.
         state.note_mach_queue_topology_change_locked(notification_port);
         if (const auto links = state.mach_port_set_links_by_member.find(notification_port);
             links != state.mach_port_set_links_by_member.end()) {
@@ -677,9 +677,14 @@ void index_vsync_deadline_locked(
 void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline,
     std::uint32_t panel_owner)
 {
-    if (state.iokit_display_vsync_deadlines.empty() ||
-        state.iokit_display_vsync_deadlines.begin()->first > deadline)
+    if (state.iokit_display_vsync_deadlines.empty())
         return;
+    if (state.iokit_display_vsync_deadlines.begin()->first > deadline)
+        return;
+    // Invalidate inflight-only snapshots before the first enqueue posts
+    // a wake. A reader missing the cache then waits for the complete edge.
+    state.display_vsync_generation.fetch_add(1, std::memory_order_release);
+    auto owners = state.display_vsync_pending_mask.load(std::memory_order_relaxed);
     while (!state.iokit_display_vsync_deadlines.empty() &&
            state.iokit_display_vsync_deadlines.begin()->first <= deadline) {
         const auto indexed_deadline =
@@ -698,7 +703,7 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline,
             }
         }
         const auto connection_object = next->second;
-        deadlines.erase(next);
+        auto timer = deadlines.extract(next);
 
         // Multiple client registrations can share one physical panel pulse.
         // Count that internal pulse once while preserving every registration's
@@ -736,6 +741,13 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline,
             frame_work.missed_periods += elapsed_periods;
         const auto frame_time = indexed_deadline + elapsed_periods * period;
         if (pending == queue.end()) {
+            // Restore the hint before a Mach enqueue can notify a receiver.
+            // A racing snapshot will wait for this entire edge to commit.
+            const auto bit = KernelSharedState::display_owner_bit(registration.owner_pid);
+            if (!(owners & bit)) {
+                owners |= bit;
+                state.display_vsync_pending_mask.store(owners, std::memory_order_release);
+            }
             ++registration.sequence;
             registration.notification_queued_at =
                 std::chrono::steady_clock::now();
@@ -756,8 +768,9 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline,
                 ++arm64_perf_events->vsync_sent;
             performance_counters().record_display_vsync_queued();
         } else {
-            // Preserve the queue position and message sequence while replacing
-            // the sample with the latest elapsed pulse of this registration.
+            // record_vsync_due appends a timeline per Mach sequence. Keep its
+            // original due time and queue age so coalescing cannot hide a late
+            // callback. Only the represented edge and its scheduling time move.
             refresh_queued_vsync_sample(*pending, registration, frame_time, period);
             performance_counters().record_display_vsync_coalesced();
         }
@@ -774,7 +787,10 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline,
                 registration.next_deadline = frame_time + interval;
             state.display_anchor_ns = *registration.next_deadline;
         }
-        index_vsync_deadline_locked(state, connection_object);
+        // Reuse this registration's timer node. Publish the complete edge
+        // once below so readers never see a partially advanced client set.
+        timer.value().first = *registration.next_deadline;
+        deadlines.insert(std::move(timer));
     }
     state.publish_display_schedule_locked();
     state.note_kernel_event_transition();

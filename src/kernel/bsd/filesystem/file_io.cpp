@@ -96,10 +96,18 @@ std::optional<std::uint32_t> CompatibilityKernel::cached_firmware_read(
         const auto page = cache->try_resident_private_page(key, start, size);
         if (!page || page->shared_write_tracking_enabled())
             return {};
+        const auto physical = page->try_lock_instruction_read();
+        if (!physical)
+            return {};
         const auto length = std::min<std::size_t>(size - within, count - copied);
         std::copy_n(page->bytes().data() + within, length, output.data() + copied);
         copied += length;
     }
+    // A mapped alias may have completed writeback during a multi-page
+    // snapshot. Never return bytes assembled across different revisions.
+    if (file_descriptor_generation(host) != generation ||
+        shared_state_->guest_file_generation_registry->mutation_generation() != epoch)
+        return {};
     return count;
 }
 
@@ -107,7 +115,7 @@ bool CompatibilityKernel::try_lane_file_read(Cpu& cpu, std::uint32_t fd, bool po
 {
     const auto& r = cpu.registers();
     const auto position = std::uint64_t { r[3] } | (std::uint64_t { r[4] } << 32U);
-    if (positioned && position > INT64_MAX) {
+    if (r[2] > bsd_support::maximum_io || (positioned && position > INT64_MAX)) {
         bsd_error(cpu, darwin::error::invalid_argument);
         return true;
     }
@@ -120,32 +128,45 @@ bool CompatibilityKernel::try_lane_file_read(Cpu& cpu, std::uint32_t fd, bool po
         bsd_success(cpu, 0);
         return true;
     }
-    static thread_local std::array<std::byte, 64U * 1024U> bytes;
-    if (r[2] > bytes.size())
-        return false;
+    // Keep the common read allocation-free. A larger read uses bounded
+    // scratch, never a guest pointer or a prefix of a longer host read.
+    static thread_local std::array<std::byte, 64U * 1024U> small;
+    std::unique_ptr<std::byte[]> large;
+    std::span<std::byte> bytes = small;
+    if (r[2] > small.size()) {
+        if (r[2] > 1024U * 1024U)
+            return false;
+        large = std::make_unique_for_overwrite<std::byte[]>(r[2]);
+        bytes = { large.get(), r[2] };
+    }
     // Task -> shared namespace -> try admission -> cursor. The owner drops
     // admission before guest copyout. Queued reads sharing this cursor must
     // commit first, even when they came through a different fd or process.
-    const std::unique_lock admission { shared_state_->file_io_mutex, std::try_to_lock };
-    if (!admission)
+    std::unique_lock admission { shared_state_->file_io_mutex, std::try_to_lock };
+    if (!admission && !admission.try_lock())
         return false;
     const auto& description = regular_file_open_descriptions_.at(fd);
     const auto host = description->host_descriptor();
     const auto& path = file_descriptors_.at(fd);
     const bool busy = !shared_state_->file_io.empty() || shared_state_->shared_file_writer->pending();
+    struct stat status {};
     const auto immutable = [&] {
-        return file_status_flags_.contains(fd) &&
+        // Unlike an asynchronous read, this snapshot cannot outlive
+        // admission. A private mapping can itself own the resident cache
+        // page, so check for actual writeback instead of counting aliases.
+        return status.st_nlink == 1 && file_status_flags_.contains(fd) &&
             (file_status_flags_.at(fd) & darwin::open_flag::access_mode) == darwin::open_flag::read_only &&
-            independent_firmware_read(*shared_state_, hfs_volumes_, rootfs_, path, host);
+            firmware_mount(*shared_state_, hfs_volumes_, rootfs_, path) &&
+            !shared_state_->shared_mapping_page_cache->pending_writeback(host);
     };
     if (busy && (shared_state_->file_io.conflicts_with_read(host,
             positioned ? std::nullopt : std::optional { description->identifier() }) ||
             (shared_state_->shared_file_writer->pending() &&
                 shared_state_->shared_mapping_page_cache->pending_writeback(host))))
         return false;
-    auto& cursor = file_offsets_.at(fd);
-    const auto guard = positioned ? std::unique_lock<std::mutex> {} : cursor.lock();
-    const std::uint64_t offset = positioned ? position : static_cast<std::uint64_t>(cursor);
+    auto* cursor = positioned ? nullptr : &file_offsets_.at(fd);
+    auto guard = cursor ? cursor->lock() : std::unique_lock<std::mutex> {};
+    const std::uint64_t offset = cursor ? static_cast<std::uint64_t>(*cursor) : position;
     if (offset > INT64_MAX)
         return false;
     std::optional<std::uint32_t> result;
@@ -165,14 +186,38 @@ bool CompatibilityKernel::try_lane_file_read(Cpu& cpu, std::uint32_t fd, bool po
             result = static_cast<std::uint32_t>(count);
     }
 #endif
-    if (!result && immutable())
-        result = cached_firmware_read(host, path, offset, std::span { bytes }.first(r[2]));
+    // Android filesystems can reject RWF_NOWAIT even at EOF. With
+    // admission and the cursor pinned, a positional read at or beyond a
+    // regular file's end needs no host data read, including on data mounts.
+    if (!result) {
+        if (::fstat(host, &status) != 0 || !S_ISREG(status.st_mode) || status.st_size < 0)
+            return false;
+        if (offset >= static_cast<std::uint64_t>(status.st_size))
+            result = 0U;
+    }
+    if (!result && immutable()) {
+        result = cached_firmware_read(host, path, offset, bytes.first(r[2]));
+        if (result && shared_state_->shared_mapping_page_cache->pending_writeback(host))
+            return false;
+    }
     if (!result)
         return false;
     const auto transferred = *result;
-    if (!positioned)
-        cursor = offset + transferred;
-    if (!memory_.copy_to_user(r[1], { bytes.data(), transferred }))
+    if (cursor) {
+        // NOWAIT and cache probes are positional. Only the returned prefix
+        // must be private, and fallback is still safe before cursor commit.
+        if (transferred && !memory_.writable_private_data_range(r[1], transferred))
+            return false;
+        *cursor = offset + transferred;
+        guard.unlock();
+    }
+    // The bytes and optional fileglob advance are now committed. Guest
+    // copyout cannot stall other tasks' file I/O. A short pread only needs
+    // its actual destination extent, and EOF touches no guest memory.
+    admission.unlock();
+    if (positioned && transferred && !memory_.writable_private_data_range(r[1], transferred))
+        return false;
+    if (transferred && !memory_.copy_to_user(r[1], bytes.first(transferred)))
         bsd_error(cpu, darwin::error::bad_address);
     else
         bsd_success(cpu, transferred);

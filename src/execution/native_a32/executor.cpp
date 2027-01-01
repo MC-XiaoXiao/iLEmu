@@ -505,7 +505,11 @@ GuestExit run_guest(CpuThreadState& thread,
         // Internal hardware fault retries cannot arm the interpreter.
         if (attempts == 1)
             executor.clear_exclusive_state();
-        const auto timeout_ms = watchdog_ms(deadline, checked_at);
+        // Honor the remaining direct slice on every retry, capped below
+        // the longer worker compute watchdog.
+        const auto timeout_ms = dispatch && dispatch->direct_owner
+            ? std::clamp(watchdog_ms(deadline, checked_at), 1U, 4U)
+            : watchdog_ms(deadline, checked_at);
         const auto* journal = calls;
         const auto mapping_epoch = session.mapping_epoch;
         const auto outcome = measure(timing, &NativeTurnTiming::run_ipc, [&] {
@@ -819,6 +823,7 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
         throw NativeA32Error(
             "native-a32 does not support single-step or control-flow stops");
     constexpr bool timed = !std::is_same_v<Timing, std::nullptr_t>;
+    auto* const dispatch = NativeDispatchScope::current();
     auto assist_deadline = Clock::time_point::max();
     const auto checkpoint = [&](bool allow_setup_overrun = false, Clock::time_point* checked_at = nullptr,
                                 Clock::time_point sampled_at = {}) {
@@ -896,7 +901,6 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                                active->path != runner_))
                 throw std::runtime_error("native-a32 runner changed for an active address space");
 
-            auto* dispatch = NativeDispatchScope::current();
             CarrierTurn turn(*active, *memory, dispatch);
             const auto publish = [&](bool final = true) {
                 const bool dirty = active->has_dirty_pages();
@@ -983,10 +987,13 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
     try {
         bool first_attempt = true;
         for (;;) {
-            const bool allow_setup_overrun = std::exchange(first_attempt, false);
+            const bool first = std::exchange(first_attempt, false);
+            // Only workers can spend an extra repair quantum. A warm
+            // singleton returns to dispatch if setup used its entire turn.
+            const bool allow_setup_overrun = first && !(dispatch && dispatch->direct_owner);
             // Entry checked the first deadline. Check again after an
             // off-gate wake or software assist before entering the runner.
-            if (!allow_setup_overrun) {
+            if (!first) {
                 if (const auto reason = checkpoint(); reason != StopReason::None)
                     return finish(stopped(reason, thread.registers[15]));
             }

@@ -2252,21 +2252,22 @@ void PerformanceCounters::record_vsync_due(
 
 void PerformanceCounters::record_vsync_receiver(
     std::uint32_t process_id, std::uint32_t processor_id,
-    std::uint64_t sequence)
+    std::uint64_t sequence, std::uint32_t framebuffer_id)
 {
     if (!enabled() || process_id == 0)
         return;
     std::lock_guard lock { vsync_timeline_mutex_ };
     VsyncTimeline* best = nullptr;
     for (auto& [key, timelines] : vsync_timelines_) {
-        if (key.first != process_id)
+        if (key.first != process_id ||
+            (framebuffer_id != 0 && key.second != framebuffer_id))
             continue;
         for (auto iterator = timelines.rbegin(); iterator != timelines.rend();
             ++iterator) {
             if ((sequence != 0 && iterator->sequence != sequence) ||
                 iterator->callback !=
                     std::chrono::steady_clock::time_point { } ||
-                iterator->receiver_processor != 0) {
+                iterator->received != std::chrono::steady_clock::time_point { }) {
                 continue;
             }
             if (best == nullptr || iterator->due > best->due)
@@ -2315,7 +2316,10 @@ void PerformanceCounters::record_vsync_callback(std::uint32_t process_id,
                 --timeline;
             }
         }
-        if (timeline == found->second.end())
+        // NotifyFunc and its count query can observe the same notification.
+        // Keep the first boundary and charge its latency only once.
+        if (timeline == found->second.end() ||
+            timeline->callback != std::chrono::steady_clock::time_point { })
             return;
         // A newer firmware callback supersedes an older callback that did not
         // submit a frame. Discard those unconsumed prefixes so a later

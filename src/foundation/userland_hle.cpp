@@ -1117,13 +1117,12 @@ UserlandHleRegistry::UserlandHleRegistry(AddressSpace& memory, Output& output,
     , routine_policy_ { routine_policy }
     , registration_names_ { RegistrationNames::acquire() }
 {
-    constexpr std::size_t initial_capacity = 768;
-    if (registration_names_->ready.load(std::memory_order_acquire)) {
-        registrations_.reserve(std::max(initial_capacity, registration_names_->sequence.size()));
-    } else {
-        registrations_.reserve(initial_capacity);
+    // The shared name sequence describes another image's bindings. Grow
+    // this image's registrations only as its own handlers are installed.
+    constexpr std::size_t initial_capacity = 64;
+    registrations_.reserve(initial_capacity);
+    if (!registration_names_->ready.load(std::memory_order_acquire))
         exact_names_.reserve(initial_capacity);
-    }
 }
 
 std::size_t UserlandHleRegistry::RegistrationHash::operator()(

@@ -53,14 +53,19 @@ struct NativeTrapCounts {
     }
     std::string consume()
     {
+        // With the lanes joined, an empty bin needs no write ownership.
+        const auto take = [](std::atomic_uint32_t& counter) {
+            return counter.load(std::memory_order_relaxed)
+                ? counter.exchange(0, std::memory_order_relaxed) : 0U;
+        };
         std::string result = " runner-traps=";
         for (unsigned i = 0; i < bins.size(); ++i)
-            if (auto n = bins[i].exchange(0, std::memory_order_relaxed))
+            if (auto n = take(bins[i]))
                 result += std::to_string(i < 512 ? int(i) : int(i) - 640) + ":" + std::to_string(n) + ",";
         result += " lane-serviced/rejected=";
         for (unsigned i = 0; i < lanes.size(); ++i) {
-            const auto ok = lanes[i].serviced.exchange(0, std::memory_order_relaxed);
-            const auto miss = lanes[i].rejected.exchange(0, std::memory_order_relaxed);
+            const auto ok = take(lanes[i].serviced);
+            const auto miss = take(lanes[i].rejected);
             if (ok || miss)
                 result += std::to_string(i < 512 ? int(i) : int(i) - 640) + ":" +
                     std::to_string(ok) + "/" + std::to_string(miss) + ",";

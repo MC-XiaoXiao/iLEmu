@@ -148,8 +148,14 @@ public:
         bool allow_compress, std::size_t compress_page_budget = 256,
         bool clear_idle_exclusive_tracking = false);
     std::size_t trim_idle_native_memory();
-    [[nodiscard]] std::uint64_t native_shared_read_mask() const noexcept { return native_shared_read_mask_.load(); }
-    [[nodiscard]] std::uint64_t native_shared_write_mask() const noexcept { return native_shared_write_mask_.load(); }
+    [[nodiscard]] std::uint64_t native_shared_read_mask() const noexcept
+    {
+        return native_shared_read_mask_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::uint64_t native_shared_write_mask() const noexcept
+    {
+        return native_shared_write_mask_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] bool native_has_writable_aliases() const noexcept { return native_shared_write_mask() != 0; }
     [[nodiscard]] bool native_shared_conflicts_with(const AddressSpace& other) const noexcept
     {
@@ -455,6 +461,34 @@ public:
     [[nodiscard]] std::optional<std::string> read_resident_c_string(
         std::uint32_t address, std::size_t max_bytes = 4096) const;
     [[nodiscard]] std::optional<std::uint32_t> read_resident_u32(std::uint32_t address) const;
+    // Non-faulting lane copyin. Hold each backing's read lock once for
+    // the entire page fragment. Discard the scratch buffer on any miss.
+    [[nodiscard]] bool try_read_resident(std::uint32_t address, std::span<std::byte> data) const
+    {
+        if (data.empty() || data.size() - 1U > UINT32_MAX - address)
+            return false;
+        auto lock = read_lock();
+        if (!range_accessible_locked(address, data.size(), MemoryPermission::Read) ||
+            range_needs_file_fault_locked(address, data.size()))
+            return false;
+        const auto start = address;
+        const auto size = data.size();
+        while (!data.empty()) {
+            const auto* page = find_page_locked(address);
+            if (!page || !page->backing)
+                return false;
+            const auto physical = page->backing->try_lock_instruction_read();
+            if (!physical)
+                return false;
+            const auto offset = address & (page_size - 1U);
+            const auto count = std::min<std::size_t>(page_size - offset, data.size());
+            std::copy_n(page->backing->bytes().data() + offset, count, data.data());
+            data = data.subspan(count);
+            address += static_cast<std::uint32_t>(count);
+        }
+        const_cast<AddressSpace*>(this)->account_vm_access_locked(start, size, MemoryPermission::Read);
+        return true;
+    }
     [[nodiscard]] bool matches_resident_bytes(
         std::uint32_t address, std::span<const std::byte> expected) const;
     [[nodiscard]] bool matches_private_resident_bytes(
@@ -719,6 +753,28 @@ public:
     // For synchronous kernel entries under the task's execution lease.
     [[nodiscard]] bool private_anonymous_range(std::uint32_t address, std::uint32_t size) const;
     [[nodiscard]] bool writable_private_data_range(std::uint32_t address, std::uint32_t size) const;
+    // A private file mapping can retain its VM interval after a COW store
+    // has already detached the page. Accept only fully private data here.
+    [[nodiscard]] bool writable_detached_data_range(std::uint32_t address, std::uint32_t size) const
+    {
+        if (!size || size - 1U > UINT32_MAX - address)
+            return false;
+        auto lock = metadata_lock();
+        const auto end = std::uint64_t { address } + size;
+        for (std::uint64_t base = address & ~(page_size - 1U); base < end; base += page_size) {
+            constexpr auto required = mapped_page_flag | static_cast<unsigned>(MemoryPermission::Write);
+            constexpr auto mask = required | static_cast<unsigned>(MemoryPermission::Execute);
+            if ((page_permission_locked(base / page_size) & mask) != required)
+                return false;
+            const auto* page = find_page_locked(static_cast<std::uint32_t>(base));
+            if (!page || !page->backing || page->file_writeback_capable || page->file_writeback ||
+                page->needs_private_copy() ||
+                page->externally_mutable_backing() || page->backing->file_backed() ||
+                page->backing->shared_write_tracking_enabled())
+                return false;
+        }
+        return true;
+    }
     struct ResidentPageStatistics {
         std::size_t current { };
         std::size_t maximum { };

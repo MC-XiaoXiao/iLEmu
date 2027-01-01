@@ -49,6 +49,7 @@ struct GuestDispatchObservation {
     bool realtime_inflight { };
     bool realtime_lease_active { };
     bool boost_ui { };
+    bool protect_native { };
 };
 
 enum class GuestDispatchReason : std::uint8_t {
@@ -93,8 +94,13 @@ public:
         std::optional<XnuThreadId> host_continuation = std::nullopt);
     // Native and JIT leaders honor guest priority across processors and
     // reserve a bounded FIFO grant even while semantic hints stay active.
+    // Async placement can reject or override a hint. When requesting the
+    // mandatory flag, report the admitted suffix to charge FIFO debt once.
+    // A mandatory opportunity lasts one decision, even if placement fails.
     [[nodiscard]] std::optional<XnuThreadId> choose_native_thread(
-        const XnuScheduler& scheduler, const GuestDispatchObservation& observation);
+        const XnuScheduler& scheduler, const GuestDispatchObservation& observation,
+        bool* mandatory_fairness = nullptr);
+    void observe_native_admission(std::span<const XnuScheduledSlice> admitted);
     // A decision alone is not service. Only real Guest progress by the XNU
     // queue head releases the next host-preference turn on that processor.
     void observe_execution(std::size_t processor, XnuThreadId thread,

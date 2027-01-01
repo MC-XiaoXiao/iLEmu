@@ -11,6 +11,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace ilemu::runtime_detail {
 
@@ -32,6 +33,15 @@ class EventPollIndex {
         word = enabled ? word | bit : word & ~bit;
     }
 
+    static std::uint64_t claim(DirtySet& dirty, std::size_t w)
+    {
+        // A producer racing a clean load leaves its publication for the
+        // next pass. Only a nonempty word needs an ownership transfer.
+        auto& word = dirty.words[w];
+        return word.load(std::memory_order_acquire)
+            ? word.exchange(0, std::memory_order_acq_rel) : 0;
+    }
+
 public:
     struct Selections {
         std::uint64_t full { }, dirty { }, epoch { }, deadline { }, self_rearm { };
@@ -40,6 +50,9 @@ public:
         std::uint64_t repark { }, negative { }, topology { }, race { }, other { };
     } rearms;
 
+    [[nodiscard]] bool watches_io() const noexcept { return io_count_ != 0; }
+    [[nodiscard]] bool watches_mach() const noexcept { return mach_count_ != 0; }
+
     // No epoch fanout or expired deadline. Claim each published word on
     // the first pass, skipping the clean prefix entirely in next().
     [[nodiscard]] bool begin_dirty(DirtySet& dirty, std::size_t count)
@@ -47,10 +60,10 @@ public:
         active_words_ = active_words(count);
         word_ = active_words_;
         for (std::size_t w = 0; w < active_words_; ++w) {
-            auto& word = dirty.words[w];
-            if (word.load(std::memory_order_acquire)) {
+            const auto claimed = claim(dirty, w);
+            if (claimed) {
                 word_ = std::min(word_, w);
-                ready_[w] = dirty_[w] = word.exchange(0, std::memory_order_acq_rel);
+                ready_[w] = dirty_[w] = claimed;
             } else if (w > word_) {
                 ready_[w] = 0;
             }
@@ -61,24 +74,37 @@ public:
     void begin(DirtySet& dirty, bool full, bool io_changed, bool hid_changed,
         bool file_changed, bool vnode_changed, bool process_changed, bool fsevents_changed,
         bool graphics_changed = false, bool mach_changed = false,
-        std::size_t count = DirtySet::capacity)
+        std::size_t count = DirtySet::capacity, const Mask* topology = nullptr)
     {
-        word_ = 0;
         // Above capacity the session visits all runtimes directly.
         active_words_ = active_words(count);
-        const bool epoch_changed = graphics_changed || mach_changed || io_changed || hid_changed ||
-            file_changed || vnode_changed || process_changed || fsevents_changed;
+        word_ = active_words_;
+        // Direct object notifications and broad IPC/I/O epochs dominate
+        // animation. Project these two masks once per word without consulting
+        // other subscriptions. Initialize even the clean prefix here because
+        // include_deadlines() may subsequently select a slot in that prefix.
+        if (!full && !graphics_changed && !hid_changed && !file_changed &&
+            !vnode_changed && !process_changed && !fsevents_changed) {
+            for (std::size_t w = 0; w < active_words_; ++w) {
+                const auto claimed = dirty_[w] = claim(dirty, w) | (topology ? (*topology)[w] : 0);
+                const auto epoch = (mach_changed ? mach_[w] : 0) | (io_changed ? io_[w] : 0);
+                before_deadlines_[w] = epoch;
+                ready_[w] = claimed | epoch;
+                if (ready_[w])
+                    word_ = std::min(word_, w);
+            }
+            return;
+        }
         const auto words = full ? ready_.size() : active_words_;
         for (std::size_t w = 0; w < words; ++w) {
             // Never clear a producer bit after polling its kernel. A racing
             // invalidation either joins this pass or survives for the next.
             // Clean words need no ownership transfer. A publication after
             // this load remains set. Full reindex passes always synchronize.
-            auto& word = dirty.words[w];
-            dirty_[w] = full || word.load(std::memory_order_acquire)
-                ? word.exchange(0, std::memory_order_acq_rel) : 0;
+            dirty_[w] = full ? dirty.words[w].exchange(0, std::memory_order_acq_rel)
+                             : claim(dirty, w) | (topology ? (*topology)[w] : 0);
             auto ready = dirty_[w];
-            if (epoch_changed) {
+            if (subscribed_[w]) {
                 if (graphics_changed)
                     ready |= graphics_[w];
                 if (mach_changed)
@@ -97,9 +123,13 @@ public:
                     ready |= fsevents_[w];
             }
             before_deadlines_[w] = ready_[w] = ready;
+            if (ready)
+                word_ = std::min(word_, w);
         }
         if (full) {
+            io_count_ = mach_count_ = 0;
             deadlines_.fill({});
+            interests_.fill(0);
             subscribed_.fill(0);
             graphics_.fill(0);
             mach_.fill(0);
@@ -168,6 +198,7 @@ public:
     // Keep the same visit order without invalidating unaffected negatives.
     void erase(std::size_t slot, std::size_t count, Mask& mach_subscribers)
     {
+        update_counts(interests_[slot], 0);
         for (auto* mask : { &subscribed_, &graphics_, &mach_, &io_, &hid_, &file_,
                  &vnode_, &process_, &fsevents_, &rearm_, &mach_subscribers }) {
             for (auto w = slot / 64; w < active_words(count); ++w) {
@@ -180,8 +211,10 @@ public:
         }
         for (auto i = slot; i + 1 < count; ++i) {
             reason_[i] = reason_[i + 1];
+            interests_[i] = interests_[i + 1];
             replace(i, deadlines_[DirtySet::capacity + i + 1]);
         }
+        interests_[count - 1] = 0;
         replace(count - 1, {});
     }
 
@@ -200,7 +233,7 @@ public:
         const auto slot = word_ * 64 + static_cast<std::size_t>(std::countr_zero(bits));
         // Assign one reason per visit. An immediate retry published by the
         // last poll is a subset of dirty, never an extra poll.
-        const auto bit = std::uint64_t { 1 } << (slot % 64);
+        const auto bit = bits & -bits;
         if (dirty_[word_] & bit) {
             if (rearm_[word_] & bit) {
                 ++selections.self_rearm;
@@ -217,7 +250,7 @@ public:
             ++selections.epoch;
         else
             ++selections.deadline;
-        bits &= bits - 1U;
+        bits ^= bit;
         return slot;
     }
 
@@ -226,8 +259,10 @@ public:
     {
         if (slot >= DirtySet::capacity)
             return;
-        set(rearm_, slot, publication.retry.has_value());
+        const auto bit = std::uint64_t { 1 } << (slot % 64);
+        auto& rearm = rearm_[slot / 64];
         if (publication.retry) {
+            rearm |= bit;
             reason_[slot] = *publication.retry;
             // Explicit retries invalidate the gate and publish a dirty bit
             // before returning. Keep the old interest projection until that
@@ -237,27 +272,54 @@ public:
                 defer(slot);
                 return;
             }
-        }
+        } else if (rearm & bit)
+            rearm &= ~bit;
         const auto guest = gate.guest_deadline();
         replace(slot, guest ? Deadline { guest, EventPollGate::host_ns(gate.host_deadline()) }
                             : Deadline {});
-        // Most idle tasks publish an empty mask repeatedly. An invalidate
-        // after this sample always carries its own producer notification.
-        const bool subscribed = gate.interested(EventPollGate::All);
-        if (!subscribed && !(subscribed_[slot / 64] & (std::uint64_t { 1 } << (slot % 64))))
-            return;
-        set(subscribed_, slot, subscribed);
-        set(graphics_, slot, subscribed && gate.interested(EventPollGate::Graphics));
-        set(mach_, slot, subscribed && gate.interested(EventPollGate::Mach));
-        set(io_, slot, subscribed && gate.interested(EventPollGate::Io));
-        set(hid_, slot, subscribed && gate.interested(EventPollGate::Hid));
-        set(file_, slot, subscribed && gate.interested(EventPollGate::File));
-        set(vnode_, slot, subscribed && gate.interested(EventPollGate::Vnode));
-        set(process_, slot, subscribed && gate.interested(EventPollGate::Process));
-        set(fsevents_, slot, subscribed && gate.interested(EventPollGate::Fsevents));
+        // Negative polls normally retain zero or one interest. Check for
+        // additions in one acquire, then verify only previously set bits.
+        // A racing invalidate always publishes its own dirty notification.
+        auto& previous = interests_[slot];
+        if (!gate.interested(static_cast<EventPollGate::Interest>(EventPollGate::All ^ previous))) {
+            unsigned remaining = previous;
+            while (remaining && gate.interested(
+                       static_cast<EventPollGate::Interest>(remaining & -remaining)))
+                remaining &= remaining - 1U;
+            if (!remaining)
+                return;
+        }
+        const auto project = [&](Mask& mask, EventPollGate::Interest interest) {
+            const bool enabled = gate.interested(interest);
+            set(mask, slot, enabled);
+            if (enabled)
+                previous |= interest;
+        };
+        const auto old = std::exchange(previous, 0);
+        project(graphics_, EventPollGate::Graphics);
+        project(mach_, EventPollGate::Mach);
+        project(io_, EventPollGate::Io);
+        project(hid_, EventPollGate::Hid);
+        project(file_, EventPollGate::File);
+        project(vnode_, EventPollGate::Vnode);
+        project(process_, EventPollGate::Process);
+        project(fsevents_, EventPollGate::Fsevents);
+        update_counts(old, previous);
+        set(subscribed_, slot, previous != 0);
     }
 
 private:
+    // Count the projected bits, not live gate flags. Invalidation races
+    // publish a dirty bit and retries retain their old projection.
+    void update_counts(unsigned old, unsigned current) noexcept
+    {
+        if ((old ^ current) & EventPollGate::Io)
+            (current & EventPollGate::Io) ? ++io_count_ : --io_count_;
+        if ((old ^ current) & EventPollGate::Mach)
+            (current & EventPollGate::Mach) ? ++mach_count_ : --mach_count_;
+    }
+    unsigned io_count_ {}, mach_count_ {};
+
     struct Deadline {
         std::uint64_t guest = EventPollGate::never;
         std::int64_t host = EventPollGate::no_probe;
@@ -288,7 +350,10 @@ private:
         if (deadline.guest > now && deadline.host > host)
             return;
         if (node >= DirtySet::capacity) {
-            set(ready_, node - DirtySet::capacity, true);
+            // A deadline can precede the first dirty or epoch-selected word.
+            const auto slot = node - DirtySet::capacity;
+            word_ = std::min(word_, slot / 64);
+            set(ready_, slot, true);
             return;
         }
         include_due(node * 2, now, host);
@@ -298,6 +363,7 @@ private:
     Mask ready_ { }, io_ { }, hid_ { }, file_ { };
     Mask vnode_ { }, process_ { }, fsevents_ { }, graphics_ { }, mach_ { };
     Mask dirty_ { }, before_deadlines_ { }, rearm_ { }, subscribed_ { };
+    std::array<std::uint8_t, DirtySet::capacity> interests_ {};
     std::array<EventDelivery, DirtySet::capacity> reason_ { };
     std::size_t word_ { }, active_words_ { };
 };

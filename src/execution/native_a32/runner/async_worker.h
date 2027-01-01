@@ -31,24 +31,31 @@ static const void *next_async_run(struct Carrier *carrier, const void *stopped_d
     if (stopped_d)
         async_reply(state, 0, stopped_d);
     for (;;) {
-        // Fault retries are usually immediate. Only shorten the extension
-        // after repeated long gaps between terminal worker turns.
-        const bool train = state->worker && (state->result.reason == ILEMU_A32_SVC ||
+        // Only worker turns train the gap history. A long gap between
+        // frames must not shorten the next direct SVC handoff.
+        const bool terminal = state->result.reason == ILEMU_A32_SVC ||
+                              state->result.reason == ILEMU_A32_TIMEOUT;
+        const bool train = state->worker && terminal;
+        const bool short_wait = terminal && ((state->request.reserved & 1U) ||
                                              state->result.reason == ILEMU_A32_TIMEOUT);
         bool late = false;
         // No withdrawal here. The committed length stays ours until
         // async_reply offers the next request before publishing the reply.
         uint32_t length;
-        while ((length = frame_state(&frames->request)) <= ILEMU_A32_WAITING) {
+        while ((length = __atomic_load_n(&frames->request.state, __ATOMIC_RELAXED)) <= ILEMU_A32_WAITING) {
             if (length == ILEMU_A32_WAITING)
                 runner_syscall(__NR_futex, (uintptr_t)&frames->request.state, FUTEX_WAIT,
                                ILEMU_A32_WAITING, (uintptr_t)&request_timeout, 0, 0);
             else
-                late = wait_for_request(&frames->request, &frames->reply,
+                late = wait_for_request(&frames->request, short_wait ? NULL : &frames->reply,
                                         train ? &state->slow_requests : NULL);
         }
-        state->slow_requests = next_slow_waits(state->slow_requests, train && late);
-        state->worker = (frames->flags & ILEMU_A32_ASYNC_WORKER) != 0;
+        // Only a committed length carries payload. Pair that load with the
+        // sender's release once, avoiding a DMB on each LISTENING/WAITING.
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const bool worker = (frames->flags & ILEMU_A32_ASYNC_WORKER) != 0;
+        state->slow_requests = next_slow_waits(state->slow_requests, train && late && worker);
+        state->worker = worker;
         IlemuA32Header header;
         if (length < sizeof(header) + sizeof(state->request) || length > sizeof(frames->request_bytes))
             finish(1);

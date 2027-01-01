@@ -401,6 +401,10 @@ namespace {
 
     std::mutex global_identity_mutex;
     std::map<std::string, GlobalIdentityRecord> global_identities;
+    // A secondary index into the same bounded LRU. Hard links can reuse the
+    // digest, but never borrow another path's pager or namespace revision.
+    // The full descriptor generation includes nanosecond mtime AND ctime.
+    std::map<GuestFileGeneration, decltype(global_identities)::iterator> identities_by_generation;
     std::list<std::string> global_identity_lru;
     std::map<std::string, std::shared_ptr<GlobalIdentityFlight>>
         global_identity_flights;
@@ -578,42 +582,56 @@ namespace {
         iterator->second.lru_position = std::prev(global_identity_lru.end());
     }
 
-    void evict_global_identities_locked()
+    std::optional<ContentIdentity> lookup_identity_locked(const std::string& path,
+        const GuestFileGeneration& generation, std::optional<std::uint64_t> revision)
     {
-        while (global_identities.size() > maximum_global_identity_entries &&
-               !global_identity_lru.empty()) {
-            const auto key = std::move(global_identity_lru.front());
-            global_identity_lru.pop_front();
-            const auto identity = global_identities.find(key);
-            if (identity != global_identities.end()) {
-                global_identities.erase(identity);
-            }
+        auto entry = global_identities.find(path);
+        if (entry == global_identities.end() || entry->second.generation != generation) {
+            const auto alias = identities_by_generation.find(generation);
+            if (alias == identities_by_generation.end())
+                return {};
+            entry = alias->second;
         }
+        if (!identity_revision_matches(entry->second.generation_revision, revision))
+            return {};
+        touch_global_identity_locked(entry);
+        return entry->second.content_identity;
+    }
+
+    void erase_global_identity_locked(decltype(global_identities)::iterator entry)
+    {
+        const auto index = identities_by_generation.find(entry->second.generation);
+        if (index != identities_by_generation.end() && index->second == entry)
+            identities_by_generation.erase(index);
+        global_identity_lru.erase(entry->second.lru_position);
+        global_identities.erase(entry);
     }
 
     void store_global_identity_locked(
         const std::string& normalized_path, GlobalIdentityRecord record)
     {
-        const auto existing = global_identities.find(normalized_path);
+        // A forced watcher sample through a hard link supersedes the old
+        // digest even if the filesystem did not advance its timestamps.
+        const auto alias = identities_by_generation.find(record.generation);
+        if (alias != identities_by_generation.end() && alias->second->first != normalized_path)
+            erase_global_identity_locked(alias->second);
+        auto existing = global_identities.find(normalized_path);
+        if (existing != global_identities.end() && existing->second.generation != record.generation) {
+            erase_global_identity_locked(existing);
+            existing = global_identities.end();
+        }
         if (existing == global_identities.end()) {
             global_identity_lru.push_back(normalized_path);
             record.lru_position = std::prev(global_identity_lru.end());
-            global_identities.emplace(normalized_path, std::move(record));
+            existing = global_identities.emplace(normalized_path, std::move(record)).first;
         } else {
             record.lru_position = existing->second.lru_position;
             existing->second = std::move(record);
             touch_global_identity_locked(existing);
         }
-        evict_global_identities_locked();
-    }
-
-    void erase_global_identity_locked(const std::string& normalized_path)
-    {
-        const auto identity = global_identities.find(normalized_path);
-        if (identity == global_identities.end())
-            return;
-        global_identity_lru.erase(identity->second.lru_position);
-        global_identities.erase(identity);
+        identities_by_generation.insert_or_assign(existing->second.generation, existing);
+        if (global_identities.size() > maximum_global_identity_entries)
+            erase_global_identity_locked(global_identities.find(global_identity_lru.front()));
     }
 
     void publish_global_identity(const std::string& normalized_path,
@@ -663,21 +681,31 @@ namespace {
         flight->condition.notify_all();
     }
 
-    void invalidate_global_identity(const std::string& normalized_path)
+    void invalidate_global_identity(const std::string& normalized_path,
+        const std::optional<GuestFileGeneration>& generation = std::nullopt, bool observation = false)
     {
-        const std::scoped_lock lock { global_identity_mutex };
-        erase_global_identity_locked(normalized_path);
-        global_identity_flights.erase(normalized_path);
-        // Generation-registry keys intentionally retain the lexical namespace
-        // path, while the shared identity cache is keyed by the resolved file
-        // object. Invalidate both views for an existing path.  If the path is a
-        // symlink, this resolves the current target without changing the
-        // namespace key.
+        // The registry uses lexical names while loader entries use resolved
+        // names. Resolve before taking the process-wide lock.
         const auto object_path = stable_path(normalized_path);
-        if (object_path == normalized_path)
-            return;
-        erase_global_identity_locked(object_path);
-        global_identity_flights.erase(object_path);
+        const std::scoped_lock lock { global_identity_mutex };
+        if (!observation && generation) {
+            const auto alias = identities_by_generation.find(*generation);
+            if (alias != identities_by_generation.end())
+                erase_global_identity_locked(alias->second);
+        }
+        const auto invalidate = [&](const std::string& key) {
+            // First observation by a new registry is not a write. Keep an
+            // exact loader digest (or flight) for that very same vnode.
+            const auto entry = global_identities.find(key);
+            if (entry != global_identities.end() && (!observation || entry->second.generation != generation))
+                erase_global_identity_locked(entry);
+            const auto flight = global_identity_flights.find(key);
+            if (flight != global_identity_flights.end() && (!observation || flight->second->generation != generation))
+                global_identity_flights.erase(flight);
+        };
+        invalidate(normalized_path);
+        if (object_path != normalized_path)
+            invalidate(object_path);
     }
 
     [[nodiscard]] unsigned mutation_priority(GuestFileMutationKind mutation)
@@ -998,14 +1026,9 @@ SharedFileIdentityResult shared_file_identity(const std::filesystem::path& path,
     bool compute = false;
     {
         const std::scoped_lock lock { global_identity_mutex };
-        const auto identity = global_identities.find(normalized_path);
-        if (!force_recompute && identity != global_identities.end() &&
-            identity->second.generation == generation &&
-            identity_revision_matches(
-                identity->second.generation_revision, generation_revision)) {
-            touch_global_identity_locked(identity);
-            content_identity = identity->second.content_identity;
-        } else {
+        if (!force_recompute)
+            content_identity = lookup_identity_locked(normalized_path, generation, generation_revision);
+        if (!content_identity) {
             const auto existing_flight =
                 global_identity_flights.find(normalized_path);
             if (existing_flight != global_identity_flights.end() &&
@@ -1031,7 +1054,9 @@ SharedFileIdentityResult shared_file_identity(const std::filesystem::path& path,
         // second locked section only publishes if this flight still owns the
         // same generation/revision key; replacement invalidation can discard
         // it.
-        const auto computed_identity = sha256_file(descriptor);
+        auto computed_identity = sha256_file(descriptor);
+        if (computed_identity && file_descriptor_generation(descriptor) != generation)
+            computed_identity.reset();
         {
             const std::scoped_lock lock { global_identity_mutex };
             const auto existing_flight =
@@ -1104,11 +1129,7 @@ std::optional<ContentIdentity> cached_file_identity(
 {
     const auto key = stable_path(path);
     const std::scoped_lock lock { global_identity_mutex };
-    const auto it = global_identities.find(key);
-    if (it == global_identities.end() || it->second.generation != generation)
-        return std::nullopt;
-    touch_global_identity_locked(it);
-    return it->second.content_identity;
+    return lookup_identity_locked(key, generation, std::nullopt);
 }
 
 void seed_shared_file_identity(const std::filesystem::path& path,
@@ -1658,7 +1679,7 @@ GuestFileGenerationSnapshot GuestFileGenerationRegistry::record_normalized(
     }
     set_snapshot_locked(iterator, { next_revision_++,
         std::move(generation), mutation, std::move(content_identity) });
-    invalidate_global_identity(key);
+    invalidate_global_identity(key, entry.snapshot.generation, !force_revision);
     enqueue_mutation_locked(key, mutation);
     evict_entries_locked();
     return entry.snapshot;
@@ -1723,7 +1744,7 @@ GuestFileGenerationSnapshot GuestFileGenerationRegistry::observe_normalized(
     }
     set_snapshot_locked(iterator, { next_revision_++, generation,
         GuestFileMutationKind::Observation, std::nullopt });
-    invalidate_global_identity(key);
+    invalidate_global_identity(key, generation, true);
     evict_entries_locked();
     return entry.snapshot;
 }
@@ -1758,7 +1779,7 @@ GuestFileGenerationSnapshot GuestFileGenerationRegistry::record_descriptor(
             touch_entry_locked(iterator);
             set_snapshot_locked(iterator, { next_revision_++,
                 generation, mutation, content_identity });
-            invalidate_global_identity(entry_path);
+            invalidate_global_identity(entry_path, generation);
             enqueue_mutation_locked(entry_path, mutation);
             if (entry_path == key || !result)
                 result = entry.snapshot;
@@ -1773,7 +1794,7 @@ GuestFileGenerationSnapshot GuestFileGenerationRegistry::record_descriptor(
         auto& entry = iterator->second;
         set_snapshot_locked(iterator, { next_revision_++,
             generation, mutation, std::move(content_identity) });
-        invalidate_global_identity(key);
+        invalidate_global_identity(key, generation);
         enqueue_mutation_locked(key, mutation);
         result = entry.snapshot;
     }
@@ -3025,14 +3046,7 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
     if (!content_identity) {
         {
             const std::scoped_lock lock { global_identity_mutex };
-            const auto identity = global_identities.find(normalized_path);
-            if (identity != global_identities.end() &&
-                identity->second.generation == generation &&
-                identity_revision_matches(identity->second.generation_revision,
-                    generation_revision)) {
-                touch_global_identity_locked(identity);
-                content_identity = identity->second.content_identity;
-            }
+            content_identity = lookup_identity_locked(normalized_path, generation, generation_revision);
         }
         if (content_identity) {
             const std::scoped_lock cache_lock { mutex_ };

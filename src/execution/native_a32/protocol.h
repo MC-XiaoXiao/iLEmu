@@ -37,6 +37,9 @@
 #define ILEMU_A32_MAX_CANONICAL_RANGE UINT32_C(32)
 #define ILEMU_A32_CANONICAL_BYTES (ILEMU_A32_CANONICAL_SLOTS * ILEMU_A32_PAGE_SIZE)
 #define ILEMU_A32_MAX_RANGE UINT32_C(1048576)
+/* Two lazy file windows can share one descriptor and receipt. Each mmap2
+ * remains bounded by MAX_RANGE. Copied repairs and exchange slots stay small. */
+#define ILEMU_A32_MAX_IMMUTABLE_RUN (2U * ILEMU_A32_MAX_RANGE)
 #define ILEMU_A32_MAX_THREADS 4U
 #define ILEMU_A32_MAX_THREAD_SLOTS 576U
 #define ILEMU_A32_MAX_TIMEOUT_MS UINT32_C(1000)
@@ -293,6 +296,11 @@ enum {
     ILEMU_A32_EXT_FAST_TRAMPOLINES = 32768U,
     /* GETTIMEOFDAY_REG with tail_offset == 0 uses the iOS 10 copyout ABI. */
     ILEMU_A32_EXT_COPYOUT_TRAMPOLINE = 65536U,
+    /* Old clients pipeline receipts but never exceed one window. */
+    ILEMU_A32_EXT_VM_RANGES_V1 = 131072U,
+    /* Supports pipelined UNMAP/PROTECT receipts. MAP_IMMUTABLE,
+     * restore prefixes and UNMAP accept up to MAX_IMMUTABLE_RUN bytes. */
+    ILEMU_A32_EXT_VM_RANGES = 262144U,
 };
 
 /* Address and size are page-aligned. PUSH appends size bytes to the request.
@@ -337,14 +345,17 @@ typedef struct {
 
 /* Permission to use the installed view lasts for one RUN only. */
 #define ILEMU_A32_KERNEL_ENTRY UINT32_C(0x80000000)
+/* The sender shares a CPU with the runner. Park on the next request. */
+#define ILEMU_A32_RUN_NO_SPIN UINT32_C(0x40000000)
 #define ILEMU_A32_INLINE_PROMOTIONS UINT32_C(0x10000000)
 static inline uint32_t ilemu_a32_run_slot(uint32_t flags)
 {
-    return (flags & ~(ILEMU_A32_KERNEL_ENTRY | ILEMU_A32_INLINE_PROMOTIONS)) >> 1;
+    return (flags & ~(ILEMU_A32_KERNEL_ENTRY | ILEMU_A32_RUN_NO_SPIN | ILEMU_A32_INLINE_PROMOTIONS)) >> 1U;
 }
 
 /* RUN_THREADS executes 2..MAX_THREADS consecutive RunRequests in the
- * same address space. The reserved word is 0 (normal) or 1 (background).
+ * same address space. Bit 0 selects background scheduling. For either
+ * group opcode the first request's NO_SPIN controls the shared handoff.
  * A success reply contains one RunResult per request, in order, followed
  * by a single journal of at most MAX_DIRTY_PAGES promoted addresses.
  * All threads have stopped before the reply. ENOTSUP means none ran.
@@ -355,7 +366,7 @@ static inline uint32_t ilemu_a32_run_slot(uint32_t flags)
  * encode (slot << 1) | background plus negotiated high-bit flags.
  * Slot zero is the runner leader. SET_KERNEL_VIEW installs one task view
  * for subsequent requests that explicitly opt in with KERNEL_ENTRY.
- * Without the capability, single-context RUNs keep reserved zero.
+ * Without the capability, single-context RUNs use only the NO_SPIN hint.
  * EAGAIN on RUN_SLOTS means no thread ran and a later group may retry. */
 
 /* RUN_AFTER_REPAIR contains this prefix, an ordinary guarded/inline RUN

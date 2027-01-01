@@ -641,8 +641,9 @@ static void stop_guest(struct Carrier *carrier, int signal_number, const siginfo
     get_registers(&result->state, &context->uc_mcontext);
     result->state.thread_pointer_read_only = carrier->request->state.thread_pointer_read_only;
     result->state.thread_pointer_user_rw = guest_rw;
-    // Async replies take the D registers directly from this signal frame.
-    if (!carrier->async)
+    // Both chained paths can publish the D registers straight from this
+    // signal frame. Groups and the ordinary command loop need a private copy.
+    if (!carrier->async && (parallel_run || !short_run_opcode))
         __builtin_memcpy_inline(result->state.d, vfp->d, sizeof(vfp->d));
     result->state.fpscr = vfp->fpscr;
     if (parallel_run) {
@@ -738,11 +739,16 @@ static void begin_run(uint32_t opcode)
     if (svc_batch_opcode)
         svc_count = 0;
     register_count = 0;
-    if (opcode == ILEMU_A32_RUN_REGISTER_CALLS)
+    const bool recording = opcode == ILEMU_A32_RUN_REGISTER_CALLS;
+    if (recording)
         record_words = 0;
-    register_calls_enabled = opcode == ILEMU_A32_RUN_REGISTER_CALLS;
-    if (trampoline_rw)
-        trampoline_rw->allow_copyout_tod = !register_calls_enabled;
+    // The trampoline page is shared by every carrier. Keep its read-mostly
+    // line clean across a chain of ordinary RUNs.
+    if (recording != register_calls_enabled) {
+        register_calls_enabled = recording;
+        if (trampoline_rw)
+            trampoline_rw->allow_copyout_tod = !recording;
+    }
 }
 
 static void reset_run_result(IlemuA32RunResult *result)
@@ -788,7 +794,7 @@ static void capture_inline_pages(uint8_t *records, const uint32_t *bases, size_t
 
 // Snapshot and rearm a bounded dirty batch while the guest is stopped.
 // Larger replies keep the command loop's stream and full journal path.
-static const void *next_shared_run(struct Carrier *carrier)
+static const void *next_shared_run(struct Carrier *carrier, const void *stopped_d)
 {
     if (!short_run_opcode || reply_bytes || streaming_reply || request_offer != NO_OFFER ||
         (shared_request && request_offset != request_end))
@@ -840,8 +846,11 @@ static const void *next_shared_run(struct Carrier *carrier)
     };
     offer_next_request();
     __builtin_memcpy_inline(exchange->reply_bytes, &response, sizeof(response));
-    __builtin_memcpy_inline(exchange->reply_bytes + sizeof(response), &run_output.result,
-                            sizeof(run_output.result));
+    uint8_t *out = exchange->reply_bytes + sizeof(response);
+    __builtin_memcpy_inline(out, &run_output.result, d_offset);
+    __builtin_memcpy_inline(out + d_offset, stopped_d, d_end - d_offset);
+    __builtin_memcpy_inline(out + d_end, (const uint8_t *)&run_output.result + d_end,
+                            sizeof(run_output.result) - d_end);
     if (!publish_reply(sizeof(response) + response.payload_size)) {
         // The client withdrew its offer during the copy. Send the already
         // committed result exactly once, without rearming the guard again.
@@ -936,7 +945,7 @@ static const void *next_shared_run(struct Carrier *carrier)
     const void *d = load_chained_request(&run_request.run, request);
     // Changing slot or scheduling policy requires a handoff through the
     // normal parser, even for an otherwise chainable clean RUN.
-    if (((run_request.run.reserved ^ previous) & ~ILEMU_A32_INLINE_PROMOTIONS) ||
+    if (((run_request.run.reserved ^ previous) & ~(ILEMU_A32_INLINE_PROMOTIONS | ILEMU_A32_RUN_NO_SPIN)) ||
         ilemu_a32_run_slot(previous) != carrier->index ||
         !valid_run_state(&run_request.run))
         return NULL;
@@ -949,6 +958,7 @@ static const void *next_shared_run(struct Carrier *carrier)
         return NULL;
 
     request_offset = request_end;
+    runner_no_spin_next = (run_request.run.reserved & ILEMU_A32_RUN_NO_SPIN) != 0;
     short_previous_count = (sig_atomic_t)previous_count;
     short_run_opcode = (sig_atomic_t)header.opcode;
     begin_run(header.opcode);
@@ -1178,14 +1188,17 @@ static bool sample_svc(mcontext_t *context)
     _Static_assert(__atomic_always_lock_free(1, 0), "sample flag");
     _Static_assert(ILEMU_A32_SLOT_EXTENSION + 12 + sizeof(IlemuA32Header) +
         sizeof(run_request) <= sizeof(exchange->request_bytes), "sample outside command");
-    if (!exchange_active || parallel_run)
+    if (!exchange_active || parallel_run || runner_no_spin_next)
         return false;
     bool accepted = false;
     if (frame_state(&exchange->reply) == ILEMU_A32_LISTENING) {
         uint8_t *slot = sample_slot(exchange);
         __atomic_store_n(slot, 1, __ATOMIC_RELEASE);
         for (unsigned i = 0; i < 2048; ++i) {
-            if (!__atomic_load_n(slot, __ATOMIC_ACQUIRE)) {
+            if (!__atomic_load_n(slot, __ATOMIC_RELAXED)) {
+                // Acquire the two words once, only after the client has
+                // published them. Polling an outstanding sample needs no DMB.
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
                 __builtin_memcpy_inline(&context->arm_r0, slot + 4, 2 * sizeof(uint32_t));
                 accepted = true;
                 break;
@@ -1572,8 +1585,12 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
     // owner may change parallel_run, reset the image or hand us the stream.
     const bool parallel = parallel_run;
     const void *d = carrier->async ? next_async_run(carrier, vfp->d)
-        : !parallel ? next_shared_run(carrier)
+        : !parallel ? next_shared_run(carrier, vfp->d)
         : next_group_run(carrier) ? carrier->request->state.d : NULL;
+    // A large inline journal or a withdrawn offer can leave the result
+    // with resume_run. Preserve its D registers before restoring host VFP.
+    if (!d && !parallel && !carrier->async && short_run_opcode && carrier->phase != REPLIED)
+        __builtin_memcpy_inline(carrier->result->state.d, vfp->d, sizeof(vfp->d));
     if (d) {
         // Return through this kernel frame directly. Restore the original
         // coprocessor records before installing another thread's VFP state.
@@ -1820,11 +1837,16 @@ static int install_svc_filter(const struct Carrier *carrier)
     return 0;
 }
 
-static bool valid_range(const IlemuA32Range *range)
+static bool valid_sized_range(const IlemuA32Range *range, uint32_t limit)
 {
-    return range->size && range->size <= ILEMU_A32_MAX_RANGE &&
+    return range->size && range->size <= limit &&
         ((range->address | range->size) & (ILEMU_A32_PAGE_SIZE - 1)) == 0 &&
         (uint64_t)range->address + range->size <= UINT32_MAX;
+}
+
+static bool valid_range(const IlemuA32Range *range)
+{
+    return valid_sized_range(range, ILEMU_A32_MAX_RANGE);
 }
 
 // Range repairs can run with guest TLS, including their rollback. Prevent
@@ -2081,7 +2103,8 @@ static int map_immutable(const IlemuA32Immutable *request, int fd)
     const uint32_t base = range->address;
     const uint32_t first = base / ILEMU_A32_PAGE_SIZE;
     const uint32_t count = range->size / ILEMU_A32_PAGE_SIZE;
-    if (!valid_range(range) || base < ILEMU_A32_ALIAS_MIN_ADDRESS ||
+    if (!valid_sized_range(range, ILEMU_A32_MAX_IMMUTABLE_RUN) ||
+        request->offset_pages > UINT32_MAX - (count - 1U) || base < ILEMU_A32_ALIAS_MIN_ADDRESS ||
         (range->protection != ILEMU_A32_READ &&
          range->protection != (ILEMU_A32_READ | ILEMU_A32_EXEC)))
         return EINVAL;
@@ -2095,16 +2118,28 @@ static int map_immutable(const IlemuA32Immutable *request, int fd)
         canonical_stat.st_size < 0 || (uint64_t)canonical_stat.st_size <
             (uint64_t)request->offset_pages * ILEMU_A32_PAGE_SIZE + range->size)
         return EACCES;
-    const long mapped = runner_canonical_syscall(__NR_mmap2, base, range->size,
-        native_protection(range->protection), MAP_PRIVATE | MAP_FIXED_NOREPLACE,
-        fd, request->offset_pages);
-    const int error = syscall_error(mapped);
-    if (error)
-        return error;
-    if ((uint32_t)mapped != base) {
-        if (CALL(__NR_munmap, mapped, range->size, 0) < 0)
-            finish(1);
-        return EADDRNOTAVAIL;
+    // One validated FD and receipt for adjacent windows. Keep every mmap2
+    // within the existing seccomp bound. Publish only after the last window,
+    // rolling back exactly our prefix on an old-kernel relocation or failure.
+    for (uint32_t done = 0; done < range->size;) {
+        uint32_t size = range->size - done;
+        if (size > ILEMU_A32_MAX_RANGE)
+            size = ILEMU_A32_MAX_RANGE;
+        const long mapped = runner_canonical_syscall(__NR_mmap2, base + done, size,
+            native_protection(range->protection), MAP_PRIVATE | MAP_FIXED_NOREPLACE,
+            fd, request->offset_pages + done / ILEMU_A32_PAGE_SIZE);
+        int error = syscall_error(mapped);
+        if (!error && (uint32_t)mapped != base + done) {
+            if (CALL(__NR_munmap, mapped, size, 0) < 0)
+                finish(1);
+            error = EADDRNOTAVAIL;
+        }
+        if (error) {
+            if (done && CALL(__NR_munmap, base, done, 0) < 0)
+                finish(1);
+            return error;
+        }
+        done += size;
     }
     set_immutable_pages(first, count, true);
     record_mapping(range);
@@ -2203,10 +2238,31 @@ static int change_range(const IlemuA32Range *range, uint32_t opcode)
     uint8_t *flags = &pages[first];
     const size_t count = range->size / ILEMU_A32_PAGE_SIZE;
     if (opcode == ILEMU_A32_UNMAP) {
+        // UNMAP always runs quiesced. Check all ownership bits before
+        // touching the VMA, without an acquire barrier for every page.
+        const uint32_t mask = UINT32_C(0x01010101) * GUEST_MAPPED;
+        size_t i = 0;
+        for (; i + 4 <= count; i += 4) {
+            uint32_t word;
+            __builtin_memcpy_inline(&word, flags + i, sizeof(word));
+            if ((word & mask) != mask)
+                return ENOENT;
+        }
+        for (; i < count; ++i)
+            if (!(flags[i] & GUEST_MAPPED))
+                return ENOENT;
         const long status = CALL(__NR_munmap, range->address, range->size, 0);
         if (status < 0)
             return syscall_error(status);
-        fill_page_flags(flags, count, 0);
+        // No concurrent readers until end_quiesce. Fixed inline stores
+        // keep this path independent of libc and the guest TLS registers.
+        for (i = 0; i + 32 <= count; i += 32) {
+            __builtin_memset_inline(flags + i, 0, 32);
+            // Prevent loop idiom recognition from recreating __aeabi_memclr.
+            __asm__ volatile("" ::: "memory");
+        }
+        if (i < count)
+            fill_page_flags(flags + i, count - i, 0);
         update_occupancy(first, count, false);
         set_immutable_pages(first, count, false);
         return 0;
@@ -2281,9 +2337,9 @@ static int transfer_page(uint32_t address, uint8_t *buffer, bool push)
     return 0;
 }
 
-// PUSH runs with the guests stopped. Only uniform private guards qualify,
-// so both transitions cover the entire range without changing its journal.
-static int push_private_range(const IlemuA32Range *range, const uint8_t *data)
+// PUSH runs with the guests stopped. All qualifying anonymous mirrors
+// have the same native RO protection. Preserve each page's guard tag.
+static int push_readonly_range(const IlemuA32Range *range, const uint8_t *data)
 {
     const uint32_t base = range->address, size = range->size;
     const int error = syscall_error(CALL(__NR_mprotect, base, size, PROT_READ | PROT_WRITE));
@@ -2341,6 +2397,12 @@ static void handle_range(const IlemuA32Header *header, bool stopped)
         finish(1);
     uint8_t *data = push ? read_page_data(transfer_size) : transfer;
 
+    if (opcode == ILEMU_A32_UNMAP) {
+        const int error = valid_sized_range(&range, ILEMU_A32_MAX_IMMUTABLE_RUN)
+            ? change_range(&range, opcode) : EINVAL;
+        reply(opcode, error, NULL, 0);
+        return;
+    }
     const bool valid = valid_range(&range);
     bool downgrade = false;
     if (async_open && !stopped && opcode == ILEMU_A32_PROTECT && valid &&
@@ -2367,15 +2429,16 @@ static void handle_range(const IlemuA32Header *header, bool stopped)
         (!changes_permissions || valid_permissions)) {
         error = 0;
         bool direct_pull = opcode == ILEMU_A32_PULL;
-        bool private_push = opcode == ILEMU_A32_PUSH && range.size > ILEMU_A32_PAGE_SIZE;
+        bool readonly_push = opcode == ILEMU_A32_PUSH && range.size > ILEMU_A32_PAGE_SIZE;
         for (uint32_t offset = 0; offset < range.size; offset += ILEMU_A32_PAGE_SIZE) {
             const uint8_t flags = page_flags(range.address + offset);
             if (direct_pull && (!(flags & ILEMU_A32_READ) ||
                     immutable_page((range.address + offset) / ILEMU_A32_PAGE_SIZE)))
                 direct_pull = false;
-            if (private_push && (flags != PRIVATE_RO_PAGE ||
+            if (readonly_push && ((flags != PRIVATE_RO_PAGE && flags != TRACKED_RO_PAGE &&
+                    flags != (GUEST_MAPPED | ILEMU_A32_READ)) ||
                     immutable_page((range.address + offset) / ILEMU_A32_PAGE_SIZE)))
-                private_push = false;
+                readonly_push = false;
             if ((opcode == ILEMU_A32_PUSH || opcode == ILEMU_A32_PULL) &&
                 (flags & GUEST_CANONICAL_PAGE)) {
                 error = EPERM;
@@ -2390,15 +2453,15 @@ static void handle_range(const IlemuA32Header *header, bool stopped)
         if (!error) {
             if (map)
                 error = initialize ? map_data(&range, data, async_open && !stopped) : map_range(&range);
-            else if (opcode == ILEMU_A32_UNMAP || opcode == ILEMU_A32_PROTECT)
+            else if (opcode == ILEMU_A32_PROTECT)
                 error = change_range(&range, opcode);
             else if (direct_pull) {
                 // PULL holds quiescence through reply publication. Copy
                 // readable mirrors directly to the slot or stream.
                 reply(opcode, 0, (const void *)(uintptr_t)range.address, range.size);
                 return;
-            } else if (private_push)
-                error = push_private_range(&range, data);
+            } else if (readonly_push)
+                error = push_readonly_range(&range, data);
             else {
                 if (!push)
                     transfer_dirty = true;
@@ -2423,14 +2486,29 @@ static int request_entry(const struct Carrier *carrier)
 
 enum WorkerState { STARTING, PARKED, RUNNING, DISPATCH, UNAVAILABLE };
 
+// Each private mailbox has one receiver for a given state. A group
+// member can finish before the owner starts collecting, and a hot pair
+// can catch its next RUNNING while still probing. Neither needs a wake.
+enum { WORKER_WAITING = 1U << 8 };
+
+static uint32_t worker_state(const uint32_t *state)
+{
+    return __atomic_load_n(state, __ATOMIC_ACQUIRE) & ~WORKER_WAITING;
+}
+
 static uint32_t wait_for_change(uint32_t *state, uint32_t previous)
 {
+    const uint32_t waiting = previous | WORKER_WAITING;
     for (;;) {
-        const uint32_t value = __atomic_load_n(state, __ATOMIC_ACQUIRE);
-        if (value != previous)
-            return value;
+        // Register before sleeping. If publication wins, acquire it here.
+        // If it follows registration, the kernel checks the marked value
+        // even when the matching wake happens before FUTEX_WAIT_PRIVATE.
+        uint32_t value = previous;
+        if (!__atomic_compare_exchange_n(state, &value, waiting, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && value != waiting)
+            return value & ~WORKER_WAITING;
         const long status = runner_worker_syscall(__NR_futex, (uintptr_t)state,
-                                                  FUTEX_WAIT_PRIVATE, previous);
+                                                  FUTEX_WAIT_PRIVATE, waiting);
         if (status < 0 && status != -EAGAIN && status != -EINTR)
             finish(1);
     }
@@ -2438,8 +2516,9 @@ static uint32_t wait_for_change(uint32_t *state, uint32_t previous)
 
 static void publish_state(uint32_t *state, uint32_t next)
 {
-    __atomic_store_n(state, next, __ATOMIC_RELEASE);
-    if (runner_worker_syscall(__NR_futex, (uintptr_t)state, FUTEX_WAKE_PRIVATE, 1) < 0)
+    const uint32_t previous = __atomic_exchange_n(state, next, __ATOMIC_RELEASE);
+    if ((previous & WORKER_WAITING) &&
+        runner_worker_syscall(__NR_futex, (uintptr_t)state, FUTEX_WAKE_PRIVATE, 1) < 0)
         finish(1);
 }
 
@@ -2518,19 +2597,8 @@ static void *worker_loop(void *argument)
     char name[16];
     snprintf(name, sizeof(name), "ilemu-a32-%u", carrier->index);
     pthread_setname_np(pthread_self(), name);
-#if defined(__ANDROID__)
-    // A prewarmed runner creates its manager before the control owner
-    // places the leader. Workers inherit the manager's original mask.
-    // Match the leader even after a transition to the wider background mask.
-    if (exchange_active) {
-        cpu_set_t allowed, leader_cpus;
-        if (!sched_getaffinity(0, sizeof(allowed), &allowed) &&
-            !sched_getaffinity(process_id, sizeof(leader_cpus), &leader_cpus)) {
-            if (CPU_COUNT(&leader_cpus) >= 2 && !CPU_EQUAL(&allowed, &leader_cpus))
-                (void)sched_setaffinity(0, sizeof(leader_cpus), &leader_cpus);
-        }
-    }
-#endif
+    // Synchronous slots inherit the manager's process placement. The client
+    // places each async TID after OPEN and before publishing its first RUN.
     struct SignalStack stack;
     if (prepare_carrier(carrier, &stack)) {
         publish_state(state, UNAVAILABLE);
@@ -2601,7 +2669,7 @@ static bool ensure_worker(uint32_t slot)
     if (!threads_available || slot >= carrier_count)
         return false;
     uint32_t *state = &worker_states[slot];
-    const uint32_t status = __atomic_load_n(state, __ATOMIC_ACQUIRE);
+    const uint32_t status = worker_state(state);
     if (status == PARKED || status == DISPATCH)
         return true;
     __atomic_store_n(state, STARTING, __ATOMIC_RELAXED);
@@ -2609,7 +2677,7 @@ static bool ensure_worker(uint32_t slot)
     publish_state(creator_state, RUNNING);
     if (wait_for_change(creator_state, RUNNING) != PARKED)
         finish(1);
-    return __atomic_load_n(state, __ATOMIC_ACQUIRE) == PARKED;
+    return worker_state(state) == PARKED;
 }
 
 static void wait_worker(const struct Carrier *carrier)
@@ -2630,11 +2698,13 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
         count * sizeof(*requests) != header->payload_size ||
         !read_all(requests, header->payload_size))
         finish(1);
+    runner_no_spin_next = (requests[0].reserved & ILEMU_A32_RUN_NO_SPIN) != 0;
     uint32_t occupied[(ILEMU_A32_MAX_THREAD_SLOTS + 31) / 32] = { 0 };
     for (size_t i = 0; i < count; ++i) {
         const uint32_t slot = slots ? ilemu_a32_run_slot(requests[i].reserved) : i;
         const uint32_t bit = 1U << (slot % 32U);
-        if (!valid_run_state(&requests[i]) || (!slots && requests[i].reserved > 1) ||
+        if (!valid_run_state(&requests[i]) ||
+            (!slots && (requests[i].reserved & ~ILEMU_A32_RUN_NO_SPIN) > 1U) ||
             slot >= ILEMU_A32_MAX_THREAD_SLOTS || (occupied[slot / 32U] & bit)) {
             reply(header->opcode, EINVAL, NULL, 0);
             return;
@@ -2660,7 +2730,7 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
     // Only probe for a repeated foreground pair including the command
     // owner. Several polling peers compete with the owner and each other.
     struct Carrier *peer = NULL;
-    if (count == 2 && !((requests[0].reserved | requests[1].reserved) & 1U)) {
+    if (!runner_no_spin_next && count == 2 && !((requests[0].reserved | requests[1].reserved) & 1U)) {
         if (group_members[0] == owner)
             peer = group_members[1];
         else if (group_members[1] == owner)
@@ -2951,6 +3021,7 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
     } else if (!read_stream((uint8_t *)&run_request, request_size)) {
         finish(1);
     }
+    runner_no_spin_next = (run_request.run.reserved & ILEMU_A32_RUN_NO_SPIN) != 0;
 
     if (canonical) {
         const int error = install_canonical_page(canonical);
@@ -3033,9 +3104,11 @@ static void resume_run(struct Carrier *carrier)
     if (!error)
         error = carrier->run_error;
     svc_batch_opcode = 0;
-    register_calls_enabled = false;
-    if (trampoline_rw)
-        trampoline_rw->allow_copyout_tod = 1;
+    if (register_calls_enabled) {
+        register_calls_enabled = false;
+        if (trampoline_rw)
+            trampoline_rw->allow_copyout_tod = 1;
+    }
     if (carrier->phase == REPLIED) {
         carrier->phase = IDLE;
         return;
@@ -3159,7 +3232,8 @@ static void restore_immutable(uint32_t count)
         finish(1);
     while (count--) {
         IlemuA32Range range;
-        if (!read_all(&range, sizeof(range)) || !valid_range(&range) ||
+        if (!read_all(&range, sizeof(range)) ||
+            !valid_sized_range(&range, ILEMU_A32_MAX_IMMUTABLE_RUN) ||
             (range.protection != ILEMU_A32_READ &&
              range.protection != (ILEMU_A32_READ | ILEMU_A32_EXEC)))
             finish(1);
@@ -3213,11 +3287,12 @@ static int reset_image(bool keep_immutable)
     dirty_count = 0;
     guarded_run = false;
     last_pair_peer = NULL;
+    runner_no_spin_next = false;
     __builtin_memset_inline(&run_request, 0, sizeof(run_request));
     __builtin_memset_inline(&run_output, 0, sizeof(run_output));
     discard_transfer();
     for (size_t i = 0; i < ILEMU_A32_MAX_THREAD_SLOTS; ++i) {
-        const uint32_t state = __atomic_load_n(&worker_states[i], __ATOMIC_ACQUIRE);
+        const uint32_t state = worker_state(&worker_states[i]);
         if (state != PARKED && state != DISPATCH)
             continue;
         carriers[i].request = NULL;
@@ -3363,6 +3438,14 @@ int main(void)
         getsockname(ILEMU_A32_ALIAS_CHANNEL_FD, &address, &address_size) == 0 &&
         address.sa_family == AF_UNIX;
     prepare_exchange();
+    // Only negotiated futex peers can park without losing the slot. Keep
+    // the legacy polling fallback and the separately probed clock scale.
+    if (request_wait_enabled && request_ticks) {
+        // Terminal worker stops and unconsumed replies use the short
+        // window. A consumed reply can still chain the next warm RUN.
+        request_ticks = divide_u32_constant(runner_frequency, 31250U);     // 32 us
+        unconsumed_ticks = divide_u32_constant(runner_frequency, 100000U); // 10 us
+    }
     int error = close_inherited_files();
     if (!error && sysconf(_SC_PAGESIZE) != ILEMU_A32_PAGE_SIZE)
         error = ENOTSUP;
@@ -3418,7 +3501,7 @@ int main(void)
                     ILEMU_A32_CAP_CANONICAL_RANGE | ILEMU_A32_CAP_RUN_AFTER_CANONICAL : 0),
     };
     const IlemuA32HelloV2 greeting = { hello,
-        ILEMU_A32_EXT_TRACKED_READ_REPAIR |
+        ILEMU_A32_EXT_TRACKED_READ_REPAIR | ILEMU_A32_EXT_VM_RANGES_V1 | ILEMU_A32_EXT_VM_RANGES |
         (trampoline_ro && threads_available && runner_frequency && have_host_load_layout ?
             ILEMU_A32_EXT_FAST_TRAMPOLINES | ILEMU_A32_EXT_COPYOUT_TRAMPOLINE : 0) |
         (threads_available && staging_base && have_host_load_layout ? ILEMU_A32_EXT_ASYNC_CHANNELS : 0) |

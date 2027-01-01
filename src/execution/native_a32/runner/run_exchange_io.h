@@ -17,6 +17,7 @@ static IlemuA32ExchangeV4 *exchange_v4;
 static size_t exchange_size;
 static bool exchange_active;
 static bool request_wait_enabled;
+static bool runner_no_spin_next;
 static const struct timespec request_timeout = { .tv_sec = 0, .tv_nsec = 500000000 };
 static enum { NO_OFFER, OFFERED, SHARED_REPLY } request_offer;
 static bool shared_request;
@@ -227,11 +228,44 @@ static inline __attribute__((always_inline)) bool probe_timed_request(
 }
 #endif
 
+static bool request_no_spin(const IlemuA32FrameSlot *slot)
+{
+    if (slot == &exchange->request)
+        return runner_no_spin_next;
+    // Each async carrier owns its previous request. The sender can already
+    // be overwriting the shared bytes, and the command owner runs separately.
+    _Static_assert(offsetof(IlemuA32AsyncChannel, request) == 0, "request starts channel");
+    const IlemuA32AsyncChannel *channel = (const IlemuA32AsyncChannel *)slot;
+    const size_t index = channel - exchange_v4->async_channels;
+    return (async_states[index].request.reserved & ILEMU_A32_RUN_NO_SPIN) != 0;
+}
+
+static bool park_for_request(IlemuA32FrameSlot *slot)
+{
+    // Compete with publication and withdrawal before sleeping. A concurrent
+    // sender either wins the slot or observes WAITING and wakes us. The
+    // kernel rechecks the state, so a wake before FUTEX_WAIT cannot be lost.
+    uint32_t expected = ILEMU_A32_LISTENING;
+    if (!__atomic_compare_exchange_n(&slot->state, &expected, ILEMU_A32_WAITING,
+                                     false, __ATOMIC_RELEASE, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&slot->state, __ATOMIC_RELAXED) != ILEMU_A32_WAITING)
+        return false;
+    // Bound the wait even if the client exits. On timeout, interruption or
+    // error take_frame still arbitrates between a committed frame and the
+    // original socket. The signal path can have guest TLS installed here.
+    return runner_syscall(__NR_futex, (uintptr_t)&slot->state, FUTEX_WAIT,
+                          ILEMU_A32_WAITING, (uintptr_t)&request_timeout, 0, 0) == 0;
+}
+
 // Report only handoffs that actually slept and took at least twice the
 // full probe budget. A fast response or a raced park resets the history.
 static bool wait_for_request(IlemuA32FrameSlot *slot, const IlemuA32FrameSlot *reply_slot,
                              const unsigned *slow_requests)
 {
+    if (request_wait_enabled && request_no_spin(slot)) {
+        (void)park_for_request(slot);
+        return false;
+    }
 #if defined(__arm__)
     uint64_t start = 0;
     if (request_ticks) {
@@ -253,26 +287,11 @@ static bool wait_for_request(IlemuA32FrameSlot *slot, const IlemuA32FrameSlot *r
     if (probe_request(slot, reply_slot))
         return false;
 #endif
-    if (!request_wait_enabled)
+    if (!request_wait_enabled || !park_for_request(slot))
         return false;
-
-    // Compete with publication and withdrawal before sleeping. A concurrent
-    // sender either wins the slot or observes WAITING and wakes us. The
-    // kernel rechecks the state, so a wake before FUTEX_WAIT cannot be lost.
-    uint32_t expected = ILEMU_A32_LISTENING;
-    if (!__atomic_compare_exchange_n(&slot->state, &expected, ILEMU_A32_WAITING,
-                                     false, __ATOMIC_RELEASE, __ATOMIC_RELAXED) ||
-        __atomic_load_n(&slot->state, __ATOMIC_RELAXED) != ILEMU_A32_WAITING)
-        return false;
-    // Bound the wait even if the client exits. On timeout, interruption or
-    // error take_frame still arbitrates between a committed frame and the
-    // original socket. The signal path can have guest TLS installed here.
-    const long status = runner_syscall(__NR_futex, (uintptr_t)&slot->state, FUTEX_WAIT,
-                                       ILEMU_A32_WAITING, (uintptr_t)&request_timeout, 0, 0);
 #if defined(__arm__)
-    return slow_requests && !status && request_ticks && runner_cntvct() - start >= 2U * request_ticks;
+    return slow_requests && request_ticks && runner_cntvct() - start >= 2U * request_ticks;
 #else
-    (void)status;
     return false;
 #endif
 }

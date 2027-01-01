@@ -49,6 +49,19 @@ namespace {
     };
     std::atomic<std::uint64_t> next_scanout_surface { 1 };
 
+    bool display_write_allowed_locked(const KernelSharedState& state,
+        const SceneCoordinator* scenes, std::uint32_t process_id)
+    {
+        const auto process = state.processes.find(process_id);
+        if (process == state.processes.end() ||
+            !is_application_path(process->second.executable_path) ||
+            is_setup_assistant_executable_path(process->second.executable_path))
+            return true;
+        return active_application_owns_display_locked(state, process_id,
+            scenes ? std::optional { scenes->client_scene_presentable(process_id) }
+                   : std::nullopt);
+    }
+
     std::optional<ApplicationDisplay> application_display_for_process(
         const std::shared_ptr<KernelSharedState>& shared_state,
         std::uint32_t process_id)
@@ -142,15 +155,23 @@ MobileFramebufferHle::MobileFramebufferHle(UserlandHleRegistry& registry,
     add("_IOMobileFramebufferSwapSetBackgroundColor",
         [this](UserlandHleCall& call) { set_background_color(call); });
     add("_IOMobileFramebufferSwapEnd", [this](UserlandHleCall& call) {
-        if (display_write_allowed(call)) {
-            if (shared_state_) {
-                std::lock_guard lock { shared_state_->mach_mutex };
+        bool allowed = !is_external_framebuffer(call);
+        if (allowed && shared_state_) {
+            // Retire the callback under the same ownership check. Later
+            // admission and publication still revalidate after any suspension.
+            std::lock_guard lock { shared_state_->mach_mutex };
+            allowed = display_write_allowed_locked(*shared_state_,
+                scene_coordinator_.get(), call.process_id());
+            if (allowed)
                 shared_state_->observe_display_vsync_swap_end_locked(
                     call.process_id(), call.argument(0));
-            }
+        }
+        if (allowed) {
             performance_counters().record_vsync_swap_end(call.process_id(),
                 call.argument(0),
                 static_cast<std::uint32_t>(call.cpu().processor_id()));
+            // Submission can suspend and retry. Request the checkpoint at
+            // the common Submitted completion in record_presentation.
             submit_layers(call);
             return;
         }
@@ -274,19 +295,8 @@ bool MobileFramebufferHle::display_write_allowed(UserlandHleCall& call) const
     if (!shared_state_)
         return true;
     std::lock_guard lock { shared_state_->mach_mutex };
-    const auto process = shared_state_->processes.find(call.process_id());
-    if (process == shared_state_->processes.end() ||
-        !is_application_path(process->second.executable_path)) {
-        return true;
-    }
-    if (is_setup_assistant_executable_path(process->second.executable_path))
-        return true;
-    return active_application_owns_display_locked(*shared_state_,
-        call.process_id(),
-        scene_coordinator_
-            ? std::optional<bool> { scene_coordinator_
-                      ->client_scene_presentable(call.process_id()) }
-            : std::nullopt);
+    return display_write_allowed_locked(*shared_state_,
+        scene_coordinator_.get(), call.process_id());
 }
 
 bool MobileFramebufferHle::has_active_layers() const
@@ -549,12 +559,17 @@ void MobileFramebufferHle::set_layer(UserlandHleCall& call)
 std::optional<std::uint32_t> MobileFramebufferHle::record_presentation(
     UserlandHleCall& call)
 {
+    // finish_swap has consumed the lease and the scanout is published.
+    // Yield at HLE return, after present and its callbacks have run.
+    call.cpu().request_host_checkpoint();
     if (!presentation_tracker_)
         return std::nullopt;
     std::vector<PresentationLayer> presented_layers;
     presented_layers.reserve(layers_.size());
     for (const auto& [order, state] : layers_) {
-        const auto backing = surface_store_->find(state.surface_id);
+        // Refresh publication and geometry without copying the backing's
+        // plane vector. The tracker owns the resulting layer vector.
+        const auto backing = surface_store_->layer_source(state.surface_id);
         if (!backing || !application_surface_allowed(
                             backing->provenance.producer_process_id,
                             backing->provenance.publication_sequence))

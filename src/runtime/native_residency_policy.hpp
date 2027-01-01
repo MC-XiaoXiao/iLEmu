@@ -15,8 +15,54 @@ namespace ilemu::runtime_detail {
 // budget across the selected idle tasks, including incompressible attempts.
 struct NativeResidencyPolicy {
     using Clock = std::chrono::steady_clock;
+    // A slow periodic redraw (e.g. the live Clock icon) should not keep
+    // renewing the idle timer once the interaction and animation have ended.
+    static constexpr bool active_display_submission(Clock::time_point now,
+        Clock::time_point previous, Clock::time_point last_input, bool interacting) noexcept
+    {
+        return interacting || now - last_input < std::chrono::milliseconds { 1200 } ||
+            now - previous < std::chrono::milliseconds { 32 };
+    }
+
     static constexpr auto calm_period = std::chrono::seconds(15);
-    static constexpr std::size_t pages_per_tick = 256;
+    static constexpr auto settle_interval = std::chrono::seconds { 8 };
+    static constexpr auto daemon_settle_interval = std::chrono::seconds { 8 };
+    // Detached sweeps have no runner exchange. Schedule them independently
+    // of the slower runner-detach cadence, one bounded slice per quiet tick.
+    static constexpr auto sweep_interval = std::chrono::milliseconds { 20 };
+    static constexpr auto sweep_quiet_period = std::chrono::milliseconds { 600 };
+    static constexpr std::size_t pages_per_tick = 128;
+    // Leave headroom above the runner pool's hard floor. At the floor
+    // trim_for_idle falls back to synchronous mirror eviction.
+    static constexpr std::size_t runner_target = 48;
+    static constexpr std::size_t pressure_target = 36;
+    static constexpr std::size_t early_attachment = 64;
+    static constexpr std::size_t high_attachment = 80;
+    static constexpr auto quiet_period = std::chrono::milliseconds { 850 };
+    static constexpr auto fast_quiet_period = std::chrono::milliseconds { 400 };
+    static constexpr auto reattach_cooldown = std::chrono::seconds { 180 };
+    // Recheck at the end of the provider and thread scans. A wake or
+    // detach in progress cannot be a candidate for either operation.
+    static constexpr bool can_trim(NativeRunnerState state, bool sweep) noexcept
+    {
+        return state == (sweep ? NativeRunnerState::Hibernated : NativeRunnerState::Attached);
+    }
+    static constexpr auto idle_age(bool pressure, std::size_t attached) noexcept
+    {
+        return std::chrono::seconds { pressure ? 6 : attached > high_attachment ? 12 :
+            attached > early_attachment ? 18 : 25 };
+    }
+    static constexpr auto slice = std::chrono::microseconds { 500 };
+    static constexpr auto pressure_window = std::chrono::seconds { 15 };
+    static constexpr auto interval(bool pressure, std::size_t attached, std::size_t private_pages) noexcept
+    {
+        constexpr auto high_water = 128U * 1024 * 1024 / guest_memory_page_size;
+        const bool reclaiming = attached > runner_target || private_pages >= high_water;
+        // Drain a large boot surplus at the pressure cadence, retaining
+        // the ordinary idle age and one runner per bounded maintenance turn.
+        return std::chrono::milliseconds { pressure || attached > high_attachment ? 40 :
+            reclaiming ? 100 : 200 };
+    }
 
     // The control owner refreshes the current application and starts its
     // grace period on departure, even after a long foreground session.
@@ -66,9 +112,15 @@ struct NativeResidencyPolicy {
     }
 
     static constexpr bool boot_settled(Clock::time_point now,
+        std::optional<Clock::time_point> first_ui_frame) noexcept
+    {
+        return first_ui_frame && now - *first_ui_frame >= settle_interval;
+    }
+
+    static constexpr bool boot_settled(Clock::time_point now,
         std::optional<Clock::time_point> first_ui_frame, Clock::time_point last_activity) noexcept
     {
-        return first_ui_frame && now - std::max(*first_ui_frame, last_activity) >= calm_period;
+        return boot_settled(now, first_ui_frame) && now - last_activity >= quiet_period;
     }
 
     static constexpr std::size_t compression_budget(bool settled, const Process& process,

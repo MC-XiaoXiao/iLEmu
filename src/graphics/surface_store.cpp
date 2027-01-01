@@ -400,8 +400,10 @@ public:
                 --object->second.store_references;
                 return;
             }
-            if (object->first == SurfaceStore::default_scanout_id)
+            if (object->first == SurfaceStore::default_scanout_id) {
                 registry_->default_scanout_producer_pid_ = 0;
+                registry_->scanout_present = false;
+            }
             registry_->objects.erase(object);
         }
     }
@@ -441,13 +443,15 @@ void SurfaceStore::reset()
             if (object->second.store_references > 1) {
                 --object->second.store_references;
             } else {
-                if (object->first == SurfaceStore::default_scanout_id)
+                if (object->first == SurfaceStore::default_scanout_id) {
                     registry->default_scanout_producer_pid_ = 0;
+                    registry->scanout_present = false;
+                }
                 registry->objects.erase(object);
             }
         }
+        recent_.fill(nullptr);
         backings_.clear();
-        backing_references_.clear();
     }
 }
 
@@ -457,15 +461,13 @@ void SurfaceStore::inherit_state(const SurfaceStore& parent)
         return;
     reset();
 
-    std::map<std::uint32_t, Backing> inherited;
-    std::map<std::uint32_t, std::size_t> inherited_references;
+    decltype(backings_) inherited;
     std::shared_ptr<SharedRegistry> inherited_registry;
     {
         std::lock_guard parent_lock { parent.mutex_ };
         inherited_registry = parent.registry_;
         std::lock_guard registry_lock { inherited_registry->mutex };
         inherited = parent.backings_;
-        inherited_references = parent.backing_references_;
         for (const auto& [id, backing] : inherited) {
             static_cast<void>(backing);
             const auto object = inherited_registry->objects.find(id);
@@ -478,7 +480,7 @@ void SurfaceStore::inherit_state(const SurfaceStore& parent)
     {
         std::lock_guard lock { mutex_ };
         backings_ = std::move(inherited);
-        backing_references_ = std::move(inherited_references);
+        recent_.fill(nullptr);
         registry_ = std::move(inherited_registry);
     }
 }
@@ -580,13 +582,14 @@ bool SurfaceStore::publish(AddressSpace& memory, Backing backing)
         object.store_references = 1;
         object.flush_shared = !backing.provenance.non_global ||
                               backing.provenance.client_memory;
-        registry->objects.emplace(backing.id, std::move(object));
+        const auto entry = registry->objects.emplace(backing.id, std::move(object)).first;
+        if (backing.id == default_scanout_id)
+            registry->scanout_present = true;
         if (backing.id == default_scanout_id && !backing.provenance.non_global)
             registry->default_scanout_producer_pid_ = backing.provenance.producer_process_id;
         if (registry->next_identifier <= backing.id)
             registry->next_identifier = backing.id + 1U;
-        backings_.insert_or_assign(backing.id, std::move(backing));
-        backing_references_.insert_or_assign(published_id, 1U);
+        backings_.emplace(published_id, LocalBacking { std::move(backing), &entry->second });
     }
     // Keep the page stamps captured by the initial read with its pixels.
     // Sampling again here could acknowledge a later alias write.
@@ -641,6 +644,8 @@ std::shared_ptr<SurfaceTransportLease> SurfaceStore::publish_shared_pages(
     if (id == default_scanout_id && !object.metadata.provenance.non_global)
         registry->default_scanout_producer_pid_ = object.metadata.provenance.producer_process_id;
     registry->objects.emplace(id, std::move(object));
+    if (id == default_scanout_id)
+        registry->scanout_present = true;
     registry->publication_watermark = std::max(registry->publication_watermark, sequence);
     return lease;
 }
@@ -731,7 +736,13 @@ namespace {
         std::mutex mutex;
         std::list<Entry> entries;
         std::size_t bytes {};
+#if defined(__ANDROID__)
+        static constexpr std::size_t budget = 16 * 1024 * 1024;
+        static constexpr std::size_t entry_limit = 128;
+#else
         static constexpr std::size_t budget = 32 * 1024 * 1024;
+        static constexpr std::size_t entry_limit = 256;
+#endif
     };
 
     PublishedFrameCache& published_frames()
@@ -741,6 +752,19 @@ namespace {
         return *cache;
     }
 } // namespace
+
+#if defined(__ANDROID__)
+void reclaim_published_surface_frames()
+{
+    // A frame destructor may release a lease or return a buffer to a pool.
+    // Drop the cache references outside the lock. Readers keep their own pins.
+    std::list<PublishedFrameCache::Entry> retired;
+    auto& cache = published_frames();
+    const std::lock_guard guard(cache.mutex);
+    retired.swap(cache.entries);
+    cache.bytes = 0;
+}
+#endif
 
 bool SurfaceStore::same_argb_backing(const SharedPages& a, const SharedPages& b)
 {
@@ -787,7 +811,7 @@ try {
             ++it;
     }
     // Bound metadata even for tiny surfaces.
-    while (cache.bytes + bytes > cache.budget || cache.entries.size() >= 256)
+    while (cache.bytes + bytes > cache.budget || cache.entries.size() >= cache.entry_limit)
         erase(cache.entries.begin());
     cache.entries.push_back({ tracker, surface.pages.front(), tracker->publication(),
         generation, m.pixel_format, m.bytes_per_row, surface.data_offset, frame, writable, *coverage });
@@ -1177,7 +1201,7 @@ bool SurfaceStore::write_shared_argb_impl(const SharedPages& surface,
 // A local mapping is proof of creation, inheritance or authorized import.
 // GPU flush policy is independent of this numeric-ID access check.
 static bool can_lookup_surface(const SurfaceStore::Backing& metadata,
-    const std::map<std::uint32_t, SurfaceStore::Backing>& local,
+    const auto& local,
     SurfaceStore::Lookup lookup = SurfaceStore::Lookup::NumericId)
 {
     return !metadata.provenance.non_global || local.contains(metadata.id) ||
@@ -1200,32 +1224,76 @@ void SurfaceStore::mark_externally_shared(std::uint32_t id)
         it->second.flush_shared = true;
 }
 
+const SurfaceStore::LocalBacking* SurfaceStore::local_locked(std::uint32_t id) const
+{
+    auto& slot = recent_[id % recent_.size()];
+    if (slot && slot->metadata.id == id)
+        return slot;
+    const auto it = backings_.find(id);
+    if (it == backings_.end())
+        return nullptr;
+    slot = &it->second;
+    return slot;
+}
+
+const SurfaceStore::SharedObject* SurfaceStore::lookup_locked(std::uint32_t id,
+    Lookup lookup, std::unique_lock<std::mutex>& remote_lock) const
+{
+    if (const auto* local = local_locked(id))
+        return local->publication;
+    // An unmapped ID has no local hold. Keep the registry locked until
+    // the caller has finished reading this node. As in inherit_state(),
+    // the store lock precedes the registry lock.
+    remote_lock = std::unique_lock { registry_->mutex };
+    const auto found = registry_->objects.find(id);
+    if (found == registry_->objects.end() ||
+        (found->second.metadata.provenance.non_global && lookup != Lookup::ResolvedMachPort))
+        return nullptr;
+    return &found->second;
+}
+
 std::optional<SurfaceStore::SharedMapping> SurfaceStore::shared_mapping(
     std::uint32_t id, Lookup lookup) const
 {
-    const auto registry = registry_;
-    std::scoped_lock lock { mutex_, registry->mutex };
-    const auto found = registry->objects.find(id);
-    if (found == registry->objects.end() ||
-        !can_lookup_surface(found->second.metadata, backings_, lookup))
+    std::lock_guard lock { mutex_ };
+    // The display owner poll also runs before a scanout has been published.
+    // A zero producer PID alone cannot distinguish that from a private image.
+    if (id == default_scanout_id && !registry_->scanout_present.load(std::memory_order_acquire))
         return std::nullopt;
-    return SharedMapping { found->second.metadata, found->second.mapping_size };
+    std::unique_lock<std::mutex> remote;
+    const auto* object = lookup_locked(id, lookup, remote);
+    if (!object)
+        return std::nullopt;
+    return SharedMapping { object->metadata, object->mapping_size };
 }
 
 std::shared_ptr<SurfaceTransportLease> SurfaceStore::acquire_transport_lease(
     std::uint32_t id, const HostSurface* expected, Lookup lookup) const
 {
-    const auto registry = registry_;
-    std::scoped_lock lock { mutex_, registry->mutex };
+    std::lock_guard lock { mutex_ };
+    const auto* local = local_locked(id);
+    if (local) {
+        if (expected && local->publication->host_surface.get() != expected)
+            return {};
+        if (auto retained = local->transport.lock())
+            return retained;
+    }
+    // The local reference pins the node, but the registry still serializes
+    // creating or sharing a transport hold across address spaces.
+    const auto& registry = registry_;
+    std::lock_guard remote { registry->mutex };
     const auto found = registry->objects.find(id);
     if (found == registry->objects.end() ||
-        !can_lookup_surface(found->second.metadata, backings_, lookup))
-        return { };
+        (!local && !can_lookup_surface(found->second.metadata, backings_, lookup)))
+        return {};
     auto& object = found->second;
     if (expected && object.host_surface.get() != expected)
-        return { };
-    if (auto retained = object.transport.lock())
+        return {};
+    if (auto retained = object.transport.lock()) {
+        if (local)
+            local->transport = retained;
         return retained;
+    }
     if (object.store_references == std::numeric_limits<std::size_t>::max())
         return { };
     // Allocate before publishing the hold so allocation failure cannot
@@ -1234,15 +1302,16 @@ std::shared_ptr<SurfaceTransportLease> SurfaceStore::acquire_transport_lease(
         registry, id, object.metadata.provenance.publication_sequence);
     ++object.store_references;
     object.transport = lease;
+    if (local)
+        local->transport = lease;
     return lease;
 }
 
 bool SurfaceStore::matches_publication(std::uint32_t id, std::uint64_t sequence) const
 {
     std::lock_guard lock { mutex_ };
-    const auto found = backings_.find(id);
-    return found != backings_.end() &&
-           found->second.provenance.publication_sequence == sequence;
+    const auto* local = local_locked(id);
+    return local && local->metadata.provenance.publication_sequence == sequence;
 }
 
 std::optional<SurfaceStore::Backing> SurfaceStore::import(
@@ -1266,7 +1335,7 @@ std::optional<SurfaceStore::Backing> SurfaceStore::import(AddressSpace& memory,
         if (const auto local = backings_.find(id); local != backings_.end()) {
             if (mapping_lease_token)
                 return std::nullopt;
-            return local->second;
+            return local->second.metadata;
         }
     }
     // An earlier FIFO command can retire a transport lease before the
@@ -1285,7 +1354,7 @@ std::optional<SurfaceStore::Backing> SurfaceStore::import(AddressSpace& memory,
     if (const auto local = backings_.find(id); local != backings_.end()) {
         if (mapping_lease_token)
             return std::nullopt;
-        return local->second;
+        return local->second.metadata;
     }
     const auto found = registry->objects.find(id);
     if (found == registry->objects.end() ||
@@ -1303,8 +1372,7 @@ std::optional<SurfaceStore::Backing> SurfaceStore::import(AddressSpace& memory,
     }
     auto local = object.metadata;
     local.base = mapping_address + object.page_offset;
-    backings_.insert_or_assign(id, local);
-    backing_references_.insert_or_assign(id, 1U);
+    backings_.emplace(id, LocalBacking { local, &object });
     ++found->second.store_references;
     return local;
 }
@@ -1312,40 +1380,53 @@ std::optional<SurfaceStore::Backing> SurfaceStore::import(AddressSpace& memory,
 bool SurfaceStore::retain(std::uint32_t id)
 {
     std::lock_guard lock { mutex_ };
-    if (!backings_.contains(id))
+    const auto* local = local_locked(id);
+    if (!local || local->references == std::numeric_limits<std::size_t>::max())
         return false;
-    auto reference = backing_references_.find(id);
-    if (reference == backing_references_.end())
-        reference = backing_references_.emplace(id, 1U).first;
-    if (reference->second == std::numeric_limits<std::size_t>::max())
-        return false;
-    ++reference->second;
+    ++local->references;
     return true;
+}
+
+std::optional<SurfaceStore::Backing> SurfaceStore::retain_backing(std::uint32_t id)
+{
+    std::lock_guard lock { mutex_ };
+    const auto* local = local_locked(id);
+    if (!local || local->references == std::numeric_limits<std::size_t>::max())
+        return {};
+    // A plane-vector allocation can throw. Charge the reference only after it succeeds.
+    auto result = local->metadata;
+    ++local->references;
+    return result;
+}
+
+std::optional<SurfaceStore::Provenance> SurfaceStore::provenance(std::uint32_t id) const
+{
+    std::lock_guard lock { mutex_ };
+    const auto* local = local_locked(id);
+    return local ? std::optional { local->metadata.provenance } : std::nullopt;
 }
 
 void SurfaceStore::release(std::uint32_t id)
 {
-    const auto registry = registry_;
     {
-        std::scoped_lock lock { mutex_, registry->mutex };
-        const auto backing = backings_.find(id);
-        if (backing == backings_.end())
+        std::lock_guard lock { mutex_ };
+        const auto* backing = local_locked(id);
+        if (!backing || --backing->references)
             return;
-        const auto reference = backing_references_.find(id);
-        if (reference != backing_references_.end() && reference->second > 1U) {
-            --reference->second;
-            return;
-        }
-        backing_references_.erase(id);
-        backings_.erase(backing);
+        const auto& registry = registry_;
+        std::lock_guard remote { registry->mutex };
+        recent_[id % recent_.size()] = nullptr;
+        backings_.erase(id);
         const auto object = registry->objects.find(id);
         if (object == registry->objects.end())
             return;
         if (object->second.store_references > 1) {
             --object->second.store_references;
         } else {
-            if (object->first == SurfaceStore::default_scanout_id)
+            if (object->first == SurfaceStore::default_scanout_id) {
                 registry->default_scanout_producer_pid_ = 0;
+                registry->scanout_present = false;
+            }
             registry->objects.erase(object);
         }
     }
@@ -1354,31 +1435,37 @@ void SurfaceStore::release(std::uint32_t id)
 std::optional<SurfaceStore::Backing> SurfaceStore::find(std::uint32_t id) const
 {
     std::lock_guard lock { mutex_ };
-    const auto found = backings_.find(id);
-    return found == backings_.end() ? std::nullopt
-                                    : std::optional<Backing> { found->second };
+    const auto* local = local_locked(id);
+    return local ? std::optional { local->metadata } : std::nullopt;
+}
+
+std::optional<SurfaceStore::LayerSource> SurfaceStore::layer_source(std::uint32_t id) const
+{
+    std::lock_guard lock { mutex_ };
+    const auto* local = local_locked(id);
+    if (!local)
+        return std::nullopt;
+    const auto& b = local->metadata;
+    return LayerSource { b.provenance, b.width, b.height, b.bytes_per_row,
+        b.pixel_format, local->publication->host_surface };
 }
 
 std::shared_ptr<HostSurface> SurfaceStore::host_surface(std::uint32_t id) const
 {
-    const auto registry = registry_;
-    std::scoped_lock lock { mutex_, registry->mutex };
-    const auto found = registry->objects.find(id);
-    if (found == registry->objects.end() ||
-        !can_lookup_surface(found->second.metadata, backings_))
-        return nullptr;
-    return found->second.host_surface;
+    std::lock_guard lock { mutex_ };
+    std::unique_lock<std::mutex> remote;
+    const auto* object = lookup_locked(id, Lookup::NumericId, remote);
+    return object ? object->host_surface : nullptr;
 }
 
 SurfaceStore::TextureSource SurfaceStore::texture_source(std::uint32_t id) const
 {
-    const auto registry = registry_;
-    std::scoped_lock lock { mutex_, registry->mutex };
-    const auto found = registry->objects.find(id);
-    if (found == registry->objects.end() ||
-        !can_lookup_surface(found->second.metadata, backings_))
-        return { };
-    const auto& object = found->second;
+    std::lock_guard lock { mutex_ };
+    std::unique_lock<std::mutex> remote;
+    const auto* found = lookup_locked(id, Lookup::NumericId, remote);
+    if (!found)
+        return {};
+    const auto& object = *found;
     if (!object.metadata.provenance.client_memory)
         return { object.host_surface };
 
@@ -1402,13 +1489,10 @@ SurfaceStore::TextureSource SurfaceStore::texture_source(std::uint32_t id) const
 std::shared_ptr<SurfaceStore::SyncState> SurfaceStore::shared_sync_state(
     std::uint32_t id) const
 {
-    const auto registry = registry_;
-    std::scoped_lock lock { mutex_, registry->mutex };
-    const auto found = registry->objects.find(id);
-    if (found == registry->objects.end() ||
-        !can_lookup_surface(found->second.metadata, backings_))
-        return nullptr;
-    return found->second.sync_state;
+    std::lock_guard lock { mutex_ };
+    std::unique_lock<std::mutex> remote;
+    const auto* object = lookup_locked(id, Lookup::NumericId, remote);
+    return object ? object->sync_state : nullptr;
 }
 
 void SurfaceStore::set_camera_preview(
@@ -1437,7 +1521,8 @@ std::optional<CameraPreview> SurfaceStore::camera_source_at(
     std::uint32_t surface = 0;
     {
         std::lock_guard lock { mutex_ };
-        for (const auto& [id, b] : backings_) {
+        for (const auto& [id, local] : backings_) {
+            const auto& b = local.metadata;
             if (b.width == width && b.height == height && b.valid_nv12() &&
                 b.base + b.planes[0].offset == luma) {
                 surface = id;
@@ -1942,20 +2027,16 @@ std::optional<bool> SurfaceStore::cpu_sync_required(
     {
         // Pin both halves of the same authorized publication. Do not copy
         // plane metadata or hold either store lock while waiting on sync.
-        std::scoped_lock lock { mutex_, registry_->mutex };
-        const auto local = backings_.find(id);
-        if (local == backings_.end())
+        std::lock_guard lock { mutex_ };
+        const auto* local = local_locked(id);
+        if (!local)
             return std::nullopt;
-        const auto format = local->second.pixel_format;
+        const auto format = local->metadata.pixel_format;
         if ((!surface_is_32bit(format) && !surface_is_packed_555(format)) ||
             (options.avoid_sync && !options.read_only))
             return false;
-        const auto found = registry_->objects.find(id);
-        if (found == registry_->objects.end() ||
-            !can_lookup_surface(found->second.metadata, backings_))
-            return false;
-        surface = found->second.host_surface;
-        sync_state = found->second.sync_state;
+        surface = local->publication->host_surface;
+        sync_state = local->publication->sync_state;
     }
     if (!surface)
         return false;
@@ -1963,6 +2044,10 @@ std::optional<bool> SurfaceStore::cpu_sync_required(
         return writer->ready() ? std::nullopt : std::optional { true };
     if (!sync_state)
         return std::nullopt;
+    // No GPU generation can be newer than the guest until the first
+    // GPU write. The pending/failed writer check must precede this test.
+    if (!surface->gpu_generation())
+        return false;
     std::lock_guard lock { sync_state->mutex };
     // A host CPU cache can be populated by another reader without copying
     // pixels to the shared guest allocation. Track guest publication
@@ -2105,17 +2190,13 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
     std::shared_ptr<HostSurface> surface;
     std::shared_ptr<SyncState> sync_state;
     {
-        std::scoped_lock lock { mutex_, registry_->mutex };
-        const auto local = backings_.find(id);
-        if (local == backings_.end())
+        std::lock_guard lock { mutex_ };
+        const auto* local = local_locked(id);
+        if (!local)
             return CpuImportResult::Failed;
-        backing = local->second;
-        const auto object = registry_->objects.find(id);
-        if (object != registry_->objects.end() &&
-            can_lookup_surface(object->second.metadata, backings_)) {
-            surface = object->second.host_surface;
-            sync_state = object->second.sync_state;
-        }
+        backing = local->metadata;
+        surface = local->publication->host_surface;
+        sync_state = local->publication->sync_state;
     }
     if (!backing || (!surface_is_32bit(backing->pixel_format) &&
                         !surface_is_packed_555(backing->pixel_format)))

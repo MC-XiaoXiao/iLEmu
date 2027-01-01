@@ -1,6 +1,13 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #pragma once
 
+#if defined(__ANDROID__)
+#include "../../foundation/include/foundation/android_thread_affinity.hpp"
+#endif
+#if defined(__linux__)
+#include <pthread.h>
+#endif
+
 #include <array>
 #include <cerrno>
 #include <condition_variable>
@@ -58,6 +65,12 @@ public:
 private:
     void drain()
     {
+#if defined(__linux__)
+        pthread_setname_np(pthread_self(), "ilemu-rreaper");
+#endif
+#if defined(__ANDROID__)
+        ilemu::prefer_android_helper_cores();
+#endif
         std::unique_lock lock(mutex_);
         for (;;) {
             ready_.wait(lock, [&] { return stopping_ || count_; });

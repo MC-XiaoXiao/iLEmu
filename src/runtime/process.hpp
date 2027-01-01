@@ -74,6 +74,7 @@ struct PendingExec {
     std::size_t processor { };
     PreparedProcessImage image;
     std::vector<std::string> environment;
+    std::chrono::steady_clock::time_point queued_at {};
 };
 
 struct RuntimeWorkEpoch {

@@ -128,7 +128,8 @@ public:
     {
         XnuTaskQosPolicy result { XnuQosTier::UserInitiated,
             clamp_.load(std::memory_order_relaxed) };
-        if (type() == DarwinProcessType::App || type() == DarwinProcessType::TalApp) {
+        const auto process_type = type();
+        if (process_type == DarwinProcessType::App || process_type == DarwinProcessType::TalApp) {
             switch (role()) {
             case DarwinProcessRole::FocalUi:
                 result.urgent_ui = true;
@@ -145,8 +146,8 @@ public:
                 break;
             }
         }
-        result.background = type() == DarwinProcessType::BackgroundDaemon ||
-            (type() == DarwinProcessType::AdaptiveDaemon && !importance_->boosted());
+        result.background = process_type == DarwinProcessType::BackgroundDaemon ||
+            (process_type == DarwinProcessType::AdaptiveDaemon && !importance_->boosted());
         return result;
     }
     [[nodiscard]] XnuThreadQosPolicy main_thread_qos() const noexcept

@@ -17,8 +17,8 @@ std::shared_ptr<ImportanceValue> ImportanceValue::create(
     auto value = element->voucher_value_.lock();
     if (!value) {
         value = std::shared_ptr<ImportanceValue> {
-            new ImportanceValue { element } };
-        element->voucher_value_ = value;
+            new ImportanceValue { std::move(element) } };
+        value->element_->voucher_value_ = value;
     }
     return value;
 }
@@ -34,7 +34,7 @@ ImportanceValue::~ImportanceValue()
     std::lock_guard lock { ImportanceElement::mutex_ };
     assert(element_->value_owners_ != 0);
     if (--element_->value_owners_ == 0) {
-        const auto inherit = std::dynamic_pointer_cast<ImportanceAssertion>(element_);
+        auto* inherit = dynamic_cast<ImportanceAssertion*>(element_.get());
         if (inherit && inherit->inheritance_)
             inherit->release_value();
     }
@@ -42,8 +42,10 @@ ImportanceValue::~ImportanceValue()
 
 void ImportanceElement::publish(bool donating)
 {
-    if (donating_.exchange(donating, std::memory_order_relaxed) == donating)
+    // All propagation writers hold mutex_. Readers only sample the flag.
+    if (this->donating() == donating)
         return;
+    donating_.store(donating, std::memory_order_relaxed);
     // Propagation only changes assertion state; owners retain every link
     // throughout this transaction, as with XNU's locked propagation lists.
     for (auto* link : downstream_)
@@ -189,27 +191,24 @@ ImportanceAssertion::ImportanceAssertion(
     std::optional<bool> initially_donating)
     : target_ { std::move(target) }, source_ { std::move(source) }
 {
-    propagation_source_ = source_;
-    if (const auto parent = std::dynamic_pointer_cast<ImportanceAssertion>(source_)) {
-        if (const auto sender = std::dynamic_pointer_cast<TaskImportance>(parent->target_))
-            propagation_source_ = sender;
-    }
+    if (const auto* parent = dynamic_cast<ImportanceAssertion*>(source_.get()))
+        propagation_task_ = std::dynamic_pointer_cast<TaskImportance>(parent->target_);
     // Native kmsg/inherit links are indexed on the sender task even when the
     // retained provenance element is another inheritance value.
-    if (propagation_source_) {
-        source_link_ = propagation_source_->downstream_.insert(
-            propagation_source_->downstream_.end(), this);
+    auto* propagation = propagation_source();
+    if (propagation) {
+        source_link_ = propagation->downstream_.insert(propagation->downstream_.end(), this);
         linked_ = true;
     }
     set_donating(initially_donating.value_or(
-        !propagation_source_ || propagation_source_->donating()));
+        !propagation || propagation->donating()));
 }
 
 ImportanceAssertion::~ImportanceAssertion()
 {
     std::lock_guard lock { mutex_ };
     if (inheritance_) {
-        const auto task = std::static_pointer_cast<TaskImportance>(target_);
+        auto* task = static_cast<TaskImportance*>(target_.get());
         const auto found = task->inheritances_.find(inheritance_key_);
         if (found != task->inheritances_.end()) {
             const auto current = found->second.lock();
@@ -223,10 +222,10 @@ ImportanceAssertion::~ImportanceAssertion()
 void ImportanceAssertion::disconnect()
 {
     if (linked_) {
-        propagation_source_->downstream_.erase(source_link_);
+        propagation_source()->downstream_.erase(source_link_);
         linked_ = false;
     }
-    propagation_source_.reset();
+    propagation_task_.reset();
     source_.reset();
 }
 
@@ -245,8 +244,9 @@ void ImportanceAssertion::set_donating(bool donating)
 
 void ImportanceAssertion::source_changed()
 {
+    const auto* propagation = propagation_source();
     set_donating(active_ && (!inheritance_ || external_refs_ != 0) &&
-                 (!propagation_source_ || propagation_source_->donating()));
+                 (!propagation || propagation->donating()));
 }
 
 void ImportanceAssertion::cancel()
@@ -281,7 +281,7 @@ void ImportanceAssertion::retarget(std::shared_ptr<ImportanceRecipient> target)
 bool ImportanceAssertion::externalize_legacy()
 {
     std::lock_guard lock { mutex_ };
-    const auto task = std::dynamic_pointer_cast<TaskImportance>(target_);
+    auto* task = dynamic_cast<TaskImportance*>(target_.get());
     if (!active_ || !donating() || !task || !task->accepts())
         return false;
     ++task->legacy_assertions_;
@@ -298,24 +298,24 @@ std::shared_ptr<ImportanceAssertion> ImportanceAssertion::inherit(
     if (!target->accepts())
         return { };
     std::uint32_t depth = 1;
-    std::shared_ptr<ImportanceElement> sender = source;
-    if (const auto parent = std::dynamic_pointer_cast<ImportanceAssertion>(source);
+    auto* sender = source.get();
+    if (auto* parent = dynamic_cast<ImportanceAssertion*>(source.get());
         parent && parent->inheritance_) {
         if (parent->target_ == target) {
             // Do not turn a non-donating context into a self donation using
             // some other boost currently held by this task.
             parent->adjust_external(1);
-            return parent;
+            return std::static_pointer_cast<ImportanceAssertion>(std::move(source));
         }
-        sender = std::static_pointer_cast<TaskImportance>(parent->target_);
+        sender = static_cast<TaskImportance*>(parent->target_.get());
         if (parent->depth_ == 32U)
-            source = sender;
+            source = std::static_pointer_cast<TaskImportance>(parent->target_);
         else
             depth = parent->depth_ + 1U;
     }
     if (source.get() == target.get())
         return { };
-    const auto key = std::pair { sender ? sender.get() : target.get(), depth };
+    const auto key = std::pair { sender ? sender : target.get(), depth };
     auto& cached = target->inheritances_[key];
     auto value = cached.lock();
     if (value && value->active_) {
@@ -325,7 +325,7 @@ std::shared_ptr<ImportanceAssertion> ImportanceAssertion::inherit(
             value->set_donating(donating);
         return value;
     }
-    value = create(target, source, donating);
+    value = create(target, std::move(source), donating);
     value->inheritance_ = true;
     value->external_refs_ = 1;
     value->depth_ = depth;
@@ -340,6 +340,18 @@ std::shared_ptr<ImportanceElement> ImportanceAssertion::source() const
     return source_;
 }
 
+bool ImportanceAssertion::has_source() const
+{
+    std::lock_guard lock { mutex_ };
+    return source_ != nullptr;
+}
+
+bool ImportanceAssertion::targets(const ImportanceRecipient* recipient) const
+{
+    std::lock_guard lock { mutex_ };
+    return target_.get() == recipient;
+}
+
 std::uint32_t ImportanceAssertion::external_refs() const
 {
     std::lock_guard lock { mutex_ };
@@ -351,7 +363,7 @@ std::uint32_t ImportanceAssertion::drop_external(std::uint32_t count)
     std::lock_guard lock { mutex_ };
     if (!inheritance_)
         return 4U; // KERN_INVALID_ARGUMENT
-    const auto task = std::static_pointer_cast<TaskImportance>(target_);
+    const auto* task = static_cast<TaskImportance*>(target_.get());
     if (!task->traits_.denap_receiver)
         return 16U; // KERN_INVALID_TASK
     if (count > external_refs_)
@@ -459,6 +471,12 @@ std::shared_ptr<TaskImportance> ImportancePort::receiver_task() const
     std::lock_guard lock { ImportanceElement::mutex_ };
     return active_ && !transit_
         ? (temporary_owner_ ? watch_ : owner_) : nullptr;
+}
+
+bool ImportancePort::receives_for(const TaskImportance* task) const
+{
+    std::lock_guard lock { ImportanceElement::mutex_ };
+    return active_ && !transit_ && (temporary_owner_ ? watch_ : owner_).get() == task;
 }
 
 void ImportancePort::clear_receiver()

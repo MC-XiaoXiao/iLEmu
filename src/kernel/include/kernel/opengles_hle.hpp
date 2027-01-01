@@ -8,6 +8,7 @@
 #pragma once
 
 #include <array>
+#include <boost/container/vector.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -579,7 +580,7 @@ private:
     using TargetKey = GlesRenderTargetKey;
     [[nodiscard]] bool prefer_program_draw(UserlandHleCall&, const ContextState&,
         const GlesProgramState::Program&);
-    [[nodiscard]] bool direct_sample(const ResidentProgramTarget&, std::uint32_t,
+    [[nodiscard]] bool direct_sample(const ResidentProgramTarget&, const GlesResourceStore::Texture*,
         const GlesResourceStore::Sampler*, PublishSource* reason = nullptr) const;
     [[nodiscard]] bool resident_clear(UserlandHleCall&, const ContextState&, TargetKey);
     void submit_program_clear(UserlandHleCall&, TargetKey, std::array<float, 4>,
@@ -664,7 +665,7 @@ private:
         std::uint32_t last_header_size_ {}, last_owner_tls_ {}, last_owner_context_ {}, last_enabled_ {};
         bool last_header_valid_ {};
         std::vector<std::uint32_t> last_guarded_pages_;
-        std::vector<std::uint32_t> records;
+        boost::container::vector<std::uint32_t> records;
         std::size_t pending_offset {};
         UserlandHleCall::HostWait pending {};
         std::weak_ptr<void> waiting;
@@ -704,7 +705,7 @@ private:
         [[nodiscard]] Handler retain(OpenGlesHle& owner) const;
     };
     [[nodiscard]] bool drain_guest_records(AddressSpace& memory, UserlandHleCall* call,
-        GuestRetry retry = {});
+        GuestRetry retry = {}, bool* idle_owner = nullptr);
     [[nodiscard]] bool replay_guest_records(AddressSpace& memory,
         UserlandHleCall* call, GuestRetry retry);
     struct GuestDraw {
@@ -715,6 +716,10 @@ private:
         std::array<Input, 27> inputs;
         std::size_t count {};
         std::uint32_t first {};
+        std::uint32_t indexed_vertices {};
+        // Set only while the validated DrawArrays/DrawElements record
+        // owns the nested call. Clear and other nested setters leave it empty.
+        std::span<const std::uint32_t> arguments;
         std::span<const std::byte> indices;
         bool decode(const ContextState& context, bool indexed,
             std::span<const std::uint32_t> words, bool gli = false);
@@ -1124,7 +1129,12 @@ private:
     GlesProgramState programs_;
     std::unique_ptr<GlesProgramWorker> program_renderer_;
     std::optional<GlesProgramRenderer::Limits> program_limits_;
+#if defined(__ANDROID__)
+    static constexpr std::size_t max_resident_program_targets = 32;
+    static constexpr std::uint64_t resident_program_pixel_budget = 48ULL * 1024 * 1024 / sizeof(std::uint32_t);
+#else
     static constexpr std::size_t max_resident_program_targets = 16;
+#endif
     std::map<TargetKey, ResidentProgramTarget> pending_program_targets_;
     std::uint64_t program_target_clock_ { };
     std::uint32_t next_context_ { 0x00010001U };

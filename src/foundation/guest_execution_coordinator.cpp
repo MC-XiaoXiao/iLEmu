@@ -271,24 +271,22 @@ struct GuestExecutionCoordinator::Impl {
         : channels(worker_count), cpu_time_source(std::move(source))
     {
 #if defined(__ANDROID__)
-        // Snapshot the unrestricted session mask before starting workers or
-        // pinning control. The same Prime reservation rule is used by ExchangeScope.
+        // Start with all fast CPUs. The control scope publishes the actual
+        // worker split once it has tried to reserve Prime.
+        split = placement == WorkerAffinity::Split;
         cpu_set_t allowed {};
         if (placement == WorkerAffinity::Inherit || sched_getaffinity(0, sizeof(allowed), &allowed))
             return;
         const auto clusters = android_cpu_clusters(allowed);
-        fast_mask = clusters.worker_mask(allowed,
-            placement == WorkerAffinity::Split && clusters.can_reserve_prime() ? clusters.prime : allowed);
-        if (placement == WorkerAffinity::Split && CPU_COUNT(&clusters.little)) {
-            little_mask = clusters.little;
-            fast_workers = static_cast<std::size_t>(CPU_COUNT(&fast_mask));
-        }
+        worker_masks.fast = clusters.worker_mask(allowed, allowed);
+        if (split)
+            worker_masks.little = clusters.little;
 #endif
     }
 
-    std::size_t fast_workers { SIZE_MAX };
 #if defined(__ANDROID__)
-    cpu_set_t fast_mask {}, little_mask {};
+    AndroidWorkerMasks worker_masks;
+    bool split {};
 #endif
     std::mutex mutex;
     std::condition_variable completion_available;
@@ -435,7 +433,13 @@ void GuestExecutionCoordinator::submit_async(std::size_t channel, GuestExecution
 
 std::size_t GuestExecutionCoordinator::fast_worker_count() const noexcept
 {
-    return std::min(impl_->fast_workers, impl_->channels.size());
+#if defined(__ANDROID__)
+    if (impl_->split) {
+        const auto published = AndroidWorkerAffinity::fast_count();
+        return std::min(published ? published : impl_->worker_masks.fast_count(), impl_->channels.size());
+    }
+#endif
+    return impl_->channels.size();
 }
 
 void GuestExecutionCoordinator::submit_request(std::size_t channel_index,
@@ -502,6 +506,22 @@ void GuestExecutionCoordinator::publish(GuestExecutionRequest& request,
         lock.unlock();
         channel.work_available.notify_one();
     }
+}
+
+bool GuestExecutionCoordinator::has_completed_async_in_mask(std::uint64_t channel_mask) const noexcept
+{
+    if (completed_mask_.load(std::memory_order_acquire) & channel_mask)
+        return true;
+    if (!completed_count_.load(std::memory_order_acquire))
+        return false;
+    // Only pools wider than 64 publish the count. It can precede Completed.
+    for (; channel_mask; channel_mask &= channel_mask - 1) {
+        const auto index = static_cast<std::size_t>(std::countr_zero(channel_mask));
+        const auto& channel = impl_->channels[index];
+        if (channel.async && channel.state.load(std::memory_order_acquire) == Impl::State::Completed)
+            return true;
+    }
+    return false;
 }
 
 bool GuestExecutionCoordinator::any_completed() const noexcept
@@ -935,7 +955,7 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
         if (request.new_host_turn)
             request.host_deadline = deadline;
         if (deadline <= entered) {
-            request.skipped_before_entry = !request.native_dispatch;
+            request.skipped_before_entry = true;
             request.result.host_yielded = true;
             return;
         }
@@ -995,8 +1015,12 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
     pthread_setname_np(pthread_self(), name);
 #endif
 #if defined(__ANDROID__)
-    const auto& mask = index < impl_->fast_workers ? impl_->fast_mask : impl_->little_mask;
-    if (CPU_COUNT(&mask))
+    std::optional<AndroidWorkerAffinity> placement;
+    unsigned placement_checks = 0, placement_generation = 0;
+    if (impl_->split) {
+        reset_android_child_nice();
+        placement.emplace(impl_->worker_masks, index, AndroidWorkerAffinity::Kind::Lane);
+    } else if (const auto& mask = impl_->worker_masks.fast; CPU_COUNT(&mask))
         sched_setaffinity(0, sizeof(mask), &mask);
 #endif
     // Deque growth is serialized with this initial lookup. The reference
@@ -1043,6 +1067,15 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
         if (channel.state.load(std::memory_order_acquire) != Impl::State::Submitted)
             return;
         channel.state.store(Impl::State::Running, std::memory_order_relaxed);
+#if defined(__ANDROID__)
+        if (placement) {
+            const auto generation = AndroidWorkerAffinity::generation();
+            if (generation != placement_generation || ++placement_checks % 1024U == 0) {
+                placement->check_lane();
+                placement_generation = generation;
+            }
+        }
+#endif
         const bool async = channel.async;
         execute_on_channel(*channel.request);
         if (async && channel.request->native_dispatch && performance_counters().enabled())

@@ -37,6 +37,7 @@ public:
         // the control thread sleeps for the next host event or timer.
         virtual void on_idle() noexcept { }
         virtual void set_background_isolated(bool) noexcept { }
+        virtual void set_prime_reserved(bool) noexcept { }
     };
     enum class ControlMode { Interactive, Headless, InteractiveUniprocessor };
     using EnterControl = std::unique_ptr<ControlScope> (*)(std::size_t channels, ControlMode mode);

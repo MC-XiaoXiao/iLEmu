@@ -14,6 +14,7 @@
 #include "port/context.hpp"
 #include "port/guarded_mig.hpp"
 #include "../clock/server.hpp"
+#include "execution/kernel_entry.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_kqueue_abi.hpp"
 #include "kernel/darwin_resource_abi.hpp"
@@ -75,6 +76,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -93,6 +95,27 @@ namespace ilemu {
 using namespace mach_support;
 
 namespace {
+    constexpr std::uint32_t maximum_lane_descriptors = 8U;
+
+    void trace_user_enqueue(Output& output, const KernelSharedState& state,
+        std::uint32_t sender, std::uint32_t remote_port, std::uint32_t remote_object,
+        std::uint32_t remote_owner, std::size_t remote_queue_depth, std::uint32_t message_id,
+        const std::string& bootstrap_service_name, std::uint32_t caller_header_size, std::uint32_t size)
+    {
+        output.write("[mach] enqueue sender=" + std::to_string(sender) +
+                      " port=" + std::to_string(remote_port) +
+                      " object=" + std::to_string(remote_object) +
+                      " owner=" + std::to_string(remote_owner) +
+                      " depth=" + std::to_string(remote_queue_depth) +
+                      " id=" + std::to_string(message_id) +
+                      mig_message_label(state.mig_reference, message_id) +
+                      (bootstrap_service_name.empty()
+                              ? std::string { }
+                              : " service=" + bootstrap_service_name) +
+                      " caller-header=" + std::to_string(caller_header_size) +
+                      " bytes=" + std::to_string(size) + "\n");
+    }
+
     // The caller holds mach_mutex until copyout. Only operations that leave
     // the reply right and queue intact can commit on an execution lane.
     bool direct_port_rpc_locked(KernelSharedState& state, std::uint32_t pid,
@@ -139,7 +162,7 @@ namespace {
 
         const bool inserting = routine == Routine::mach_port_insert_right;
         const auto name = read_little_word(bytes, inserting ? 48U : 32U);
-        const auto entry = state.mach_namespaces.lookup(pid, name);
+        const auto* entry = state.mach_namespaces.lookup_ptr(pid, name);
         if (!entry || entry->object == reply || !state.mach_port_objects.contains(entry->object))
             return false;
         const auto object = entry->object;
@@ -219,10 +242,8 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap,
     const std::array r { args[0], args[1] & mach_ipc::rpc_options, args[2], args[3], args[4] };
     const bool receiving = (r[1] & option_receive) != 0U;
     const auto reply_name = read_little_word(bytes, 12);
-    if (!reply_name || (receiving && r[4] != reply_name) ||
-        (hid_event_system_hle_.has_pending_or_consumer(process_.pid, cpu.processor_id()) &&
-            hid_event_system_hle_.pending_event_ready(
-                process_.pid, cpu.processor_id(), shared_state_->clock.now())))
+    const bool separate_poll = receiving && r[4] != reply_name;
+    if (!reply_name || (separate_poll && (!(args[1] & option_receive_timeout) || args[5])))
         return false;
     const auto receive_address = trap == 32U && args[8] ? args[8] : r[0];
     const auto identifier = read_little_word(bytes, 20);
@@ -246,6 +267,18 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap,
     if (bits != darwin::mig_wire::message_bits(darwin::mig_wire::disposition_copy_send,
             darwin::mig_wire::disposition_make_send_once, inserting || mapping))
         return false;
+    // Most user RPCs have the same COPY_SEND/MAKE_SEND_ONCE header as
+    // MIG. Reject unrelated IDs before taking mach_mutex for a second time.
+    const bool port_routine = identifier >= xnu::mig::mach_port::subsystem_base &&
+        identifier <= xnu::mig::mach_port::id(xnu::mig::mach_port::Routine::mach_port_unguard);
+    if (!port_routine && !mapping && !region && !kernel_clock::Server::handles(identifier) &&
+        !host_mig::Information::handles(identifier) && !host_mig::ServicePorts::handles(identifier) &&
+        !task_mig::Information::handles(identifier) &&
+        identifier != xnu::mig::task::id(xnu::mig::task::Routine::task_get_special_port) &&
+        identifier != xnu::mig::thread_act::id(xnu::mig::thread_act::Routine::thread_get_state) &&
+        !vm_mig::Allocation::handles(identifier) && !vm_mig::Deallocation::handles(identifier) &&
+        !vm_mig::Protection::handles(identifier))
+        return false;
     const std::lock_guard lock { shared_state_->mach_mutex };
     std::optional<std::uint32_t> result;
     if (const auto target = resolve_name_with_right(*shared_state_, process_.pid,
@@ -259,6 +292,8 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap,
             *target == mach_task_identity::initial_host_self_name &&
             host_mig::ServicePorts::handles(identifier);
         const auto* target_port = shared_state_->mach_port_objects.find(*target);
+        if (target_port && !target_port->kernel_owned && !clock_query && !host_query && !host_service_query)
+            return false; // Ordinary user IPC needs no MIG reply-port preflight.
         const bool port_query = target_port && target_port->kernel_owned &&
             port_mig::Queries::handles(identifier) &&
             identifier != xnu::mig::mach_port::id(
@@ -292,7 +327,10 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap,
             xnu::mig::mach_port::id(xnu::mig::mach_port::Routine::mach_port_get_attributes);
         const bool read_only = clock_query || host_query || host_service_query ||
             port_query || task_info || special_port_query || get_attributes || get_context;
-        if (!read_only && (!receiving || raw_bits != bits))
+        if (const auto* entry = execution::KernelEntryScope::current();
+            entry && entry->file_service_only && !read_only)
+            return false;
+        if (!read_only && (!receiving || separate_poll || raw_bits != bits))
             return false;
         const auto reply_destination = resolve_name_with_right(
             *shared_state_, process_.pid, reply_name, xnu::ipc::Right::Receive);
@@ -300,10 +338,33 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap,
         if (!reply_port || shared_state_->preferred_mach_receive_waiter_locked(*reply_destination) ||
             preferred_pending_mach_receiver_locked(*reply_destination, false))
             return false;
-        if (!receiving) {
+        const auto queue = shared_state_->mach_queues.find(*reply_destination);
+        const bool queued = queue != shared_state_->mach_queues.end() && !queue->second.empty();
+        if (!receiving || separate_poll || (read_only && queued)) {
             const auto reply = *reply_destination;
-            if (shared_state_->mach_message_count_locked(reply) >= reply_port->queue_limit)
+            const auto depth = queued ? queue->second.size() : 0U;
+            if (depth + shared_state_->mach_send_waiters.reserved(reply) >= reply_port->queue_limit)
                 return false;
+            // A read-only MIG request can append its reply behind an older
+            // message. Certify that head before creating the send-once right.
+            std::optional<PendingMachReceive> receive;
+            if (separate_poll) {
+                // A read-only server posts only to its reply port. Certify a
+                // distinct empty receive under the same IPC lock. A set
+                // containing the reply port can gain a prepost from it.
+                const auto poll = resolve_receive_object(*shared_state_, process_.pid, r[4]);
+                if (!poll || *poll == reply || !receive_queue_empty_locked(*shared_state_, *poll))
+                    return false;
+                const auto links = shared_state_->mach_port_set_links_by_member.find(reply);
+                if (links != shared_state_->mach_port_set_links_by_member.end() &&
+                    std::ranges::any_of(links->second, [&](const auto& link) { return link.set_object == *poll; }))
+                    return false;
+            } else if (receiving) {
+                receive.emplace(PendingMachReceive { receive_address, r[3], reply_name, args[1],
+                    cpu.processor_id(), 0, reply, false, HidEventSystemHle::can_retry_receive(cpu), 0, 0 });
+                if (!lane_mach_receive_safe_locked(*receive, reply, queue->second.front()))
+                    return false;
+            }
             KernelSharedState::MachMessage request;
             request.bytes.assign(bytes.begin(), bytes.end());
             if (!mach_ipc::normalize_send_header(request.bytes, r[2], bits))
@@ -338,14 +399,17 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap,
                 shared_state_->mach_port_objects.release_send_once(*request.reply_object);
             if (dispatched && poll_gate_.attached())
                 poll_gate_.signal()->notify();
-            cpu.registers()[0] = darwin::mach::success;
+            cpu.registers()[0] = receive
+                ? receive_mach_message_locked(*receive, false, false, &shared_state_->mach_queues.at(reply)).value().status
+                : separate_poll ? receive_timed_out : darwin::mach::success;
+            if (receiving && pending_event_processors_.empty())
+                process_.waiting_for_events = false;
             return true;
         }
-        const auto queue = shared_state_->mach_queues.find(*reply_destination);
         // A fresh or drained reply port has no queue node. The lock pins
         // both rights and excludes competing delivery until direct copyout.
         if (shared_state_->mach_port_set_links_by_member.contains(*reply_destination) ||
-            (queue != shared_state_->mach_queues.end() && !queue->second.empty()) ||
+            queued ||
             shared_state_->mach_send_waiters.contains(*reply_destination) ||
             shared_state_->mach_send_possible_armed_destinations.contains(*reply_destination))
             return false;
@@ -491,9 +555,175 @@ bool CompatibilityKernel::try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap,
     return true;
 }
 
+// Called with the task and IPC locks held. Combined calls must finish this
+// check before committing any send rights: serial retry would send twice.
+bool CompatibilityKernel::lane_mach_receive_safe_locked(const PendingMachReceive& receive,
+    std::uint32_t member, const KernelSharedState::MachMessage& message, bool allow_ool_mapping) const
+{
+    using namespace darwin::mach_message;
+    using namespace darwin::mig_wire;
+    using xnu::ipc::Right;
+    const auto& state = *shared_state_;
+    if (message.bytes.size() < message_header_size || message.bytes.size() > mach_support::maximum_message_io)
+        return false;
+    const auto size = mach_ipc::receive_buffer_size(message.bytes.size(), receive.options, state.darwin_version);
+    if (size > receive.receive_size && (receive.options & option_receive_large)) {
+        // LARGE reports only msgh_size, without allocating, inspecting
+        // the body, dequeuing or copying out rights.
+        return receive.receive_size < header_remote_port_offset ||
+            (receive.message_address <= UINT32_MAX - (header_remote_port_offset - 1U) &&
+                memory_.writable_private_data_range(receive.message_address + header_size_offset, word_size));
+    }
+    if (message.bytes.size() > 65536U)
+        return false;
+    // A dequeue grants slots under mach_mutex. Indexed senders subscribe
+    // to the destination generation published by grant_mach_send_slots_locked.
+    // Armed send-possible notifications can post to a different queue.
+    if (message.graphics_input_sequence || message.display_vsync_connection_object ||
+        graphics_services_input::event_type(message.bytes) ||
+        (state.mach_send_waiters.contains(member) && (!native_thread_execution_ || !poll_gate_.attached())) ||
+        state.mach_send_possible_armed_destinations.contains(member) ||
+        (message.sender_pid == 1U && state.pending_bootstrap_service_requests.contains(message.destination)))
+        return false;
+    // Inline fixups only rewrite offsets in the private receive buffer.
+    // Exclude the destructive malformed-fixup path before touching rights.
+    for (const auto& fixup : message.receive_pointer_fixups)
+        if (fixup.value_offset > message.bytes.size() - word_size || fixup.target_offset >= message.bytes.size())
+            return false;
+    const auto safe_right = [&](std::uint32_t object, Right right) {
+        const auto* port = state.mach_port_objects.find(object);
+        if (!port || state.task_resume_port_pids.contains(object))
+            return false;
+        if (right == Right::SendOnce)
+            return true;
+        if (right != Right::Send || state.mach_notifications.contains({ object, mach_notify_no_senders }))
+            return false;
+        if (!port->kernel_owned)
+            return port->receive_owner != 0;
+        // A kernel hold survives a concurrent namespace MOVE in this same
+        // combined transaction, including a failed receiver copyout.
+        const auto held = state.mach_kernel_send_rights.find(object);
+        return held != state.mach_kernel_send_rights.end() && held->second;
+    };
+    // Copyout must never resolve an uncaptured sender name, move a receive
+    // right or publish a bootstrap service. A native VM-capable lane can
+    // install bounded, already captured OOL bytes into fresh anonymous pages,
+    // exactly as in the ordinary copyout. Never map on a restricted I/O lane.
+    if (read_little_word(message.bytes, 0) & message_complex_bit) {
+        const auto count = read_little_word(message.bytes, complex_descriptor_count_offset);
+        if (count > maximum_lane_descriptors ||
+            message.bytes.size() < descriptor_offset(count))
+            return false;
+        std::size_t captured = 0, payloads = 0, arrays = 0;
+        std::uint32_t elements = maximum_lane_descriptors;
+        std::size_t remaining = 65536U;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto metadata = read_little_word(message.bytes, descriptor_metadata_offset(i));
+            const auto type = metadata >> descriptor_type_shift;
+            if (type == ool_descriptor_type || type == ool_volatile_descriptor_type) {
+                if (payloads == message.ool_payloads.size())
+                    return false;
+                const auto& payload = message.ool_payloads[payloads++];
+                if (payload.descriptor_offset != descriptor_offset(i) || payload.bytes.size() > remaining ||
+                    (!allow_ool_mapping && !payload.bytes.empty()) ||
+                    read_little_word(message.bytes, descriptor_offset(i) + word_size) != payload.bytes.size())
+                    return false;
+                remaining -= payload.bytes.size();
+                continue;
+            }
+            if (type == ool_ports_descriptor_type) {
+                if (arrays == message.ool_port_arrays.size())
+                    return false;
+                const auto& array = message.ool_port_arrays[arrays++];
+                if (array.descriptor_offset != descriptor_offset(i) || array.count > elements ||
+                    (!allow_ool_mapping && array.count) || array.count * word_size > remaining ||
+                    read_little_word(message.bytes, descriptor_offset(i) + word_size) != array.count ||
+                    array.dead_elements.size() > array.count)
+                    return false;
+                elements -= array.count;
+                remaining -= array.count * word_size;
+                std::uint32_t occupied = 0;
+                const auto occupy = [&](std::uint32_t slot) {
+                    if (slot >= array.count || (occupied & (1U << slot)))
+                        return false;
+                    occupied |= 1U << slot;
+                    return true;
+                };
+                for (const auto dead : array.dead_elements)
+                    if (!occupy(dead))
+                        return false;
+                while (captured < message.port_transfers.size()) {
+                    const auto& token = message.port_transfers[captured];
+                    if (token.descriptor_offset != array.descriptor_offset)
+                        break;
+                    if (!token.array_index || !occupy(*token.array_index) || !safe_right(token.object, token.right))
+                        return false;
+                    ++captured;
+                }
+                continue;
+            }
+            if (type != port_descriptor_type)
+                return false;
+            const auto name = read_little_word(message.bytes, descriptor_offset(i));
+            if (!name || name == xnu::ipc::dead_name)
+                continue;
+            if (captured == message.port_transfers.size())
+                return false;
+            const auto& token = message.port_transfers[captured++];
+            if (token.descriptor_offset != descriptor_offset(i) || token.array_index ||
+                !safe_right(token.object, token.right))
+                return false;
+        }
+        if (captured != message.port_transfers.size() || payloads != message.ool_payloads.size() ||
+            arrays != message.ool_port_arrays.size())
+            return false;
+    } else if (!message.port_transfers.empty() || !message.ool_payloads.empty() ||
+        !message.ool_port_arrays.empty()) {
+        return false;
+    }
+    const auto reply_name = read_little_word(message.bytes, header_local_port_offset);
+    if (message.reply_object) {
+        if (!reply_name || reply_name == xnu::ipc::dead_name || !message.reply_right ||
+            !safe_right(*message.reply_object, *message.reply_right))
+            return false;
+    } else if (message.reply_right || (reply_name && reply_name != xnu::ipc::dead_name)) {
+        return false;
+    }
+    // ReceiveImportance interns values under mach_mutex and propagates
+    // donations under the importance lock. Neither operation enters the
+    // scheduler. Require a retained sender for the incoming voucher so its
+    // release cannot retire the object, even if inheritance replaces it.
+    if (message.voucher_object) {
+        const auto object = *message.voucher_object;
+        const auto voucher = state.mach_vouchers.find(object);
+        if (message.voucher_right != Right::Send || voucher == state.mach_vouchers.end() ||
+            !state.mach_port_objects.contains(object) ||
+            !state.mach_namespaces.right_reference_count(object, Right::Send) ||
+            state.mach_notifications.contains({ object, mach_notify_no_senders }))
+            return false;
+    } else if (message.voucher_right) {
+        return false;
+    }
+    if ((message.destination_send_object || message.destination_send_once_object) &&
+        ((message.destination_send_object && (*message.destination_send_object != member ||
+            state.mach_notifications.contains({ member, mach_notify_no_senders }))) ||
+            (message.destination_send_once_object && *message.destination_send_once_object != member) ||
+            state.task_resume_port_pids.contains(member) || state.mach_fileports.contains(member) ||
+            state.mach_vouchers.contains(member) || state.mach_memory_entries.contains(member)))
+        return false;
+    if (size > receive.receive_size) {
+        // Without LARGE, discard is terminal. Avoid generating notifications
+        // or releasing any body, voucher or reply capabilities on this path.
+        return !message.reply_object && !message.voucher_object && message.port_transfers.empty() &&
+            !message.importance;
+    }
+    return memory_.writable_private_data_range(receive.message_address, static_cast<std::uint32_t>(size));
+}
+
 // Admit only headers whose complete right copyin can be checked before the
 // namespace changes. Keep the Mach lock from lookup through ordinary post.
-bool CompatibilityKernel::try_lane_mach_send(Cpu& cpu, std::uint32_t trap, bool allow_vm_mutations)
+bool CompatibilityKernel::try_lane_mach_send(
+    Cpu& cpu, std::uint32_t trap, bool allow_vm_mutations, bool concurrent_io)
 {
     using namespace darwin::mach_message;
     using namespace darwin::mig_wire;
@@ -502,63 +732,118 @@ bool CompatibilityKernel::try_lane_mach_send(Cpu& cpu, std::uint32_t trap, bool 
     // Larger requests still pass the same MIG routine and wire checks.
     // Keep descriptor-bearing requests within the original audited bound.
     constexpr std::uint32_t maximum_rpc_request = 1024U;
-    // libmach handles interrupted-call restarts. SEND_NOTIFY only arms on
-    // timeout. Inline replies have no out-of-line data to scatter.
-    constexpr auto interrupt_options = 0x40U | 0x400U;
-    constexpr auto receive_overwrite = 0x1000U;
-    const auto allowed = mach_ipc::rpc_options | interrupt_options | option_send_notify |
-        mach_transport::option_send_no_importance | (trap == 32U ? receive_overwrite : 0U);
+    // Match the ordinary adapter: pass the complete option word through
+    // QoS, importance, timeout and receive processing. Unused hints alone
+    // do not require serial dispatch. Direct servers mask their own options.
     const bool receiving = r[1] & option_receive;
-    if ((r[1] & ~allowed) ||
-        (receiving && (r[2] > maximum_rpc_request || r[3] < 44U)) ||
-        r[2] < message_header_size || r[2] > 65536U || r[2] % 4U ||
-        pending_mach_receives_.contains(cpu.processor_id()) || pending_mach_sends_.contains(cpu.processor_id()) ||
-        !memory_.private_anonymous_range(r[0], r[2]) ||
-        !memory_.accessible(r[0], r[2], MemoryPermission::Read))
+    if (pending_mach_receives_.contains(cpu.processor_id()) ||
+        pending_mach_sends_.contains(cpu.processor_id()))
         return false;
-    // A kernel RPC uses stack storage. A plain combined send needs an
-    // owning copy of that same snapshot for the destination queue.
+    if (r[2] < message_header_size || r[2] % word_size) {
+        // A malformed zero-size send+receive can still be an HID retry.
+        if (HidEventSystemHle::can_retry_receive(cpu) && hid_event_system_hle_.has_pending_or_consumer(
+                process_.pid, cpu.processor_id()))
+            return false;
+        cpu.registers()[0] = send_message_too_small;
+        return true;
+    }
+    // Valid sends have a nonzero size, so prepare_pending_event cannot
+    // intercept them. Keep one snapshot even if direct MIG dispatch misses.
+    if (r[2] > 65536U || r[0] > UINT32_MAX - (r[2] - 1U))
+        return false;
+    const bool anonymous = memory_.private_anonymous_range(r[0], r[2]);
+    if (!anonymous && r[2] > maximum_rpc_request)
+        return false;
     std::optional<std::vector<std::byte>> bytes;
-    if (receiving) {
+    if (!anonymous || (receiving && r[2] <= maximum_rpc_request)) {
         std::array<std::byte, maximum_rpc_request> storage;
         const auto request = std::span { storage }.first(r[2]);
-        if (!memory_.copy_out(r[0], request) || read_little_word(request, 16))
+        if (anonymous) {
+            if (!memory_.copy_out(r[0], request))
+                return false;
+        } else if (!memory_.try_read_resident(r[0], request))
             return false;
-        if (read_little_word(request, 12))
-            return try_synchronous_mach_rpc(cpu, trap, allow_vm_mutations, request);
-        if (read_little_word(request, 0) != disposition_copy_send ||
-            output_.enabled("[mach]") ||
-            hid_event_system_hle_.has_pending_or_consumer(process_.pid, cpu.processor_id()))
-            return false;
+        if (receiving && (r[3] >= 44U || r[4] != read_little_word(request, 12)) &&
+            read_little_word(request, 12) && !read_little_word(request, 16) &&
+            try_synchronous_mach_rpc(cpu, trap, allow_vm_mutations, request))
+            return true;
         bytes.emplace(request.begin(), request.end());
     } else {
         bytes = memory_.read_bytes(r[0], r[2]);
+        if (!bytes)
+            return false;
     }
-    if (!bytes)
-        return false;
     const auto reply_name = read_little_word(*bytes, 12);
     const auto voucher_name = read_little_word(*bytes, 16);
-    if (reply_name && !voucher_name && r[2] <= maximum_rpc_request &&
+    if (!receiving && reply_name && !voucher_name && r[2] <= maximum_rpc_request &&
         try_synchronous_mach_rpc(cpu, trap, allow_vm_mutations, *bytes))
         return true;
     const auto header = mach_transport::UserHeader::copyin_bits(
         read_little_word(*bytes, 0), reply_name, shared_state_->darwin_version);
-    if (!header)
+    if (!header) {
+        cpu.registers()[0] = send_invalid_header;
+        return true;
+    }
+    if ((*header & message_complex_bit) &&
+        read_little_word(*bytes, complex_descriptor_count_offset) > maximum_lane_descriptors)
         return false;
-    // One inline port is common in MIG replies. OOL data and destructive
-    // body transfers need ordinary ordered copyin and partial-error cleanup.
-    const auto descriptors = (*header & message_complex_bit)
-        ? read_little_word(*bytes, complex_descriptor_count_offset) : 0U;
-    if (descriptors && (descriptors != 1U || bytes->size() < descriptor_offset(1)))
+    const auto descriptors = mach_transport::preflight_copyin_descriptors(*bytes);
+    if (descriptors.error)
         return false;
+    KernelSharedState::MachMessage message;
+    std::uint32_t remaining = 65536U;
+    std::array<std::uint32_t, maximum_lane_descriptors> array_names;
+    std::size_t array_count = 0;
+    for (const auto& descriptor : descriptors.descriptors) {
+        if (descriptor.kind == mach_transport::DescriptorKind::Port)
+            continue;
+        // Snapshot bounded non-destructive arrays before taking mach_mutex.
+        // Resolve names in wire order with the other body rights below.
+        if (descriptor.kind == mach_transport::DescriptorKind::OutOfLinePorts) {
+            const auto count = descriptor.count_or_size;
+            if (descriptor.deallocate() || count > array_names.size() - array_count ||
+                descriptor.disposition() < disposition_move_send ||
+                descriptor.disposition() > disposition_make_send_once)
+                return false;
+            const auto size = count * word_size;
+            if (size > remaining)
+                return false;
+            if (size) {
+                std::array<std::byte, maximum_lane_descriptors * word_size> storage;
+                const auto words = std::span { storage }.first(size);
+                const auto address = descriptor.address_or_name;
+                if (memory_.private_anonymous_range(address, size)
+                        ? !memory_.copy_out(address, words)
+                        : !memory_.try_read_resident(address, words))
+                    return false;
+                for (std::uint32_t i = 0; i < count; ++i)
+                    array_names[array_count++] = read_little_word(words, i * word_size);
+            }
+            remaining -= size;
+            continue;
+        }
+        if (descriptor.kind != mach_transport::DescriptorKind::OutOfLineMemory ||
+            descriptor.deallocate() || descriptor.count_or_size > remaining)
+            return false;
+        const auto size = descriptor.count_or_size;
+        if (size && !memory_.private_anonymous_range(descriptor.address_or_name, size)) {
+            if (size > maximum_rpc_request)
+                return false;
+            std::vector<std::byte> payload(size);
+            if (!memory_.try_read_resident(descriptor.address_or_name, payload))
+                return false;
+            message.ool_payloads.push_back({ descriptor.offset, std::move(payload) });
+        } else {
+            auto region = mach_transport::OolCopyin { memory_ }.capture(descriptor);
+            if (region.error)
+                return false;
+            message.ool_payloads.push_back({ descriptor.offset, std::move(region.bytes) });
+        }
+        remaining -= descriptor.count_or_size;
+    }
     const auto remote = *header & 0xffU;
     const auto local = (*header >> 8U) & 0xffU;
     const auto voucher_type = (*header >> 16U) & 0x1fU;
-    // Keep one destructive transfer at most. An opaque reserved word with
-    // zero voucher disposition passes through unchanged on older ABIs.
-    if ((reply_name && (local == disposition_move_send || local == disposition_move_send_once)) ||
-        (voucher_name && voucher_type == disposition_move_send))
-        return false;
     const auto id = read_little_word(*bytes, 20);
     // These messages can enter a service or trigger a session observation.
     if ((id >= xnu::mig::device::subsystem_base && id <= static_cast<std::uint32_t>(
@@ -581,65 +866,127 @@ bool CompatibilityKernel::try_lane_mach_send(Cpu& cpu, std::uint32_t trap, bool 
     const bool make = remote == disposition_make_send || remote == disposition_make_send_once;
     // Old MIG clients reuse a received MAKE header. Prefer the receive
     // right, otherwise use the existing token without minting another one.
-    if (!entry)
-        return false;
+    if (!entry) {
+        const auto validation = mach_transport::VoucherHeader::validate_locked(
+            state, process_.pid, remote_name, reply_name, *header, voucher_name);
+        cpu.registers()[0] = validation.error ? validation.error : send_invalid_destination;
+        return true;
+    }
     const bool mint = make && (entry->type & xnu::ipc::type_mask(Right::Receive));
     if (!mint && !(entry->type & xnu::ipc::type_mask(right)))
-        return false;
+        return false; // Preserve the ordinary unknown-destination diagnostic.
     const auto object = entry->object;
     if (state.task_resume_port_pids.contains(object) || kernel_clock::Server::identify(object, id))
         return false;
     const auto* port = state.mach_port_objects.find(object);
-    // A poll signal invalidates readiness caches. A direct handoff also
-    // needs the coordinator's selected-thread wake and preemption decision,
-    // including for a waiter on a port set or in another task.
-    if (!port || port->kernel_owned || !port->receive_owner ||
-        (!send_once && state.mach_message_count_locked(object) >= port->queue_limit) ||
-        state.preferred_mach_receive_waiter_locked(object) ||
-        (receiving && preferred_pending_mach_receiver_locked(object, false)))
+    if (!port || port->kernel_owned || !port->receive_owner)
+        return false;
+    if (!send_once && state.mach_message_count_locked(object) >= port->queue_limit) {
+        // Mirror dispatch_mach_message's immediate COPY_SEND timeout. Its
+        // pseudo-copyout adds a send uref even though nothing was enqueued.
+        if (!(r[1] & option_send_timeout) || r[5] || *header != disposition_copy_send ||
+            reply_name || voucher_name || !memory_.writable_private_data_range(r[0], r[2]))
+            return false;
+        const auto name = state.mach_namespaces.copyout(process_.pid, object, xnu::ipc::type_mask(Right::Send));
+        write_little_word(*bytes, header_bits_offset, disposition_move_send);
+        write_little_word(*bytes, header_size_offset, r[2]);
+        write_little_word(*bytes, header_remote_port_offset, name.value_or(0));
+        mach_transport::PseudoCopyout::write_back(memory_, r[0], *bytes);
+        if (r[1] & option_send_notify) {
+            const auto notification = state.mach_dead_name_notifications.find({ process_.pid, remote_name });
+            if (notification != state.mach_dead_name_notifications.end() && notification->second.send_possible) {
+                notification->second.armed = true;
+                state.mach_send_possible_armed_destinations.insert(object);
+            }
+        }
+        cpu.registers()[0] = send_timed_out | (name ? 0U : ipc_space);
+        return true;
+    }
+    // A handoff completes a FIFO ticket under mach_mutex. Only an indexed
+    // receiver can defer its copyout and scheduler wake to the owner poll.
+    const auto* waiter = state.preferred_mach_receive_waiter_locked(object);
+    if (waiter && (!native_thread_execution_ || !poll_gate_.attached() ||
+            waiter->task != port->receive_owner || state.mach_send_waiters.contains(object) ||
+            state.mach_send_possible_armed_destinations.contains(object)))
         return false;
     std::optional<PendingMachReceive> receive;
-    if (receiving) {
-        // Select only a direct FIFO under the same lock used for enqueue
-        // and dequeue. An empty self-send will receive the inline copy below.
-        const auto target = resolve_receive_object(state, process_.pid, r[4]);
-        if (!target || state.mach_port_sets.contains(*target) ||
-            state.preferred_mach_receive_waiter_locked(*target) ||
-            preferred_pending_mach_receiver_locked(*target, false) ||
-            state.mach_send_waiters.contains(*target) ||
-            state.mach_send_possible_armed_destinations.contains(*target) ||
-            state.mach_notifications.contains({ *target, mach_notify_no_senders }) ||
-            state.task_resume_port_pids.contains(*target) || state.mach_fileports.contains(*target) ||
-            state.mach_vouchers.contains(*target) || state.mach_memory_entries.contains(*target))
-            return false;
-        const auto queue = state.mach_queues.find(*target);
-        auto length = bytes->size();
-        if (queue != state.mach_queues.end() && !queue->second.empty()) {
-            const auto& first = queue->second.front();
-            length = first.bytes.size();
-            if (length < message_header_size || length > 16384U ||
-                (read_little_word(first.bytes, 0) & message_complex_bit) ||
-                read_little_word(first.bytes, 12) || first.reply_object || first.reply_right ||
-                first.voucher_object || first.voucher_right || first.importance ||
-                (first.destination_send_once_object && *first.destination_send_once_object != *target) ||
-                (first.destination_send_object && *first.destination_send_object != *target) ||
-                !first.port_transfers.empty() || !first.ool_port_arrays.empty() ||
-                !first.ool_payloads.empty() || !first.receive_pointer_fixups.empty() ||
-                first.graphics_input_sequence || first.display_vsync_connection_object ||
-                graphics_services_input::event_type(first.bytes))
-                return false;
-        } else if (*target != object || port->importance_receiver) {
-            return false;
-        }
+    auto result = darwin::mach::success;
+    bool receive_new_send = false;
+    const auto target = receiving ? resolve_receive_object(state, process_.pid, r[4]) : std::nullopt;
+    if (receiving && !target) {
+        // Admitted sends cannot create or transfer a receive or set right.
+        // An invalid receive name is terminal, but only after send succeeds.
+        result = receive_invalid_name;
+    } else if (target) {
+        // A distinct empty queue is terminal only for a zero-timeout poll.
+        // Keep the lock through both operations so no waiter or new head
+        // can invalidate this decision after the send commits.
+        const bool is_set = state.mach_port_sets.contains(*target);
         const auto address = trap == 32U && r[8] ? r[8] : r[0];
-        const auto size = mach_ipc::receive_buffer_size(length, r[1], state.darwin_version);
-        if (size > r[3] || !memory_.writable_private_data_range(address, static_cast<std::uint32_t>(size)))
-            return false;
         receive.emplace(PendingMachReceive { address, r[3], r[4], r[1], cpu.processor_id(),
-            0, target, false, HidEventSystemHle::can_retry_receive(cpu), 0, 0 });
+            0, target, is_set, HidEventSystemHle::can_retry_receive(cpu), 0, 0 });
+        auto queue = state.mach_queues.find(*target);
+        bool sends_to_target = *target == object;
+        if (is_set) {
+            // Posting a new member appends it behind existing preposts.
+            // Never predict the result of a competing direct handoff.
+            const auto links = state.mach_port_set_links_by_member.find(object);
+            sends_to_target = links != state.mach_port_set_links_by_member.end() &&
+                std::ranges::any_of(links->second, [&](const auto& link) { return link.set_object == *target; });
+            if ((sends_to_target && waiter) ||
+                (queue != state.mach_queues.end() && !queue->second.empty()))
+                return false;
+            const auto posts = state.mach_port_set_preposts.find(*target);
+            if (posts != state.mach_port_set_preposts.end()) {
+                for (const auto member : posts->second) {
+                    queue = state.mach_queues.find(member);
+                    if (queue != state.mach_queues.end() && !queue->second.empty())
+                        break;
+                    if (member == object)
+                        return false; // A stale prepost could become the first visible head.
+                }
+            }
+        }
+        const bool visible = queue != state.mach_queues.end() && !queue->second.empty();
+        // A poll of a distinct empty queue cannot take a waiter's message.
+        if ((visible || sends_to_target) && (state.preferred_mach_receive_waiter_locked(*target) ||
+                preferred_pending_mach_receiver_locked(*target, false)))
+            return false;
+        if (visible) {
+            if ((is_set && (state.preferred_mach_receive_waiter_locked(queue->first) ||
+                    preferred_pending_mach_receiver_locked(queue->first, false))) ||
+                !lane_mach_receive_safe_locked(*receive, queue->first, queue->second.front(),
+                    allow_vm_mutations && !concurrent_io))
+                return false;
+        } else if (!sends_to_target) {
+            if (!(r[1] & option_receive_timeout) || r[5])
+                return false;
+            result = receive_timed_out;
+        } else {
+            if (preferred_pending_mach_receiver_locked(object, false) ||
+                (is_set && !receive_queue_empty_locked(state, object)))
+                return false;
+            receive_new_send = true;
+        }
     }
     const bool move = remote == disposition_move_send || (send_once && !mint);
-    if (move && state.mach_dead_name_notifications.contains({ process_.pid, remote_name }))
+    // Validate every destructive transfer before consuming the first uref.
+    // Reject aliases involving a MOVE so body copyin cannot observe a name
+    // already consumed by the header or by an earlier descriptor.
+    // Header, inline descriptors and the separately bounded array elements.
+    std::array<std::pair<std::uint32_t, Right>, 2U * maximum_lane_descriptors + 3U> moves;
+    std::size_t move_count = 0;
+    const auto add_move = [&](std::uint32_t name, Right source) {
+        if (state.mach_dead_name_notifications.contains({ process_.pid, name }) ||
+            !state.mach_namespaces.user_references(process_.pid, name, source).value_or(0U))
+            return false;
+        for (const auto& prior : std::span { moves }.first(move_count))
+            if (prior.first == name)
+                return false;
+        moves[move_count++] = { name, source };
+        return true;
+    };
+    if (move && !add_move(remote_name, right))
         return false;
     using Transfer = mach_transport::PortCopyin::Transfer;
     const auto capture = [&](std::uint32_t name, std::uint32_t disposition,
@@ -651,24 +998,69 @@ bool CompatibilityKernel::try_lane_mach_send(Cpu& cpu, std::uint32_t trap, bool 
             !state.task_resume_port_pids.contains(token->object) &&
             state.mach_port_objects.contains(token->object);
     };
-    std::optional<Transfer> reply, body;
+    std::optional<Transfer> reply;
     if (!capture(reply_name, local, header_local_port_offset, reply))
         return false;
-    if (descriptors) {
-        const auto metadata = read_little_word(*bytes, descriptor_metadata_offset(0));
-        const auto disposition = (metadata >> descriptor_disposition_shift) & 0xffU;
-        const auto name = read_little_word(*bytes, descriptor_offset(0));
-        if ((metadata >> descriptor_type_shift) != port_descriptor_type ||
-            (disposition != disposition_copy_send && disposition != disposition_make_send &&
-                disposition != disposition_make_send_once) ||
-            (move && name == remote_name) || !capture(name, disposition, descriptor_offset(0), body))
-            return false;
-    }
+    if (reply && (local == disposition_move_send || local == disposition_move_send_once) &&
+        !add_move(reply_name, reply->right))
+        return false;
     const auto voucher = mach_transport::VoucherHeader::validate_locked(
         state, process_.pid, remote_name, reply_name, *header, voucher_name);
-    if (voucher.error)
+    if (voucher.error) {
+        cpu.registers()[0] = voucher.error;
+        return true;
+    }
+    if (voucher.object && voucher_type == disposition_move_send && !add_move(voucher_name, Right::Send))
         return false;
-    const auto sender = state.processes.find(process_.pid);
+    std::size_t array_index = 0;
+    for (const auto& descriptor : descriptors.descriptors) {
+        if (descriptor.kind == mach_transport::DescriptorKind::OutOfLinePorts) {
+            auto& array = message.ool_port_arrays.emplace_back(
+                KernelSharedState::MachMessage::OolPortArray { descriptor.offset, descriptor.count_or_size, {} });
+            for (std::uint32_t i = 0; i < array.count; ++i) {
+                const auto name = array_names[array_index++];
+                if (name == xnu::ipc::dead_name) {
+                    array.dead_elements.push_back(i);
+                    continue;
+                }
+                for (const auto& prior : std::span { moves }.first(move_count))
+                    if (prior.first == name)
+                        return false;
+                std::optional<Transfer> token;
+                const auto disposition = descriptor.disposition();
+                if (!capture(name, disposition, descriptor.offset, token))
+                    return false;
+                if (token) {
+                    if ((disposition == disposition_move_send || disposition == disposition_move_send_once) &&
+                        !add_move(name, token->right))
+                        return false;
+                    token->array_index = i;
+                    message.port_transfers.push_back(*token);
+                }
+            }
+            continue;
+        }
+        if (descriptor.kind != mach_transport::DescriptorKind::Port)
+            continue;
+        const auto name = descriptor.address_or_name;
+        const auto disposition = descriptor.disposition();
+        for (const auto& prior : std::span { moves }.first(move_count))
+            if (prior.first == name)
+                return false;
+        std::optional<Transfer> body;
+        if (!capture(name, disposition, descriptor.offset, body))
+            return false;
+        if (!body)
+            continue;
+        if (body->right == Right::Receive ||
+            ((disposition == disposition_move_send || disposition == disposition_move_send_once) &&
+                !add_move(name, body->right)))
+            return false;
+        message.port_transfers.push_back(*body);
+    }
+    if (state.darwin_version < DarwinGeneration::IphoneOs3 && descriptors.descriptors.size() > 1U)
+        return false;
+    const auto sender = state.processes.find_ipc(process_.pid);
     if (sender != state.processes.end() && sender->second.core_animation_remote_abi) {
         const auto& profile = *sender->second.core_animation_remote_abi;
         if (profile.is_transaction_message(id))
@@ -681,20 +1073,18 @@ bool CompatibilityKernel::try_lane_mach_send(Cpu& cpu, std::uint32_t trap, bool 
         }
     }
     const auto owner = port->receive_owner;
-    const auto receiver = owner == process_.pid ? sender : state.processes.find(owner);
+    const auto receiver = owner == process_.pid ? sender : state.processes.find_ipc(owner);
     auto signal = receiver == state.processes.end() ? nullptr : receiver->second.poll_signal.lock();
+    if (waiter && (!signal || receiver->second.exited))
+        return false;
     const auto msg_header_size = read_little_word(*bytes, 4);
     const auto bits = voucher_type && !voucher.object
         ? (*header & ~0x001f0000U) | (disposition_move_send << 16U) : *header;
     if (!mach_ipc::normalize_send_header(*bytes, r[2], bits))
         return false;
-    if (move && !consume_moved_right_locked(state, process_.pid, remote_name, right, true))
-        return false;
-    KernelSharedState::MachMessage message;
     message.bytes = std::move(*bytes);
     message.destination = object;
-    mach_transport::retain_inflight_locked(state, object, right,
-        mint ? remote : received_port_disposition(remote));
+    message.sender_pid = process_.pid;
     if (send_once)
         message.destination_send_once_object = object;
     else
@@ -702,42 +1092,60 @@ bool CompatibilityKernel::try_lane_mach_send(Cpu& cpu, std::uint32_t trap, bool 
     if (reply) {
         message.reply_object = reply->object;
         message.reply_right = reply->right;
-        mach_transport::retain_inflight_locked(state, reply->object, reply->right, local);
     }
     if (voucher.object) {
         message.voucher_object = voucher.object;
         message.voucher_right = Right::Send;
+    }
+    // Inspect the fully captured self-send before committing any MOVE.
+    // A moved voucher could lose its final sender during this transaction.
+    if (receive_new_send && ((voucher.object && voucher_type == disposition_move_send) ||
+            (port->importance_receiver && !(r[1] & option_receive_large) &&
+                mach_ipc::receive_buffer_size(message.bytes.size(), r[1], state.darwin_version) > r[3]) ||
+            !lane_mach_receive_safe_locked(*receive, object, message, allow_vm_mutations && !concurrent_io)))
+        return false;
+    for (const auto& [name, source] : std::span { moves }.first(move_count)) {
+        const bool consumed = consume_moved_right_locked(state, process_.pid, name, source, true);
+        assert(consumed);
+        static_cast<void>(consumed);
+    }
+    mach_transport::retain_inflight_locked(state, object, right,
+        mint ? remote : received_port_disposition(remote));
+    if (reply)
+        mach_transport::retain_inflight_locked(state, reply->object, reply->right, local);
+    if (voucher.object)
         mach_transport::retain_inflight_locked(state, *voucher.object, Right::Send, voucher_type);
-    }
-    if (body) {
-        mach_transport::retain_inflight_locked(state, body->object, body->right, body->disposition);
-        message.port_transfers.push_back(*body);
-    }
+    for (const auto& body : message.port_transfers)
+        mach_transport::retain_inflight_locked(state, body.object, body.right, body.disposition);
     message.qos = mach_transport::copyin_message_qos(state, message, r[1], r[6]);
     mach_transport::copyin_message_importance(state, process_, message, r[1], port);
-    // No waiting receiver can appear under this lock. Suppress the scheduler
-    // search, but retain sender audit data, queue generations and preposts.
-    if (!receive && output_.enabled("[mach]")) [[unlikely]] {
-        post_mach_send(cpu, std::move(message), msg_header_size, false, {}, lock, true);
-    } else {
-        stamp_sender(message, process_, sender == state.processes.end() ? nullptr : &sender->second);
-        enqueue_user_mach_message_locked(cpu, std::move(message), owner, true);
-        if (receive) {
-            // Reacquire the queue reference after a possible table insertion.
-            // A nonempty direct queue cannot return a blocking miss.
-            auto& queue = state.mach_queues.at(*receive->receive_object);
-            cpu.registers()[0] = receive_mach_message_locked(*receive, false, false, &queue).value().status;
-            if (pending_event_processors_.empty())
-                process_.waiting_for_events = false;
-            if (allow_vm_mutations)
-                cpu.clear_halt();
-        } else {
-            cpu.registers()[0] = darwin::mach::success;
-        }
-        lock.unlock();
+    // The ordinary handoff publishes the selected direct or set ticket's
+    // generation. The receiver's retained poll signal is notified after unlock.
+    stamp_sender(message, process_, sender == state.processes.end() ? nullptr : &sender->second);
+    const bool had_waiter = waiter != nullptr;
+    enqueue_user_mach_message_locked(cpu, std::move(message), owner, !had_waiter);
+    const bool trace = output_.enabled("[mach]");
+    const auto trace_queue = trace ? state.mach_queues.find(object) : state.mach_queues.end();
+    const auto depth = trace_queue != state.mach_queues.end() ? trace_queue->second.size() : 0U;
+    if (receive && result == darwin::mach::success) {
+        // Reacquire after a possible table insertion. Sets reselect
+        // the validated member while the same lock is still held.
+        auto* queue = receive->receive_is_port_set ? nullptr
+            : &state.mach_queues.at(*receive->receive_object);
+        result = receive_mach_message_locked(*receive, false, false, queue).value().status;
     }
+    lock.unlock();
+    if (trace) [[unlikely]]
+        trace_user_enqueue(output_, state, process_.pid, remote_name, object, owner, depth, id, {}, msg_header_size, r[2]);
+    if (receive && pending_event_processors_.empty())
+        process_.waiting_for_events = false;
+    cpu.registers()[0] = result;
     if (signal)
         signal->notify();
+    // LARGE and timeout can complete a ticket without taking the message.
+    // Give the owner a checkpoint for those completions as well.
+    if (had_waiter)
+        cpu.request_host_checkpoint();
     return true;
 }
 
@@ -770,8 +1178,9 @@ void CompatibilityKernel::begin_mach_receive(
             registers[0] = darwin::mach_message::receive_invalid_name;
             return;
         }
-        if (poll && !pending_mach_receives_.contains(cpu.processor_id()) &&
-            receive_queue_empty_locked(*shared_state_, *receive_object)) {
+        const bool empty = !pending_mach_receives_.contains(cpu.processor_id()) &&
+            receive_queue_empty_locked(*shared_state_, *receive_object);
+        if (empty && (poll || (deadline && shared_state_->clock.now() >= *deadline))) {
             process_.waiting_for_events = false;
             registers[0] = darwin::mach_message::receive_timed_out;
             cpu.clear_halt();
@@ -786,7 +1195,11 @@ void CompatibilityKernel::begin_mach_receive(
         // With no competing FIFO waiters, attempt the receive before
         // allocating a map node. Publish only a genuinely blocked receive.
         const bool competing = !pending_mach_receives_.empty();
-        if (!competing) {
+        if (empty) {
+            // The right, empty queue and its stamp are all protected by
+            // this lock. No ticket lookup or compound FIFO walk is needed.
+            receive.observed_queue_generation = shared_state_->mach_receive_generation_snapshot(*receive_object);
+        } else if (!competing) {
             if (const auto result = receive_mach_message_locked(receive, false, false)) {
                 registers[0] = result->status;
                 process_.waiting_for_events = false;
@@ -798,31 +1211,55 @@ void CompatibilityKernel::begin_mach_receive(
         // insertion or competing receiver can interleave under mach_mutex.
         receive.wait_queue_sequence = shared_state_->allocate_mach_wait_queue_sequence_locked();
         pending_mach_receives_.insert_or_assign(receive);
-        if (competing && deliver_pending_mach_locked(cpu, false))
+        if (!empty && competing && deliver_pending_mach_locked(cpu, false))
             return;
         // With an expired deadline receive_mach_message_locked always
         // returns either the message or a terminal error under this lock.
+        mach_dependencies_pending_.store(true, std::memory_order_release);
         shared_state_->mach_receive_waiters.wait(process_.pid,
             pending_mach_receives_.at(cpu.processor_id()));
+        // Only a genuinely parked receive acquires a dependency. Publish
+        // the ticket under the same IPC lock as FIFO registration.
+        shared_state_->queued_mach_dependencies.track_wait(process_.pid,
+            receive.wait_queue_sequence, wait_slot_count, [&](auto sequence) {
+                const auto* ticket = shared_state_->mach_receive_waiters.find(sequence);
+                return ticket && ticket->task == process_.pid &&
+                    ticket->state == KernelSharedState::MachReceiveWaiters::State::Waiting;
+            });
     }
     cpu.halt(Dynarmic::HaltReason::UserDefined5);
 }
+
 std::optional<XnuThreadId> CompatibilityKernel::enqueue_user_mach_message_locked(
     Cpu& cpu, KernelSharedState::MachMessage&& queued, std::uint32_t remote_owner, bool no_waiter)
 {
     const auto remote_object = queued.destination;
     const auto message_qos = queued.qos.override_tier;
     const auto reply_object = queued.reply_object;
+    // Preserve only bounded object IDs across queue ownership transfer.
+    // XPC also passes send-once rights in descriptors and forwards tokens.
+    std::array<std::uint32_t, maximum_lane_descriptors + 1U> replies;
+    std::size_t reply_count = 0;
+    if (native_thread_execution_ && remote_owner && remote_owner != process_.pid) {
+        if (reply_object && queued.reply_right == xnu::ipc::Right::SendOnce)
+            replies[reply_count++] = *reply_object;
+        const auto count = std::min<std::size_t>(maximum_lane_descriptors, queued.port_transfers.size());
+        for (const auto& transfer : std::span { queued.port_transfers }.first(count))
+            if (transfer.right == xnu::ipc::Right::SendOnce)
+                replies[reply_count++] = transfer.object;
+    }
     try {
         if (queued.importance) {
             const auto reply = queued.reply_object
                 ? shared_state_->mach_port_objects.find(*queued.reply_object)
                 : nullptr;
             if (!queued.reply_object || reply) {
+                mach_dependencies_pending_.store(true, std::memory_order_release);
+                static const std::shared_ptr<xnu::ipc::ImportancePort> no_reply;
                 shared_state_->queued_mach_dependencies.track(process_.pid,
                     queued.destination, queued.reply_object.value_or(0U),
                     process_.execution_policy->importance(),
-                    reply ? reply->importance : nullptr, queued.importance);
+                    reply ? reply->importance : no_reply, queued.importance);
             }
         }
     } catch (const std::bad_alloc&) {
@@ -845,19 +1282,57 @@ std::optional<XnuThreadId> CompatibilityKernel::enqueue_user_mach_message_locked
         if (boosts.empty())
             shared_state_->foreground_ipc_boosts_active.store(false, std::memory_order_release);
     }
-    if (remote_owner != 0U &&
-        remote_owner != process_.pid && reply_object.has_value()) {
-        const bool foreground = message_qos >= XnuQosTier::UserInitiated ||
-            process_.execution_policy->type() == DarwinProcessType::InteractiveDaemon ||
-            shared_state_->foreground_application_attempt_process_id == process_.pid ||
-            process_.execution_policy->visible().value_or(false) ||
-            (shared_state_->active_application_scene &&
-                shared_state_->active_application_scene->process_id == process_.pid);
-        if (foreground ||
-            shared_state_->foreground_ipc_boosts_active.load(std::memory_order_relaxed)) {
-            shared_state_->note_foreground_ipc_boost_locked(process_.pid,
-                remote_owner, foreground, std::chrono::steady_clock::now(), *reply_object);
+    if (!remote_owner || remote_owner == process_.pid || (!reply_object && !reply_count))
+        return receiver;
+    const bool foreground = message_qos >= XnuQosTier::UserInitiated ||
+        process_.execution_policy->type() == DarwinProcessType::InteractiveDaemon ||
+        shared_state_->foreground_application_attempt_process_id == process_.pid ||
+        process_.execution_policy->visible().value_or(false) ||
+        (shared_state_->active_application_scene &&
+            shared_state_->active_application_scene->process_id == process_.pid);
+    if (reply_object && (foreground ||
+            shared_state_->foreground_ipc_boosts_active.load(std::memory_order_relaxed)))
+        shared_state_->note_foreground_ipc_boost_locked(process_.pid,
+            remote_owner, foreground, std::chrono::steady_clock::now(), *reply_object);
+
+    for (const auto object : std::span { replies }.first(reply_count)) {
+        const auto* reply = shared_state_->mach_port_objects.find(object);
+        if (!reply || !reply->receive_owner || reply->receive_owner == remote_owner)
+            continue;
+        auto& hints = shared_state_->queued_mach_dependencies.reply_recipients;
+        const auto occupied = hints.occupied.load(std::memory_order_relaxed);
+        bool eligible = foreground || system_ui_process();
+        if (!eligible && reply_object == object)
+            eligible = std::ranges::any_of(shared_state_->foreground_ipc_boosts,
+                [&](const auto& entry) {
+                    return entry.pid == remote_owner && entry.reply_object == object;
+                });
+        // Forwarding and repeated sends share one scan. A matching slot
+        // must not advance the eviction cursor, even when the table is full.
+        if (!eligible && reply->receive_owner == process_.pid)
+            continue;
+        auto slot = hints.entries.size();
+        for (auto bits = occupied; bits; bits &= bits - 1U) {
+            const auto index = static_cast<std::size_t>(std::countr_zero(bits));
+            const auto& prior = hints.entries[index];
+            if (prior.object != object || prior.client != reply->receive_owner)
+                continue;
+            if (prior.server == remote_owner)
+                slot = index;
+            // Follow only a previously tracked client's live token.
+            if (!eligible && prior.server == process_.pid &&
+                KernelSharedState::MachDependencies::same_owner(prior.identity, reply->importance))
+                eligible = true;
+            if (eligible && slot != hints.entries.size())
+                break;
         }
+        if (!eligible)
+            continue;
+        if (slot == hints.entries.size())
+            slot = ~occupied ? static_cast<std::size_t>(std::countr_zero(~occupied))
+                             : hints.next++ % hints.entries.size();
+        hints.entries[slot] = { reply->receive_owner, remote_owner, object, reply->importance };
+        hints.occupied.store(occupied | (std::uint64_t { 1 } << slot), std::memory_order_release);
     }
     return receiver;
 }
@@ -960,7 +1435,7 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
         shared_state_->bootstrap_checked_in_services.insert(
             bootstrap_service_name);
     }
-    const auto sender = shared_state_->processes.find(process_.pid);
+    const auto sender = shared_state_->processes.find_ipc(process_.pid);
     if (sender != shared_state_->processes.end() && sender->second.core_animation_remote_abi) {
         const auto& profile = *sender->second.core_animation_remote_abi;
         const auto exact_transaction =
@@ -1151,18 +1626,8 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
                       " from=" + std::to_string(process_.pid) + "\n");
     }
     if (trace_enqueue)
-        output_.write("[mach] enqueue sender=" + std::to_string(process_.pid) +
-                      " port=" + std::to_string(remote_port) +
-                      " object=" + std::to_string(remote_object) +
-                      " owner=" + std::to_string(remote_owner) +
-                      " depth=" + std::to_string(remote_queue_depth) +
-                      " id=" + std::to_string(message_id) +
-                      mig_message_label(shared_state_->mig_reference, message_id) +
-                      (bootstrap_service_name.empty()
-                              ? std::string { }
-                              : " service=" + bootstrap_service_name) +
-                      " caller-header=" + std::to_string(caller_header_size) +
-                      " bytes=" + std::to_string(registers[2]) + "\n");
+        trace_user_enqueue(output_, *shared_state_, process_.pid, remote_port, remote_object, remote_owner,
+            remote_queue_depth, message_id, bootstrap_service_name, caller_header_size, registers[2]);
     if (process_.pid != 0) {
         if (graphics_event_type) {
             output_.write(

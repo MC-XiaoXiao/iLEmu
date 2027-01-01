@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -288,10 +290,21 @@ public:
     // independently. Retain/release local ownership without duplicating the
     // process mapping or the registry's per-store reference.
     [[nodiscard]] bool retain(std::uint32_t id);
+    // Return metadata and take the matching local reference atomically.
+    [[nodiscard]] std::optional<Backing> retain_backing(std::uint32_t id);
     void release(std::uint32_t id);
+    [[nodiscard]] std::optional<Provenance> provenance(std::uint32_t id) const;
     [[nodiscard]] std::optional<Backing> find(std::uint32_t id) const;
     [[nodiscard]] std::shared_ptr<HostSurface> host_surface(
         std::uint32_t id) const;
+    // Snapshot just the fields needed to admit a display layer. The host
+    // surface and dimensions always describe the same local publication.
+    struct LayerSource {
+        Provenance provenance;
+        std::uint32_t width, height, bytes_per_row, pixel_format;
+        std::shared_ptr<HostSurface> surface;
+    };
+    [[nodiscard]] std::optional<LayerSource> layer_source(std::uint32_t id) const;
     struct TextureSource {
         std::shared_ptr<HostSurface> surface;
         bool client_written { };
@@ -405,6 +418,7 @@ private:
     };
     struct SharedRegistry {
         std::atomic_uint32_t default_scanout_producer_pid_ { };
+        std::atomic_bool scanout_present {};
         mutable std::mutex mutex;
         std::map<std::uint32_t, SharedObject> objects;
         std::set<std::uint32_t> reserved_identifiers;
@@ -435,8 +449,22 @@ public:
     }
 private:
     mutable std::mutex mutex_;
-    std::map<std::uint32_t, Backing> backings_;
-    std::map<std::uint32_t, std::size_t> backing_references_;
+    // A local mapping owns one registry reference until its last release.
+    // std::map nodes are stable. Only immutable fields of the publication
+    // may be read with mutex_ alone, never flush_shared or lease bookkeeping.
+    struct LocalBacking {
+        Backing metadata;
+        const SharedObject* publication;
+        // Local holds and the weak hint are guarded by mutex_. They are
+        // independent of the immutable metadata returned to readers.
+        mutable std::size_t references { 1 };
+        mutable std::weak_ptr<SurfaceTransportLease> transport {};
+    };
+    std::map<std::uint32_t, LocalBacking> backings_;
+    mutable std::array<const LocalBacking*, 32> recent_ {};
+    [[nodiscard]] const LocalBacking* local_locked(std::uint32_t id) const;
+    [[nodiscard]] const SharedObject* lookup_locked(std::uint32_t id, Lookup lookup,
+        std::unique_lock<std::mutex>& remote_lock) const;
     std::shared_ptr<SharedRegistry> registry_ {
         std::make_shared<SharedRegistry>()
     };

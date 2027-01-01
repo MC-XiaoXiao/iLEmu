@@ -30,8 +30,12 @@ bool CompatibilityKernel::dispatch_mach_port_kernel_rpc_trap(
     const auto target = target_task_for_port(
         *shared_state_, process_.pid, registers[0]);
     if (lane) {
-        if (!target || *target != process_.pid)
-            return false;
+        if (!target || *target != process_.pid) {
+            if (trap != 18U)
+                return false;
+            registers[0] = darwin::mach_message::send_invalid_destination;
+            return true;
+        }
         using xnu::ipc::Right;
         const auto name = registers[1];
         auto& state = *shared_state_;
@@ -60,30 +64,45 @@ bool CompatibilityKernel::dispatch_mach_port_kernel_rpc_trap(
                     return false;
             }
         } else if (const auto entry = state.mach_namespaces.lookup(*target, name)) {
-            if (state.task_resume_port_pids.contains(entry->object))
-                return false;
-            // Extra send urefs are entirely local. Last-right operations
-            // require a plain receive port with no delivery or teardown work.
-            const auto refs = state.mach_namespaces.user_references(*target, name, Right::Send).value_or(0);
+            // Extra send urefs are entirely local, including on composite names.
+            const auto refs = entry->user_references[static_cast<std::size_t>(Right::Send)];
             const bool local_refs = (trap == 18U && refs > 1) ||
                 (trap == 19U && registers[2] == static_cast<unsigned>(Right::Send) &&
                     static_cast<std::int64_t>(refs) + static_cast<std::int32_t>(registers[3]) > 0);
+            if (!local_refs && state.task_resume_port_pids.contains(entry->object))
+                return false;
             const bool dead_name = (trap == 18U && entry->type == type_mask(Right::DeadName)) ||
                 (trap == 19U && registers[2] == static_cast<unsigned>(Right::DeadName));
-            const bool dropping_send = (trap == 18U && entry->type == type_mask(Right::Send)) ||
+            const bool dropping_send = (trap == 18U && (entry->type & type_mask(Right::Send))) ||
                 (trap == 19U && registers[2] == static_cast<unsigned>(Right::Send));
             if (!local_refs && state.mach_dead_name_notifications.contains({ *target, name }))
                 return false;
-            if (!local_refs && !dead_name) {
-                const auto object = entry->object;
+            const auto object = entry->object;
+            if (!local_refs && dropping_send) {
+                // SEND deallocation leaves the receive right and its wait
+                // queue intact. Only last-sender notifications and object
+                // lifetime callbacks need the serial path.
+                if (refs && state.mach_namespaces.right_reference_count(object, Right::Send) <= refs &&
+                    (state.mach_notifications.contains({ object, mach_notify_no_senders }) ||
+                        state.mach_fileports.contains(object) || state.mach_vouchers.contains(object) ||
+                        state.mach_memory_entries.contains(object) ||
+                        state.surface_transport_port_leases.contains(object) ||
+                        state.surface_transport_port_surfaces.contains(object) ||
+                        state.iokit_connections.contains(object) || state.iokit_iterators.contains(object) ||
+                        state.iokit_interest_notifications.contains(object)))
+                    return false;
+            } else if (trap == 18U && !local_refs) {
+                // An abandoned send-once token posts MACH_NOTIFY_SEND_ONCE.
+                // Only a simple queue post can run without a scheduler handoff.
+                if ((entry->type & type_mask(Right::SendOnce)) &&
+                    (state.preferred_mach_receive_waiter_locked(object) ||
+                        state.mach_send_waiters.contains(object) ||
+                        state.mach_send_possible_armed_destinations.contains(object)))
+                    return false;
+            } else if (!local_refs && !dead_name) {
                 const auto port = state.mach_port_objects.find(object);
                 const auto inflight = state.mach_inflight_send_rights.find(object);
-                const bool surviving_send = dropping_send && refs && port && !port->importance_receiver &&
-                    !state.mach_notifications.contains({ object, mach_notify_no_senders }) &&
-                    !state.notifications_by_target.contains(object) &&
-                    !state.mach_send_possible_armed_destinations.contains(object) &&
-                    state.mach_namespaces.right_reference_count(object, Right::Send) > refs;
-                if (!surviving_send && (!(entry->type & type_mask(Right::Receive)) ||
+                if (!(entry->type & type_mask(Right::Receive)) ||
                     (entry->type & type_mask(Right::SendOnce)) || !port || port->send_once_rights ||
                     port->kernel_owned || port->receive_owner != *target || port->importance_receiver ||
                     state.mach_receive_waiters.first(object) || state.mach_send_waiters.contains(object) ||
@@ -101,7 +120,7 @@ bool CompatibilityKernel::dispatch_mach_port_kernel_rpc_trap(
                     state.surface_transport_port_leases.contains(object) ||
                     state.mach_fileports.contains(object) || state.mach_vouchers.contains(object) ||
                     state.task_port_pids.contains(object) || state.mach_semaphores.contains(object) ||
-                    state.mach_timers.contains(object) || state.mach_memory_entries.contains(object)))
+                    state.mach_timers.contains(object) || state.mach_memory_entries.contains(object))
                     return false;
             }
         }

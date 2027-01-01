@@ -10,7 +10,10 @@
 
 #pragma once
 
+#include "mach/receive_queue_generation.hpp"
+#include <tsl/robin_map.h>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -75,6 +78,13 @@ struct NamedEntry {
 // KernelSharedState::mach_mutex.
 class MachNamespaceTable {
     struct Space;
+    struct ObjectHash {
+        std::size_t operator()(MachObject object) const noexcept
+        {
+            // Synthetic object IDs advance in steps of 0x100.
+            return object ^ (object >> 8U);
+        }
+    };
 
 public:
     MachNamespaceTable() = default;
@@ -115,6 +125,20 @@ public:
         {
             return space_ ? space_->entries.find(name) : nullptr;
         }
+        [[nodiscard]] bool owns_right(MachObject object, Right right) const
+        {
+            return space_ && (space_->rights_for(object) & type_mask(right)) != 0U;
+        }
+        // An unresolved knote cannot become ready until this space
+        // changes. Arm a one-shot wake in the same serialized operation
+        // as the failed lookup. The queue registry outlives all spaces.
+        [[nodiscard]] MachObject watch_missing_names(ReceiveQueueGeneration& queues) const
+        {
+            if (!space_ || !space_->task)
+                return 0;
+            space_->name_wake = &queues;
+            return space_->task;
+        }
         [[nodiscard]] std::optional<MachName> name_for(MachObject object) const;
 
     private:
@@ -122,6 +146,19 @@ public:
         const Space* space_ { nullptr };
     };
     [[nodiscard]] TaskLookup task_lookup(TaskId task) const noexcept;
+    // Avoid a second out-of-line lookup on the scheduler's dense PID path.
+    [[nodiscard]] TaskLookup ipc_task(TaskId task) const noexcept
+    {
+        TaskLookup result;
+        result.space_ = task < fast_spaces_.size() ? fast_spaces_[task] : find_space(task);
+        return result;
+    }
+    // Lock-free reader stamp for observers outside mach_mutex. Each
+    // mutation publishes a distinct value, even after task destruction.
+    [[nodiscard]] std::uint64_t published_generation(TaskId task) const noexcept
+    {
+        return references_.published[task % references_.published.size()].load(std::memory_order_acquire);
+    }
     [[nodiscard]] std::optional<NameEntry> lookup(
         TaskId task, MachName name) const;
     [[nodiscard]] std::optional<MachObject> resolve(
@@ -135,6 +172,40 @@ public:
         TaskId task, MachName name) const;
     [[nodiscard]] bool owns_right(
         TaskId task, MachObject object, Right right) const;
+    // Under mach_mutex, borrow the same reverse index used by port death.
+    // Filter the live union of aliases: an ordinary Send may survive the
+    // last SendOnce, and in-flight or kernel tokens have no space at all.
+    // The visitor must not mutate the namespace. Return false if truncated.
+    template<class Visitor>
+    bool visit_send_once_holders(MachObject object, std::size_t limit, Visitor&& visit) const
+    {
+        const auto found = send_or_send_once_spaces_.find(object);
+        if (found == send_or_send_once_spaces_.end())
+            return true;
+        // A sole sending space with no ordinary Send necessarily holds
+        // SendOnce. The live reverse index handles MOVE and copyout even
+        // when the port's total number of tokens has not changed.
+        if (limit && found->second.size() == 1 && !has_send_rights(object)) {
+            visit(*found->second.begin());
+            return true;
+        }
+        for (const auto task : found->second) {
+            if (!limit)
+                return false;
+            --limit;
+            if (ipc_task(task).owns_right(object, Right::SendOnce))
+                visit(task);
+        }
+        return true;
+    }
+    // Includes alias changes, MOVE/copyout and task destruction, even
+    // when the global port token count is unchanged. Zero means no names.
+    [[nodiscard]] std::uint64_t rights_revision(MachObject object) const noexcept
+    {
+        references_.commit();
+        const auto it = references_.totals.find(object);
+        return it == references_.totals.end() ? 0 : it->second.revision;
+    }
     [[nodiscard]] std::vector<NamedEntry> entries(TaskId task) const;
     [[nodiscard]] std::uint64_t generation(TaskId task) const
     {
@@ -149,6 +220,14 @@ public:
     }
     [[nodiscard]] std::size_t right_reference_count(
         MachObject object, Right right) const;
+    [[nodiscard]] std::size_t indexed_reference_count(MachObject object, Right right) const
+    {
+        return references_.count(object, right);
+    }
+    [[nodiscard]] std::size_t right_reference_count(MachObject object, Right right)
+    {
+        return indexed_reference_count(object, right);
+    }
     [[nodiscard]] std::optional<std::uint32_t> user_references(
         TaskId task, MachName name, Right right) const;
     bool rename(TaskId task, MachName old_name, MachName new_name);
@@ -179,11 +258,131 @@ private:
         MachTypeMask rights { };
     };
 
+    // Reverse lookups alternate between many objects during receive and
+    // dependency scans. Probe contiguous keys, but keep the alias lists
+    // stable across insertions, backward-shift erases and rehashes. Space
+    // borrows the last hit and indexed_names can return a singleton span.
+    class ObjectIndex {
+        using Entry = std::pair<const MachObject, ObjectNames>;
+        struct Node {
+            explicit Node(MachObject object)
+                : entry(std::make_unique<Entry>(object, ObjectNames {})) {}
+            std::unique_ptr<Entry> entry;
+        };
+        using Table = tsl::robin_map<MachObject, Node, ObjectHash>;
+        Table table_;
+
+        template<class Value>
+        struct Iterator {
+            Table::const_iterator position;
+            Value* operator->() const { return position->second.entry.get(); }
+            Value& operator*() const { return *position->second.entry; }
+            Iterator& operator++() { ++position; return *this; }
+            bool operator==(const Iterator&) const = default;
+        };
+
+    public:
+        Iterator<Entry> begin() { return { table_.begin() }; }
+        Iterator<Entry> end() { return { table_.end() }; }
+        Iterator<const Entry> end() const { return { table_.end() }; }
+        Iterator<Entry> find(MachObject object) { return { table_.find(object) }; }
+        Iterator<const Entry> find(MachObject object) const { return { table_.find(object) }; }
+        ObjectNames& at(MachObject object) { return table_.at(object).entry->second; }
+        std::pair<Iterator<Entry>, bool> try_emplace(MachObject object)
+        {
+            const auto [it, inserted] = table_.try_emplace(object, object);
+            return { { it }, inserted };
+        }
+        void erase(Iterator<Entry> it) { table_.erase(it.position); }
+    };
+
+    // All writers are serialized by mach_mutex and edit one NameEntry at
+    // a time. A mutable borrow ends at the next mutable access. Fold its
+    // delta before handing out another borrow, relocating storage, erasing
+    // a slot, or observing a count. Read-only lookups never touch this state.
+    // Track urefs separately from the alias union (which ignores uref edits).
+    struct ReferenceIndex {
+        struct Totals {
+            std::array<std::size_t, 5> refs {};
+            std::size_t names {};
+            std::uint64_t revision {};
+        };
+        tsl::robin_map<MachObject, Totals, ObjectHash> totals;
+        std::uint64_t sequence { 1 };
+        std::array<std::atomic_uint64_t, 256> published {};
+        std::uint64_t publish(TaskId task)
+        {
+            published[task % published.size()].store(++sequence, std::memory_order_release);
+            return sequence;
+        }
+        const NameEntry* edit {};
+        std::array<std::uint32_t, 5> before {};
+
+        void commit() noexcept
+        {
+            const auto* entry = std::exchange(edit, nullptr);
+            if (!entry || entry->user_references == before)
+                return;
+            auto& total = totals.at(entry->object);
+            total.revision = ++sequence;
+            auto& refs = total.refs;
+            for (std::size_t i = 0; i < refs.size(); ++i)
+                refs[i] += static_cast<std::size_t>(entry->user_references[i]) - before[i];
+        }
+        NameEntry* borrow(NameEntry* entry) noexcept
+        {
+            commit();
+            if (entry) {
+                before = entry->user_references;
+                edit = entry;
+            }
+            return entry;
+        }
+        void add(const NameEntry& entry)
+        {
+            commit();
+            auto& total = totals[entry.object];
+            total.revision = ++sequence;
+            ++total.names;
+            for (std::size_t i = 0; i < total.refs.size(); ++i)
+                total.refs[i] += entry.user_references[i];
+        }
+        void remove(const NameEntry& entry) noexcept
+        {
+            commit();
+            auto found = totals.find(entry.object);
+            auto& total = found.value();
+            total.revision = ++sequence;
+            if (!--total.names) {
+                totals.erase(found);
+                return;
+            }
+            for (std::size_t i = 0; i < total.refs.size(); ++i)
+                total.refs[i] -= entry.user_references[i];
+        }
+        std::size_t count(MachObject object, Right right)
+        {
+            commit();
+            const auto it = totals.find(object);
+            return it == totals.end() ? 0 : it->second.refs[static_cast<std::size_t>(right)];
+        }
+    };
+    mutable ReferenceIndex references_;
+
     // Compact open-addressed table keyed by valid MachName (neither null_name
     // nor dead_name). Multiplicative hashing avoids collisions from Darwin's
     // 0x100 name stride and eliminates per-entry heap node chasing.
     class EntryTable {
+        ReferenceIndex& references_;
     public:
+        explicit EntryTable(ReferenceIndex& references) : references_(references) {}
+        EntryTable(const EntryTable&) = delete;
+        ~EntryTable()
+        {
+            for (const auto& slot : slots_)
+                if (slot.name != null_name && slot.name != dead_name)
+                    references_.remove(slot.entry);
+        }
         struct Slot {
             MachName name { null_name };
             NameEntry entry;
@@ -206,11 +405,11 @@ private:
         }
         [[nodiscard]] NameEntry* find(MachName name) noexcept
         {
-            return const_cast<NameEntry*>(std::as_const(*this).find(name));
+            return references_.borrow(const_cast<NameEntry*>(std::as_const(*this).find(name)));
         }
         [[nodiscard]] NameEntry& at(MachName name)
         {
-            return const_cast<NameEntry&>(std::as_const(*this).at(name));
+            return *references_.borrow(const_cast<NameEntry*>(&std::as_const(*this).at(name)));
         }
         [[nodiscard]] const NameEntry& at(MachName name) const
         {
@@ -234,6 +433,7 @@ private:
                 static_cast<std::size_t>((name * 0x9e3779b1U) >> shift_);
             while (slots_[idx].name != null_name && slots_[idx].name != dead_name)
                 idx = (idx + 1U) & mask;
+            references_.add(entry);
             if (slots_[idx].name == null_name)
                 ++used_;
             slots_[idx] = { name, std::move(entry) };
@@ -245,6 +445,7 @@ private:
                 auto& hint = cache_for(name);
                 if (hint.name == name)
                     hint = {};
+                references_.remove(slot->entry);
                 slot->name = dead_name;
                 --size_;
             }
@@ -296,6 +497,7 @@ private:
             // Allocate before exchanging storage so a failed allocation
             // leaves all primary entries and reverse indexes intact.
             std::vector<Slot> old(new_capacity);
+            references_.commit();
             slots_.swap(old);
             ++table_generation_;
             shift_ = 32U - static_cast<unsigned>(std::countr_zero(new_capacity));
@@ -322,9 +524,19 @@ private:
     };
 
     struct Space {
+        ReferenceIndex& index;
+        explicit Space(ReferenceIndex& references) : index(references), entries(references) {}
+        mutable ReceiveQueueGeneration* name_wake {};
         TaskId task { };
         std::uint64_t generation { 1 };
-        void note_topology_change() { ++generation; }
+        void note_topology_change()
+        {
+            generation = index.publish(task);
+            // PID is just a bucket key. A collision with a real port can
+            // only trigger an additional probe. Never resolve it as a name.
+            if (auto* queues = std::exchange(name_wake, nullptr))
+                queues->note_enqueue(task);
+        }
         MachName next_name { first_dynamic_name };
         EntryTable entries;
         // Most ipc objects have one name in a task, but aliases are legal. Keep
@@ -332,11 +544,31 @@ private:
         // result as namespace enumeration without scanning the name table.
         // Union of alias rights, maintained at namespace mutations, avoids
         // re-reading every ipc_entry for blocked receive capability checks.
-        std::unordered_map<MachObject, ObjectNames> names_by_object;
+        ObjectIndex names_by_object;
         // Direct receives check ownership, then translate the same object.
         mutable MachObject last_object {};
         mutable const ObjectNames* last_names {};
         const ObjectNames* find_object(MachObject object) const;
+
+        // A dependency pass alternates between many receive and reply
+        // objects. Cache the alias union by value, including misses. The
+        // space generation changes on name and right changes, not uref
+        // increments. No entry pointer survives an erase or task teardown.
+        struct RightsHint {
+            std::uint64_t generation {};
+            MachObject object {};
+            MachTypeMask rights {};
+        };
+        mutable std::array<RightsHint, 16> rights_hints {};
+        [[nodiscard]] MachTypeMask rights_for(MachObject object) const
+        {
+            auto& hint = rights_hints[(object * 0x9e3779b1U) >> 28U];
+            if (hint.object != object || hint.generation != generation) {
+                const auto* indexed = find_object(object);
+                hint = { generation, object, indexed ? indexed->rights : 0U };
+            }
+            return hint.rights;
+        }
     };
 
     const NameEntry* find_entry(TaskId task, MachName name) const noexcept;
@@ -357,13 +589,36 @@ private:
     Space& ensure_space(TaskId task);
     const Space* find_space(TaskId task) const;
     void unindex_task(MachObject object, TaskId task);
-    std::unordered_map<TaskId, Space> spaces_;
+    // Only ensure_space creates a Space. Keep addresses stable and bind
+    // every new name table to this namespace's aggregate, including PID reuse.
+    struct Spaces : std::unordered_map<TaskId, Space> {
+        ReferenceIndex& references;
+        Space& operator[](TaskId task) { return try_emplace(task, references).first->second; }
+        void erase(iterator task)
+        {
+            task->second.note_topology_change();
+            std::unordered_map<TaskId, Space>::erase(task);
+        }
+    } spaces_ { {}, references_ };
     std::vector<Space*> fast_spaces_;
     std::unordered_map<MachObject, Ids> object_tasks_;
     void remove_sender(TaskId task, MachObject object);
     std::unordered_map<MachObject, std::unordered_set<TaskId>> send_or_send_once_spaces_;
     // Count spaces with at least one send alias, independent of urefs.
-    std::unordered_map<MachObject, std::size_t> send_spaces_;
+    tsl::robin_map<MachObject, std::size_t, ObjectHash> send_spaces_;
+};
+
+// The base const enumeration remains available to namespace diagnostics.
+// Kernel readers, including const lane preflights, use the live aggregate.
+struct IndexedMachNamespaceTable final : MachNamespaceTable {
+    [[nodiscard]] std::size_t right_reference_count(MachObject object, Right right) const
+    {
+        return indexed_reference_count(object, right);
+    }
+    [[nodiscard]] bool owns_right(TaskId task, MachObject object, Right right) const
+    {
+        return ipc_task(task).owns_right(object, right);
+    }
 };
 
 } // namespace ilemu::xnu::ipc

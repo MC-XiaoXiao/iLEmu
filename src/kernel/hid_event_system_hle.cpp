@@ -273,6 +273,7 @@ HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry,
 void HidEventSystemHle::set_shared_state(
     std::shared_ptr<KernelSharedState> state)
 {
+    ambient_schedule_.reset();
     state_ = std::move(state);
 }
 
@@ -367,18 +368,23 @@ bool HidEventSystemHle::is_event_consumer(
     return state_ && state_->hid_event_queue.is_receiver(process, processor);
 }
 
-std::optional<std::uint64_t> HidEventSystemHle::next_sample_deadline() const
+std::optional<std::uint64_t> HidEventSystemHle::sensor_deadline() const
 {
-    if (consumer_process_ == 0U ||
-        delivering_processors_.contains(consumer_processor_))
-        return std::nullopt;
-    auto deadline = accelerometer_.next_deadline();
-    if (state_) {
-        const auto ambient = state_->ambient_light_input.next_deadline();
-        if (ambient && (!deadline || *ambient < *deadline))
-            deadline = ambient;
+    const auto motion = accelerometer_.next_deadline();
+    if (!state_)
+        return motion;
+    // Sample epochs before taking the sensor lock. Configuration publishes
+    // schedule_generation, while a successful sample publishes a kernel
+    // event. An unarmed sensor cannot sample until the schedule changes.
+    const auto schedule = state_->ambient_light_input.schedule_generation();
+    if (ambient_schedule_ != schedule || (ambient_deadline_ &&
+            ambient_events_ != state_->kernel_event_generation_snapshot())) {
+        ambient_events_ = state_->kernel_event_generation_snapshot();
+        ambient_deadline_ = state_->ambient_light_input.next_deadline();
+        ambient_schedule_ = schedule;
     }
-    return deadline;
+    return ambient_deadline_ && (!motion || *ambient_deadline_ < *motion)
+        ? ambient_deadline_ : motion;
 }
 
 bool HidEventSystemHle::has_pending_or_consumer(std::uint32_t process, std::size_t processor) const
@@ -454,8 +460,6 @@ bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
         if (!deadline || *deadline > state_->clock.now())
             return false;
     }
-    if (!is_event_consumer(process, processor))
-        return false;
     const auto sender_for = [this](const HidEventQueue::Event& event) {
         std::lock_guard lock { state_->mach_mutex };
         if (std::holds_alternative<HidEventQueue::AmbientLight>(event.input))
@@ -537,9 +541,10 @@ bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
                 orientation = state_->system_interface_orientation.value_or(
                     DisplayOrientation::Portrait);
             }
+            // Poll at full rate, but send each hardware timestamp to the
+            // guest only once. Virtual gravity keeps its periodic cadence.
             event = accelerometer_.sample(now, state_->sensors.get(), orientation,
-                registry_.routine_policy() ==
-                    UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration);
+                /*fresh_only=*/true);
         }
         // An available sensor can lack a fresh reading. Its next deadline
         // still advances and the scheduler must retire the old wakeup.

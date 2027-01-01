@@ -1256,8 +1256,11 @@ void CompatibilityKernel::dispatch_mach_message(
                         auto ticket = shared_state_->mach_send_waiters.wait(std::move(queued),
                             process_.pid, static_cast<std::uint32_t>(cpu.processor_id()),
                             remote_object, deadline);
-                        pending_mach_sends_.emplace(cpu.processor_id(), PendingMachSend {
-                            std::move(ticket), arguments, receive_address, caller_header_size });
+                        const auto pending = pending_mach_sends_.emplace(cpu.processor_id(), PendingMachSend {
+                            std::move(ticket), arguments, receive_address, caller_header_size }).first;
+                        shared_state_->queued_mach_dependencies.track_send_wait(
+                            pending->second.ticket, shared_state_->clock);
+                        mach_dependencies_pending_.store(true, std::memory_order_release);
                         process_.waiting_for_events = true;
                         cpu.halt(Dynarmic::HaltReason::UserDefined5);
                         return;

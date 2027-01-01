@@ -601,7 +601,8 @@ public:
     void record_vsync_due(std::uint32_t process_id, std::uint32_t framebuffer,
         std::uint64_t sequence);
     void record_vsync_receiver(std::uint32_t process_id,
-        std::uint32_t processor_id, std::uint64_t sequence = 0);
+        std::uint32_t processor_id, std::uint64_t sequence = 0,
+        std::uint32_t framebuffer_id = 0);
     void record_vsync_callback(std::uint32_t process_id,
         std::uint32_t framebuffer, std::uint64_t sequence,
         std::uint32_t processor_id = 0);

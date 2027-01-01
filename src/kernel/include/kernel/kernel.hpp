@@ -15,9 +15,11 @@
 #include <boost/container/flat_map.hpp>
 #include <boost/container/flat_set.hpp>
 #include <boost/container/small_vector.hpp>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <bitset>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -34,6 +36,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -92,6 +95,17 @@ class MachOImage;
 struct InstalledApplication;
 struct KeventValue;
 class WorkqueueQosProbe;
+
+// Diagnostic sampling runs under the same task lock as the observed
+// polls. Per-task counters avoid dynamic TLS lookups on Android lanes.
+struct EventPollSampleBatch {
+    std::uint64_t random { 1 }, samples {}, scans {}, redrives {};
+    std::array<std::uint64_t, 6> nanoseconds {};
+};
+struct KeventProbeSampleBatch {
+    std::uint64_t random { 1 }, samples {}, mach_batches {};
+    std::array<std::uint64_t, 9> calls {}, misses {}, nanoseconds {};
+};
 
 class CompatibilityKernel {
 public:
@@ -224,7 +238,8 @@ public:
     void prepare_thread_entry(const Cpu&, execution::KernelEntry&);
     void charge_thread_entry(execution::KernelEntry&);
     [[nodiscard]] bool try_thread_dispatch(Cpu&, std::uint32_t immediate,
-        std::optional<XnuThreadQosPolicy> requested_qos = {}, bool allow_vm_mutations = true);
+        std::optional<XnuThreadQosPolicy> requested_qos = {}, bool allow_vm_mutations = true,
+        const std::atomic_bool* policy_changed = nullptr);
     [[nodiscard]] bool try_parallel_jit_svc(Cpu&, std::uint32_t immediate,
         std::optional<XnuThreadQosPolicy> requested_qos = {});
     // The host scheduler calls this only after committing a guest thread to
@@ -529,9 +544,7 @@ public:
     }
     [[nodiscard]] bool system_ui_process() const noexcept
     {
-        return process_image_.ends_with("/SpringBoard") ||
-               process_image_.ends_with("/backboardd") ||
-               process_image_ == "/AppleInternal/Applications/SwitchBoard.app/SwitchBoard";
+        return system_ui_process_;
     }
     [[nodiscard]] std::optional<std::uint32_t> launching_application_process_id() const
     {
@@ -655,13 +668,17 @@ public:
     [[nodiscard]] std::vector<std::uint32_t> queued_mach_dependency_providers();
     void queued_mach_dependency_providers(std::vector<std::uint32_t>& providers);
     void collect_foreground_ipc_boosts(std::chrono::steady_clock::time_point now,
-        std::vector<std::uint32_t>& out) const
-    {
-        shared_state_->collect_foreground_ipc_boosts(now, out);
-    }
+        std::vector<std::uint32_t>& out) const;
     // Scheduler-facing event dispatch. A guest thread can block in only one
     // syscall at a time, so this avoids probing every unrelated pending table.
     [[nodiscard]] bool has_pending_event(std::size_t processor) const;
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
+    deferrable_process_image_deadline(std::size_t processor,
+        std::chrono::steady_clock::time_point now,
+        std::chrono::milliseconds max_defer = std::chrono::milliseconds { 1200 }) const;
+    // Account for a retained image in scan order without completing its syscall.
+    [[nodiscard]] bool defer_process_image_delivery(std::size_t processor,
+        std::chrono::steady_clock::time_point deadline);
     [[nodiscard]] EventDelivery deliver_pending_event_outcome(Cpu& cpu);
     [[nodiscard]] bool deliver_pending_event(Cpu& cpu)
     {
@@ -892,6 +909,7 @@ private:
         bool thread_only = false, std::optional<XnuThreadQosPolicy> requested_qos = {});
     void dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number);
     void apply_psynch_mutex_qos(DarwinPsynchRuntime::MutexQosUpdates updates);
+    void publish_lane_qos_locked();
     bool try_ulock_wait_mismatch(Cpu& cpu);
     void dispatch_bsd_ulock(Cpu& cpu, std::uint32_t number);
     bool register_bsd_pthread(Cpu& cpu);
@@ -904,7 +922,11 @@ private:
     [[nodiscard]] DarwinPthreadRuntime::ActiveWorkers workqueue_active_workers(
         std::optional<std::uint32_t> returning_processor = std::nullopt) const;
     void dispatch_bsd_filesystem_metadata(Cpu& cpu, std::uint32_t number);
-    [[nodiscard]] bool request_workqueue_kevents(Cpu* requesting_cpu);
+    struct PollClockSample {
+        std::optional<std::uint64_t> guest;
+        std::chrono::steady_clock::time_point host { std::chrono::steady_clock::time_point::max() };
+    };
+    [[nodiscard]] bool request_workqueue_kevents(Cpu* requesting_cpu, PollClockSample* clock = nullptr);
     [[nodiscard]] bool prepare_workqueue_kevent_upcall(
         std::array<std::uint32_t, 16>& state,
         const DarwinWorkqueueWorker& worker,
@@ -971,8 +993,9 @@ private:
     void dispatch_bsd_filesystem(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_lseek(Cpu& cpu);
     void dispatch_bsd_readlink(Cpu& cpu, const std::string& path);
-    bool dispatch_on_lane(Cpu&, std::uint32_t immediate,
-        std::optional<XnuThreadQosPolicy> requested_qos, bool allow_vm_mutations);
+    bool dispatch_on_lane(Cpu&, std::uint32_t number,
+        std::optional<XnuThreadQosPolicy> requested_qos, bool allow_vm_mutations,
+        const std::atomic_bool* policy_changed);
     bool try_lane_filesystem(Cpu& cpu, std::uint32_t number);
     bool try_lane_file_read(Cpu& cpu, std::uint32_t fd, bool positioned);
     void dispatch_bsd_getdirentries(Cpu& cpu, bool extended_entries);
@@ -1002,9 +1025,13 @@ private:
     [[nodiscard]] bool dispatch_bsd_filesystem_timestamps(
         Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_descriptor_memory(Cpu& cpu, std::uint32_t number, bool thread_only = false);
+    bool dispatch_file_signature_coverage(Cpu& cpu, bool cache_only);
     void dispatch_bsd_fstat(Cpu& cpu, std::uint32_t number,
         bool filesystem_locked = false);
-    bool try_lane_mach_send(Cpu& cpu, std::uint32_t trap, bool allow_vm_mutations);
+    [[nodiscard]] bool lane_mach_receive_safe_locked(const PendingMachReceive& receive,
+        std::uint32_t member, const KernelSharedState::MachMessage& message,
+        bool allow_ool_mapping = false) const;
+    bool try_lane_mach_send(Cpu& cpu, std::uint32_t trap, bool allow_vm_mutations, bool concurrent_io);
     bool try_synchronous_mach_rpc(Cpu& cpu, std::uint32_t trap, bool allow_vm_mutations,
         std::span<const std::byte> bytes);
     bool try_anonymous_vm_map_locked(Cpu& cpu, std::span<const std::byte> bytes);
@@ -1029,7 +1056,11 @@ private:
     void dispatch_bsd_socket(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number,
         std::optional<std::uint32_t> lane_flags = {}, std::span<const KeventValue> changes = {});
+    [[nodiscard]] bool workqueue_worker_transition_quiet_locked() const;
+    [[nodiscard]] bool lane_workqueue_quiet_locked(std::span<const KeventValue> changes) const;
     bool try_lane_kevent(Cpu& cpu, std::uint32_t number);
+    static bool indexed_kevent_change_safe(const KeventValue& change);
+    void clear_workqueue_servicer_locked(std::size_t processor);
     void dispatch_bsd_guarded_file(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_network_policy(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_nexus(Cpu& cpu, std::uint32_t number);
@@ -1234,7 +1265,8 @@ private:
     [[nodiscard]] std::optional<MachReceiveResult> receive_mach_message_locked(
         PendingMachReceive& receive, bool queued_receiver,
         bool waking_blocked_receiver,
-        std::list<KernelSharedState::MachMessage>* direct_queue = nullptr);
+        std::list<KernelSharedState::MachMessage>* selected_queue = nullptr,
+        std::uint32_t selected_member = 0);
     [[nodiscard]] std::optional<MachReceiveResult> receive_kevent_mach_message(
         const KeventRegistration& registration, std::size_t processor,
         bool waking_blocked_receiver, std::uint32_t data_address = 0U,
@@ -1277,10 +1309,17 @@ private:
         ProcessImageCommit commit);
     bool deliver_pending_process_image(Cpu& cpu);
     struct MachPollDependency {
-        std::uint32_t object;
+        // Observations use only the bucket watermark, never object identity.
+        MachPollDependency(std::uint32_t object, std::uint64_t observed)
+            : bucket { xnu::ipc::ReceiveQueueGeneration::bucket(object) }, generation { observed } { }
+        explicit MachPollDependency(const PendingMachReceive& receive)
+            : bucket { receive.queue_bucket }, generation { receive.observed_queue_generation } { }
+        std::size_t bucket;
         std::uint64_t generation;
     };
     using MachPollDependencies = boost::container::small_vector<MachPollDependency, 4>;
+    [[nodiscard]] bool mach_poll_snapshot_valid_locked() const;
+    [[nodiscard]] bool mach_poll_sources_current_locked() const;
     [[nodiscard]] bool mach_poll_clean_locked() const;
     [[nodiscard]] bool subscribe_workqueue_sources_locked();
     using KqueueTable = std::map<std::uint32_t, std::vector<KeventRegistration>>;
@@ -1291,7 +1330,8 @@ private:
     }
     [[nodiscard]] bool graphics_poll_pending_locked() const;
     [[nodiscard]] bool pending_mach_poll_snapshot_current_locked(
-        std::uint64_t io_generation) const;
+        std::uint64_t io_generation, bool indexed) const;
+    [[nodiscard]] std::optional<std::uint64_t> local_timer_deadline_locked() const;
     [[nodiscard]] std::optional<std::uint64_t> pending_hid_sample_deadline() const;
     [[nodiscard]] bool pending_hid_poll_required_locked(
         std::uint64_t delivery_generation) const;
@@ -1305,7 +1345,7 @@ private:
     [[nodiscard]] std::uint8_t descriptor_interest_locked(std::uint32_t fd,
         IoObjectGeneration::Mask& objects) const;
     [[nodiscard]] std::uint8_t wait_interest_locked(std::size_t processor,
-        IoObjectGeneration::Mask& objects) const;
+        IoObjectGeneration::Mask& objects, bool& host_probe_possible) const;
     struct IoSample {
         std::uint64_t local, io, vnode, process, fsevents, objects;
         [[nodiscard]] std::uint64_t scoped(std::uint8_t interest) const;
@@ -1377,12 +1417,15 @@ private:
     {
         return socket_watch_generation() + knote_layout_generation_;
     }
-    void note_descriptor_topology_changed() noexcept;
+    void note_descriptor_topology_changed(bool namespace_only = false) noexcept;
     [[nodiscard]] std::size_t defunct_socket_count() const noexcept;
     struct DescriptorInterest {
         std::uint64_t generation {};
         std::uint32_t fd {};
         std::uint8_t sources {};
+        bool workqueue_descriptors {};
+        bool workqueue_indirect {};
+        bool host_probe_possible {};
         IoObjectGeneration::Mask objects;
     };
     [[nodiscard]] const DescriptorInterest& descriptor_sources_locked(std::uint32_t fd) const;
@@ -1429,10 +1472,15 @@ private:
     void refresh_pending_event_processor_locked(std::size_t processor,
         const BsdSyscallContext* entry = nullptr, bool retiring_candidate = false);
     void note_timer_deadline_transition(bool poll = true) noexcept;
-    void note_queue_deadline_transition(bool poll = true) noexcept
+    void note_wait_deadline_transition(bool poll) noexcept
     {
         ++queue_deadline_generation_;
         note_timer_deadline_transition(poll);
+    }
+    void note_queue_deadline_transition(bool poll = true) noexcept
+    {
+        ++kqueue_deadline_topology_generation_;
+        note_wait_deadline_transition(poll);
     }
     void note_local_device_timer_transition() noexcept;
     [[nodiscard]] bool socket_defunct(std::uint32_t fd) const;
@@ -1507,6 +1555,46 @@ private:
         std::size_t pair {}, options {};
     };
     mutable std::array<SocketLookup, 16> socket_lookups_ {};
+    static auto find_socket_entry(const auto& table, std::uint32_t fd, std::size_t& offset)
+    {
+        if (table.size() <= 1)
+            return !table.empty() && table.begin()->first == fd ? table.begin() : table.end();
+        // Retain the lower bound even on misses. Pipes have pair state but
+        // no socket options, and other backends have no pair entry. Validate
+        // both sides of a cached gap in case fd reuse shifted the flat map.
+        if (offset < table.size()) {
+            const auto cached = table.nth(offset);
+            if (cached->first == fd)
+                return cached;
+            if (cached->first > fd && (!offset || (cached - 1)->first < fd))
+                return table.end();
+        } else if (table.rbegin()->first < fd)
+            return table.end();
+        const auto entry = table.lower_bound(fd);
+        offset = table.index_of(entry);
+        return entry != table.end() && entry->first == fd ? entry : table.end();
+    }
+
+    [[nodiscard]] bool inactive_pair_read_locked(std::uint32_t fd) const
+    {
+        // The observation belongs to the open endpoint, so it survives
+        // knote churn without assuming that a reused fd is the same pipe.
+        // Listener backlogs and defunct sockets have independent producers.
+        const auto& pairs = socket_pair_endpoints_;
+        const auto offset = socket_lookups_[fd % socket_lookups_.size()].pair;
+        if (offset >= pairs.size())
+            return false;
+        const auto entry = pairs.nth(offset);
+        if (entry->first != fd)
+            return false;
+        const auto& endpoint = entry->second;
+        const auto& observed = endpoint.observed_read;
+        return !observed.readable && observed.pair_generation &&
+            observed.pair_generation == endpoint.description->lifetime->readiness_generation.load(
+                std::memory_order_acquire) &&
+            (unix_listener_states_.empty() || !unix_listener_states_.contains(fd)) &&
+            (socket_options_.empty() || !socket_defunct(fd));
+    }
     [[nodiscard]] bool descriptor_readable(std::uint32_t fd,
         std::uint64_t* read_generation = nullptr) const;
     [[nodiscard]] const SocketPairEndpoint::ReadObservation& observe_pair_read(
@@ -1545,8 +1633,25 @@ private:
     };
     [[nodiscard]] MachKeventSnapshot mach_kevent_snapshot_locked() const
     {
-        return { shared_state_->mach_namespaces.task_lookup(process_.pid),
+        return { shared_state_->mach_namespaces.ipc_task(process_.pid),
             shared_state_->mach_queue_generation.topology_snapshot() };
+    }
+    // Called under mach_mutex after a failed probe. No queue can satisfy
+    // an absent name. Use the task's one-shot namespace wake until it binds.
+    [[nodiscard]] bool observe_missing_mach_name_locked(const KeventRegistration& note,
+        const MachKeventSnapshot& snapshot) const
+    {
+        if (note.resolved_mach_object || note.resolved_mach_pid != process_.pid ||
+            note.resolved_mach_space_generation != snapshot.names.generation())
+            return false;
+        auto& queues = shared_state_->mach_queue_generation;
+        const auto key = snapshot.names.watch_missing_names(queues);
+        if (!key)
+            return false;
+        note.empty_mach_queue_object = key;
+        note.empty_mach_queue_pid = process_.pid;
+        note.empty_mach_queue_generation = queues.snapshot_with_topology(key, snapshot.topology);
+        return true;
     }
     [[nodiscard]] std::optional<xnu::ipc::NameEntry> resolve_mach_kevent_locked(
         const KeventRegistration& registration, const MachKeventSnapshot& snapshot) const;
@@ -1566,6 +1671,16 @@ private:
     [[nodiscard]] std::optional<KeventSourceState> kevent_source_state(
         const KeventRegistration& registration,
         std::optional<std::uint64_t> guest_now = std::nullopt) const;
+    [[nodiscard]] KeventSourceState process_kevent_source_locked(
+        const KeventRegistration& registration, std::uint64_t proc_gen) const;
+    [[nodiscard]] bool inactive_vnode_locked(const KeventRegistration& note) const
+    {
+        // FSEvents has a separate write generation. Only an ordinary
+        // vnode watch can reuse the revision sampled before pending().
+        return fsevent_descriptors_.empty() && note.vnode_watch &&
+            note.inactive_source_io_generation && *note.inactive_source_io_generation &&
+            note.vnode_watch->revision() == *note.inactive_source_io_generation;
+    }
     struct WorkqueueKeventQos {
         std::uint32_t bucket;
         std::optional<std::int32_t> override_priority;
@@ -1574,27 +1689,55 @@ private:
         const KeventRegistration& registration,
         MachMessageQos message_qos) const;
     using WorkqueueProcessors = boost::container::flat_set<std::uint32_t>;
+    // The ABI reserves the low byte for relative priority. Use bit 0
+    // for unspecified QoS and leave composite class masks unencoded.
+    static constexpr std::uint32_t workqueue_bucket_bit(std::uint32_t bucket)
+    {
+        return !bucket ? 1U : std::has_single_bit(bucket) ? bucket : 0U;
+    }
+    void assign_workqueue_processor(std::uint32_t bucket, std::uint32_t processor);
+    bool release_workqueue_processor(std::uint32_t processor);
+    [[nodiscard]] bool workqueue_bucket_blocked(std::uint32_t bucket) const
+    {
+        if (const auto bit = workqueue_bucket_bit(bucket))
+            return (workqueue_blocked_mask_ & bit) != 0;
+        return std::ranges::find(workqueue_blocked_buckets_, bucket) != workqueue_blocked_buckets_.end();
+    }
+    // A request, its zero-capacity probe and its deadline rearm must
+    // agree on which assigned workers occupied a concurrency slot.
+    struct WorkqueueActivity {
+        std::uint32_t sampled {}, active {};
+        boost::container::small_vector<std::pair<std::uint32_t, bool>, 2> composite;
+    };
     [[nodiscard]] const WorkqueueProcessors* workqueue_processors(std::uint32_t bucket) const;
     [[nodiscard]] bool workqueue_kevent_bucket_active(
-        std::uint32_t bucket, const WorkqueueProcessors* processors) const;
-    [[nodiscard]] bool workqueue_kevent_bucket_active(std::uint32_t bucket) const
+        std::uint32_t bucket, const WorkqueueProcessors* processors, WorkqueueActivity& activity) const;
+    [[nodiscard]] bool workqueue_kevent_bucket_active(std::uint32_t bucket, WorkqueueActivity& activity) const
     {
-        return workqueue_kevent_bucket_active(bucket, workqueue_processors(bucket));
+        return workqueue_kevent_bucket_active(bucket, workqueue_processors(bucket), activity);
     }
     [[nodiscard]] std::optional<std::uint64_t>
-    workqueue_kevent_deadline() const;
+    workqueue_kevent_deadline(WorkqueueActivity* activity = nullptr) const
+    {
+        if (workqueue_timer_snapshot_ &&
+            workqueue_timer_snapshot_->generation == workqueue_observation_generation_)
+            return workqueue_timer_snapshot_->deadline;
+        return refresh_workqueue_deadline_locked(activity);
+    }
+    [[nodiscard]] std::optional<std::uint64_t> refresh_workqueue_deadline_locked(WorkqueueActivity* activity) const;
     [[nodiscard]] bool workqueue_kevent_poll_required(
         std::span<const KeventRegistration> registrations,
         std::optional<std::uint64_t>& sampled_guest_time,
         std::uint64_t io_generation, bool io_changed,
         const IoSample* probe_start = nullptr,
-        std::optional<std::uint64_t> mach_start = {}) const;
+        std::optional<std::uint64_t> mach_start = {}, WorkqueueActivity* activity = nullptr) const;
     template<bool Sampled>
     [[nodiscard]] bool probe_workqueue_kevents_locked(
         std::span<const KeventRegistration> registrations,
         std::optional<std::uint64_t>& sampled_guest_time,
         std::uint64_t io_generation, bool io_changed,
-        const IoSample* probe_start, std::optional<std::uint64_t> mach_start) const;
+        const IoSample* probe_start, std::optional<std::uint64_t> mach_start,
+        WorkqueueActivity& activity) const;
     void note_workqueue_kevent_transition();
     [[nodiscard]] bool mach_kevent_observation_current(
         const KeventRegistration& registration) const noexcept
@@ -1609,16 +1752,18 @@ private:
         const KeventRegistration& registration,
         std::uint64_t mach_topology) const noexcept
     {
+        const auto& queues = shared_state_->mach_queue_generation;
         return registration.empty_mach_queue_pid == process_.pid &&
             registration.empty_mach_queue_object != 0U &&
-            registration.empty_mach_queue_generation ==
-                shared_state_->mach_queue_generation.snapshot_with_topology(
-                    registration.empty_mach_queue_object, mach_topology);
+            queues.bucket_current(queues.bucket(registration.empty_mach_queue_object),
+                mach_topology, registration.empty_mach_queue_generation);
     }
-    // Descriptor changes invalidate indices. Expiry, EV_CLEAR and worker
-    // eligibility are live properties of the indexed registrations.
+    // Ordinary fd churn invalidates wait results, but cannot add a timer
+    // or a readable kqueue. Detach and automatic delivery can shrink the
+    // registration vector without an explicit changelist.
     struct QueueDeadlineIndex {
         std::uint64_t generation {};
+        std::size_t registration_count {};
         std::uint32_t fd {};
         boost::container::small_vector<std::size_t, 2> indices;
     };
@@ -1728,14 +1873,22 @@ private:
     std::filesystem::path guest_working_directory_ { "/" };
     std::map<std::size_t, std::filesystem::path> thread_working_directories_;
     std::string process_image_ { "/sbin/launchd" };
+    bool system_ui_process_ { false };
     ProcessContext process_;
     void reset_pthread_runtime();
     DarwinPthreadRuntime pthread_runtime_;
+    // Private mutex handoffs update the resource table under mutex_. Only
+    // the scheduler owner publishes the resulting effective priorities.
+    std::set<std::uint32_t> pending_lane_qos_;
     bool workqueue_kevent_queued_ { };
     bool workqueue_kevent_deferred_redrive_ { false };
     // A slot transition can expose knotes without a new source generation.
     bool workqueue_kevent_redrive_ { };
+    // A native dispatch request reserved an idle-worker service pass.
+    // Only the poll owner may rewrite another CPU's frame and wake it.
+    bool workqueue_reuse_pending_ {};
     boost::container::flat_map<std::uint32_t, WorkqueueProcessors> workqueue_kevent_processors_;
+    std::uint32_t workqueue_assigned_mask_ {};
     // Knote changes key the timer view; workqueue slot changes invalidate it.
     std::uint64_t workqueue_observation_generation_ { };
     mutable std::optional<TimerDeadlineSnapshot> workqueue_timer_snapshot_;
@@ -1744,8 +1897,20 @@ private:
         xnu::ipc::ReceiveQueueGeneration::DependencyMask dependencies;
         bool nested_mach { };
         bool busy_mach { };
+        // Only a completed request has applied donations and observed
+        // eligibility. A source-only probe cannot certify either.
+        bool request_checked {};
+        bool has_deadlines {};
+        bool has_drains {};
+        std::uint64_t queued_qos_generation {};
         bool reusable { true };
         bool mach_only { true };
+        bool watches_descriptors {};
+        bool direct_descriptors {};
+        bool indirect_descriptors {};
+        bool host_probe_possible {};
+        // Valid only with the blocked set from the same negative request.
+        std::optional<std::uint64_t> descriptors_checked_at;
         std::uint64_t local_generation { };
         std::uint8_t interest { };
         std::uint64_t scoped_generation { };
@@ -1763,25 +1928,110 @@ private:
                 registration_count == entries.size();
         }
     };
+    [[nodiscard]] bool workqueue_redrive_reusable_locked(const WorkqueueMachPollCache& cache,
+        bool recheck_blocked = false) const
+    {
+        // Only the request path can recheck suppressed buckets with the
+        // scheduler. Never skip outstanding donations. FSEvents can accumulate
+        // records before its delayed notification epoch is published.
+        return cache.request_checked && !cache.busy_mach && !cache.has_drains &&
+            (recheck_blocked || workqueue_blocked_buckets_.empty()) && workqueue_boosted_processors_.empty() &&
+            !(cache.interest & EventPollGate::Fsevents) && !cache.indirect_descriptors &&
+            (!cache.direct_descriptors || cache.descriptors_checked_at == local_io_event_generation_);
+    }
+    [[nodiscard]] bool workqueue_mach_dirty_locked(const WorkqueueMachPollCache& cache) const
+    {
+        // No Mach knotes or nested receive dependencies means no rights or
+        // topology changes can affect this index. An empty indexed queue
+        // need not bind a reverse subscription just to test its generation.
+        return (!cache.dependencies.none() || !poll_gate_.attached()) &&
+            shared_state_->mach_queue_generation.dirty_since(workqueue_mach_subscription_, cache.generation);
+    }
+    [[nodiscard]] static bool needs_boost_probe(const auto& note)
+    {
+        using namespace darwin::kqueue;
+        const auto bucket = workqueue_qos_bucket(note.qos);
+        return note.filter == filter_mach_port && bucket && bucket != event_manager_qos_flag &&
+            (note.filter_flags & darwin::mach_message::option_receive);
+    }
+    [[nodiscard]] bool queued_workqueue_needs_no_boost_locked() const
+    {
+        return workqueue_kevent_queued_ && (workqueue_kevent_processors_.empty() ||
+            shared_state_->pthread_contract.priority_encoding == PthreadPriorityEncoding::QueueIndex);
+    }
+    [[nodiscard]] bool workqueue_io_current_locked(
+        const WorkqueueMachPollCache& cache, const IoSample& before) const
+    {
+        return cache.scoped_generation == before.scoped(cache.interest) - before.local &&
+            (cache.io_objects.none() || before.objects == cache.object_generation ||
+                shared_state_->io_object_generation->latest(cache.io_objects) <= cache.object_generation);
+    }
+    [[nodiscard]] bool workqueue_sources_current_locked(const WorkqueueMachPollCache& cache) const
+    {
+        if ((cache.interest & EventPollGate::SharedIo) && cache.scoped_generation !=
+                scoped_io_generation_locked(cache.interest) - local_io_event_generation_)
+            return false;
+        return cache.io_objects.none() ||
+            shared_state_->io_object_generation->snapshot() == cache.object_generation ||
+            shared_state_->io_object_generation->latest(cache.io_objects) <= cache.object_generation;
+    }
     // Indices are valid only with the corresponding negative observation.
     // Keep their storage across invalidations, including zero-capacity probes.
     struct WorkqueueMachIndex {
         std::size_t index;
         std::uint32_t object;
+        std::uint16_t bucket;
+        std::uint16_t next {}; // One-based collision chain, zero terminates.
     };
     mutable boost::container::small_vector<WorkqueueMachIndex, 8> workqueue_mach_indices_;
+    mutable std::vector<std::uint16_t> workqueue_mach_bucket_heads_;
+    void index_workqueue_mach_buckets_locked() const;
+    struct WorkqueueMachChanges {
+        std::array<std::uint16_t, 16> positions;
+        std::size_t count {};
+    };
+    [[nodiscard]] bool workqueue_mach_changes_locked(
+        std::uint64_t observed, std::uint64_t sampled, WorkqueueMachChanges& changes) const;
     mutable boost::container::small_vector<std::size_t, 8> workqueue_other_indices_;
     // When every Mach bucket is unchanged, retain bucket order without
     // walking each empty port during a descriptor or timer redrive.
     mutable boost::container::small_vector<std::size_t, 8> workqueue_qos_indices_;
+    // A Mach wake still needs the original bucket ranks and clear/delete
+    // edges. Live bound ports already participate in the Mach index.
+    mutable boost::container::small_vector<std::size_t, 8> workqueue_mach_qos_indices_;
+    mutable boost::container::small_vector<std::size_t, 4> workqueue_servicer_indices_;
+    boost::container::small_vector<std::uint32_t, 4> workqueue_blocked_buckets_;
+    std::uint32_t workqueue_blocked_mask_ {};
+    boost::container::small_vector<std::uint32_t, 4> workqueue_boosted_processors_;
     mutable std::optional<WorkqueueMachPollCache> workqueue_mach_poll_cache_;
-    // These three tables define the fd namespace (see allocate_file_descriptor).
+    EventPollSampleBatch event_poll_samples_;
+    mutable KeventProbeSampleBatch kevent_probe_samples_;
     // BSD adapters, completion paths and SCM_RIGHTS install entries directly.
     // Expose only their audited mutation operations. Subscript is assignment
     // only, including dup2 replacement. Fork retains the destination owner.
     template<class Table>
     class DescriptorTable : private Table {
         CompatibilityKernel& owner_;
+        // Readiness frequently rules out both a file and a nested queue.
+        // Only cache membership: look up live values on every positive hit.
+        std::bitset<256> occupied_;
+        static constexpr bool queues = std::is_same_v<Table, KqueueTable>;
+        void changed()
+        {
+            if constexpr (queues)
+                ++owner_.kqueue_deadline_topology_generation_;
+            else
+                owner_.note_descriptor_topology_changed(true);
+        }
+        void installed(typename Table::iterator entry)
+        {
+            if (entry->first < occupied_.size())
+                occupied_.set(entry->first);
+            if constexpr (queues)
+                if (entry->first == darwin::kqueue::workqueue_descriptor)
+                    owner_.workqueue_entry_ = entry;
+            changed();
+        }
     public:
         explicit DescriptorTable(CompatibilityKernel& owner) : owner_(owner) {}
         DescriptorTable(const DescriptorTable&) = delete;
@@ -1789,43 +2039,71 @@ private:
         {
             if (this != &source && (!empty() || !source.empty())) {
                 Table::operator=(source);
-                owner_.note_descriptor_topology_changed();
+                occupied_ = source.occupied_;
+                if constexpr (queues)
+                    owner_.workqueue_entry_ = Table::find(darwin::kqueue::workqueue_descriptor);
+                changed();
             }
             return *this;
         }
         using Table::at;
         using Table::begin;
-        using Table::contains;
         using Table::empty;
         using Table::end;
-        using Table::find;
         using Table::size;
 
+        bool contains(std::uint32_t fd) const
+        {
+            return fd < occupied_.size() ? occupied_[fd] : Table::contains(fd);
+        }
+        typename Table::iterator find(std::uint32_t fd)
+        {
+            if constexpr (queues)
+                if (fd == darwin::kqueue::workqueue_descriptor)
+                    return owner_.workqueue_entry_;
+            return fd < occupied_.size() && !occupied_[fd] ? end() : Table::find(fd);
+        }
+        typename Table::const_iterator find(std::uint32_t fd) const
+        {
+            if constexpr (queues)
+                if (fd == darwin::kqueue::workqueue_descriptor)
+                    return owner_.workqueue_entry_;
+            return fd < occupied_.size() && !occupied_[fd] ? end() : Table::find(fd);
+        }
         auto emplace(auto&&... args)
         {
             auto result = Table::emplace(std::forward<decltype(args)>(args)...);
             if (result.second)
-                owner_.note_descriptor_topology_changed();
+                installed(result.first);
             return result;
         }
         auto& operator[](std::uint32_t fd)
         {
-            auto& entry = Table::operator[](fd);
-            owner_.note_descriptor_topology_changed();
-            return entry;
+            const auto entry = Table::try_emplace(fd).first;
+            installed(entry);
+            return entry->second;
         }
         auto erase(std::uint32_t fd)
         {
             const auto removed = Table::erase(fd);
-            if (removed)
-                owner_.note_descriptor_topology_changed();
+            if (removed) {
+                if (fd < occupied_.size())
+                    occupied_.reset(fd);
+                if constexpr (queues)
+                    if (fd == darwin::kqueue::workqueue_descriptor)
+                        owner_.reset_workqueue_entry();
+                changed();
+            }
             return removed;
         }
         void clear()
         {
             if (!empty()) {
                 Table::clear();
-                owner_.note_descriptor_topology_changed();
+                occupied_.reset();
+                if constexpr (queues)
+                    owner_.reset_workqueue_entry();
+                changed();
             }
         }
     };
@@ -1851,7 +2129,7 @@ private:
     };
     std::map<std::filesystem::path, CachedDirectory> directory_entries_cache_;
     std::map<std::uint32_t, OpenFileStatusFlags> file_status_flags_;
-    std::map<std::uint32_t, std::uint32_t> descriptor_flags_;
+    boost::container::flat_map<std::uint32_t, std::uint32_t> descriptor_flags_;
     std::map<std::uint32_t, DarwinFileGuard> descriptor_guards_;
     std::map<std::uint32_t, AioCompletion> aio_completions_;
     DescriptorTable<std::unordered_map<std::uint32_t, std::string>> virtual_descriptors_ { *this };
@@ -1909,40 +2187,28 @@ private:
         route_socket_states_;
     boost::container::flat_map<std::uint32_t, SocketPairEndpoint>
         socket_pair_endpoints_;
-    KqueueTable kqueues_;
-    // Direct table edits can add or erase the private queue. Check the size
-    // before even comparing a possibly retired iterator. Ordinary descriptor
-    // churn costs at most one lookup before polling is constant-time again.
-    mutable KqueueTable::iterator workqueue_entry_ { kqueues_.end() };
-    mutable std::size_t workqueue_entry_kqueue_count_ {};
+    DescriptorTable<KqueueTable> kqueues_ { *this };
+    // std::map preserves this iterator across unrelated insertions and
+    // erasures. DescriptorTable updates it on every private queue mutation.
+    KqueueTable::iterator workqueue_entry_ { kqueues_.end() };
     [[nodiscard]] KqueueTable::iterator workqueue_entry_locked()
     {
-        if (workqueue_entry_kqueue_count_ != kqueues_.size()) {
-            // The private descriptor is UINT32_MAX, always the last key.
-            const auto last = kqueues_.empty() ? kqueues_.end() : std::prev(kqueues_.end());
-            workqueue_entry_ = last != kqueues_.end() && last->first == darwin::kqueue::workqueue_descriptor
-                ? last : kqueues_.end();
-            workqueue_entry_kqueue_count_ = kqueues_.size();
-        }
         return workqueue_entry_;
     }
     [[nodiscard]] KqueueTable::const_iterator workqueue_entry_locked() const
     {
-        // Only the iterator cache changes under the task lock.
-        return const_cast<CompatibilityKernel*>(this)->workqueue_entry_locked();
+        return workqueue_entry_;
     }
     void ensure_workqueue_entry()
     {
         if (workqueue_entry_locked() == kqueues_.end()) {
-            workqueue_entry_ = kqueues_.try_emplace(darwin::kqueue::workqueue_descriptor).first;
+            kqueues_.emplace(darwin::kqueue::workqueue_descriptor, std::vector<KeventRegistration> {});
             note_descriptor_topology_changed();
-            workqueue_entry_kqueue_count_ = kqueues_.size();
         }
     }
     void reset_workqueue_entry()
     {
         workqueue_entry_ = kqueues_.end();
-        workqueue_entry_kqueue_count_ = kqueues_.size();
     }
     std::map<std::size_t, std::uint32_t> thread_ports_;
     struct ThreadIdentity {
@@ -1951,6 +2217,7 @@ private:
         std::uint32_t task { }, object { };
     };
     mutable std::array<ThreadIdentity, 8> thread_identities_ { };
+    [[nodiscard]] std::uint32_t cached_thread_object_locked(std::size_t slot) const;
     std::map<std::uint32_t, std::uint32_t> vm_purgable_states_;
     std::set<std::size_t> disabled_thread_signals_;
     std::array<std::array<std::uint32_t, 4>, 32> signal_actions_ { };
@@ -2015,6 +2282,8 @@ private:
     struct PendingProcessImage {
         std::shared_ptr<ProcessImagePreparation> preparation;
         std::uint32_t invalid_image_error;
+        bool application_image {};
+        std::chrono::steady_clock::time_point queued_at {};
         ProcessImageCommit commit;
     };
     std::shared_ptr<HostProcessImagePreparer> process_image_preparer_;
@@ -2250,6 +2519,11 @@ private:
     std::map<std::size_t, PendingWait> pending_waits_;
     std::map<std::size_t, BsdSyscallContext> pending_bsd_entries_;
     FlatWaitMap<PendingMachSend, 0> pending_mach_sends_ { *this };
+    // All registration paths publish under mach_mutex. Only locked
+    // retirement or pruning of the last message and wait may clear this.
+    static_assert(std::atomic_bool::is_always_lock_free);
+    std::atomic_bool mach_dependencies_pending_ {};
+    KernelSharedState::MachWaitProviderCache mach_wait_providers_; // mach_mutex
     // The original receive object is immutable through rename and membership
     // changes. Index it even before registration and after ticket completion.
     class PendingMachReceives {
@@ -2295,6 +2569,7 @@ private:
         void erase(std::size_t slot) { erase(find(slot)); }
         void clear()
         {
+            kernel_.display_snapshot_cache_.reset();
             by_object_.clear();
             earliest_.reset();
             rescan_deadlines_ = false;
@@ -2374,6 +2649,7 @@ private:
         std::uint64_t scoped_generation { };
         IoObjectGeneration::Mask io_objects { };
         std::uint64_t object_generation { };
+        bool host_probe_possible { true };
         bool mach_cached { }, mach_untracked { };
         MachPollDependencies mach_dependencies { };
 
@@ -2436,6 +2712,7 @@ private:
     };
     std::optional<DeliveryBatch> jit_delivery_;
     [[nodiscard]] EventDelivery deliver_pending_event_locked(Cpu& cpu);
+    [[nodiscard]] bool visit_delivery_candidate_locked(std::size_t processor);
     void record_delivery_locked(std::size_t processor, EventDelivery outcome);
     [[nodiscard]] bool retain_negative_locked(std::size_t processor);
     void subscribe_pending_mach_locked(bool indexed);
@@ -2465,8 +2742,11 @@ private:
     // processors for delivery. Other readiness domains retain their own gates.
     xnu::ipc::ReceiveQueueGeneration::Subscription pending_mach_subscription_;
     mutable xnu::ipc::ReceiveQueueGeneration::Subscription workqueue_mach_subscription_;
+    // Indexed scans need only the union, including retained candidates.
+    // Keep individual stamps for legacy scans and uncached adapter walks.
+    xnu::ipc::ReceiveQueueGeneration::DependencyMask pending_event_mach_mask_;
     MachPollDependencies pending_event_mach_dependencies_;
-    std::vector<std::size_t> pending_event_mach_candidates_;
+    boost::container::small_vector<std::size_t, 8> pending_event_mach_candidates_;
     std::uint64_t pending_event_mach_snapshot_receiver_generation_ { };
     struct {
         std::uint64_t topology { };
@@ -2486,6 +2766,7 @@ private:
     };
     mutable std::vector<PendingIoDeadlineCache> pending_io_deadline_cache_;
     std::uint64_t queue_deadline_generation_ { 1 };
+    std::uint64_t kqueue_deadline_topology_generation_ { 1 };
     [[nodiscard]] PendingIoDeadlineCache wait_deadline_locked(
         std::size_t processor, std::uint32_t waits) const;
     std::uint64_t local_device_timer_state_generation_ { 1 };
@@ -2508,6 +2789,18 @@ private:
     std::optional<std::uint64_t> next_display_scanout_deadline_;
     std::uint32_t virtual_processor_count_ { 1 };
     HostNetworkPolicy host_network_policy_ { HostNetworkPolicy::Isolated };
+    // All cache accesses and the task-local receiver list share mutex_.
+    // A miss additionally takes mach_mutex in that order.
+    struct DisplaySnapshotCache {
+        struct Key {
+            std::uint32_t pid;
+            std::uint64_t display, threads, processes, ipc, names;
+            bool operator==(const Key&) const = default;
+        };
+        Key key;
+        DisplayVSyncSchedulingSnapshot snapshot;
+    };
+    std::optional<DisplaySnapshotCache> display_snapshot_cache_;
     mutable std::mutex mutex_;
 };
 

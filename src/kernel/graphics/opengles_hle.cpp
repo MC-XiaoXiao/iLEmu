@@ -111,9 +111,8 @@ namespace {
     }
 
     GlesPixelUnpack texture_unpack(UserlandHleCall& call, GlesPixelUnpack unpack,
-        std::uint32_t width, std::uint32_t height)
+        std::uint32_t width, std::uint32_t height, std::uint32_t pixels)
     {
-        const auto pixels = call.argument(8);
         if (!pixels || !call.prefix_argument(0) || unpack.row_bytes ||
             unpack.row_length || unpack.skip_rows || unpack.skip_pixels)
             return unpack;
@@ -414,12 +413,20 @@ OpenGlesHle::OpenGlesHle(UserlandHleRegistry& registry,
                 name.ends_with("GetBaseAddressOfPlane") || name.ends_with("FlushProcessorCaches"))) {
             // Unreplayed GLI draws can create a target absent from the host
             // table. Only bypass an idle producer with no pending dependency.
-            const bool queued = guest_ &&
-                (!guest_->records.empty() || !guest_->waiting.expired() ||
-                    (guest_->mapping.valid() && (call.memory().read32(guest_->data + 12) != 0U ||
-                        call.memory().read32(guest_->data + 16) != guest_->host_read_offset)));
-            if (queued || sync_lease_ || !pending_frame_draws_.empty() ||
-                name.ends_with("FlushProcessorCaches") ||
+            const auto queued = [&] {
+                if (!guest_)
+                    return false;
+                if (!guest_->records.empty() || !guest_->waiting.expired())
+                    return true;
+                std::array<std::uint32_t, 2> cursor;
+                return guest_->mapping.valid() &&
+                    (!call.memory().copy_out(guest_->data + 12, std::as_writable_bytes(std::span { cursor })) ||
+                        cursor[0] || cursor[1] != guest_->host_read_offset);
+            };
+            // A mandatory gate will snapshot the cursor itself. Avoid a
+            // separate VM handoff before that snapshot.
+            if (sync_lease_ || !pending_frame_draws_.empty() ||
+                name.ends_with("FlushProcessorCaches") || queued() ||
                 (!pending_program_targets_.empty() && boundary_target(call))) {
                 enter_graphics_call(call, handler);
                 return;
@@ -662,6 +669,9 @@ OpenGlesHle::ThreadState& OpenGlesHle::thread(UserlandHleCall& call)
 
 OpenGlesHle::ContextState* OpenGlesHle::current_context(UserlandHleCall& call)
 {
+    // replay_guest_records validates the owner, TLS dispatch handle and
+    // context before entering this synchronous command, including on resume.
+    // No command in the ring can destroy a context or redirect its handle.
     if (guest_draw_)
         return guest_context();
     const auto prefixed = call.prefix_argument(0U);
@@ -1324,27 +1334,28 @@ OpenGlesHle::resolve_render_target(UserlandHleCall& call, ContextState& context,
         const auto& color = framebuffer->second.color_attachments[color_index];
         const auto texture = color.texture;
         if (level->surface_id) {
-            auto host_surface = surface_store_->host_surface(*level->surface_id);
-            if (!host_surface || !surface_store_->matches_publication(
-                    *level->surface_id, host_surface->key().surface))
+            auto local = surface_store_->layer_source(*level->surface_id);
+            if (!local || !local->surface ||
+                local->provenance.publication_sequence != local->surface->key().surface)
                 return std::nullopt;
+            auto host_surface = std::move(local->surface);
             return RenderTargetBinding { RenderTargetKind::Framebuffer,
                 host_surface->key(),
                 level->surface_id, nullptr, texture, std::move(host_surface),
-                level->render_target_inverted_vertical };
+                level->render_target_inverted_vertical, false, nullptr, {}, color.image_level() };
         }
         auto host_surface = resources_.ensure_texture_render_target(texture,
             color.image_level(), renderer_, renderer_lifetime_, renderer_owner_,
             texture_render_target_namespace, writable);
         if (!host_surface)
             return std::nullopt;
-        const auto renderbuffer =
-            context.sharegroup->renderbuffers.find(color.renderbuffer);
         // Texture rows start at the GL lower edge. A drawable's rows are
         // already in panel order, so it uses the display coordinate origin.
-        const bool display_oriented =
-            renderbuffer != context.sharegroup->renderbuffers.end() &&
-            renderbuffer->second.display_oriented;
+        const bool display_oriented = color.renderbuffer && [&] {
+            const auto& objects = context.sharegroup->renderbuffers;
+            const auto renderbuffer = objects.find(color.renderbuffer);
+            return renderbuffer != objects.end() && renderbuffer->second.display_oriented;
+        }();
         // A texture attachment stores independent RGBA channels. Even with
         // zero alpha its RGB may be sampled by a later pass.
         const bool premultiplied = color.renderbuffer != 0U;
@@ -1682,6 +1693,11 @@ namespace {
     // Decode the original guest primitive stream before clipping, point
     // expansion or asynchronous admission changes the renderer's vertex count.
     struct DrawArguments {
+        explicit DrawArguments(std::span<const std::uint32_t> words, bool indexed)
+            : mode { words[0] }, ranged { false }
+            , count { static_cast<std::int32_t>(words[indexed ? 1 : 2]) }, instances { 1 }
+        {
+        }
         explicit DrawArguments(UserlandHleCall& call, bool indexed, bool texture)
             : mode { texture ? gles_abi::triangles : call.argument(0) }
             , ranged { call.symbol() == "_glDrawRangeElements" }
@@ -1719,17 +1735,19 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
-    const bool draw_tex = is_draw_texture(call.symbol());
+    const auto replay = guest_draw_ ? guest_draw_->arguments : std::span<const std::uint32_t> {};
+    const bool draw_tex = replay.empty() && is_draw_texture(call.symbol());
     DrawTexCoords coords;
     if (draw_tex && !read_draw_texture(call, coords))
         return;
-    auto [mode, ranged, count, instances] = DrawArguments { call, indexed, draw_tex };
+    auto [mode, ranged, count, instances] = replay.empty()
+        ? DrawArguments { call, indexed, draw_tex } : DrawArguments { replay, indexed };
     if (mode != gles_abi::points && !GlesPrimitiveAssembler::supports(mode)) {
         set_gl_error(call, gles_abi::invalid_enum);
         return;
     }
     const auto first =
-        indexed || draw_tex ? 0 : static_cast<std::int32_t>(call.argument(1));
+        indexed || draw_tex ? 0 : static_cast<std::int32_t>(replay.empty() ? call.argument(1) : replay[1]);
     if (first < 0 || count < 0 || instances < 0 ||
         (ranged && call.argument(2) < call.argument(1))) {
         set_gl_error(call, gles_abi::invalid_value);
@@ -1752,21 +1770,47 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     const auto* program =
         draw_tex ? nullptr : programs_.program(context->current_program);
     std::optional<GlesProgramDraw> program_draw;
-    bool opaque_copy = program && program->linked && program->native_execution &&
-        instances == 1 && can_copy_opaque_texture(*context, *program);
-    bool composite = program && program->linked && program->native_execution &&
-        instances == 1 && can_composite_texture(*context, *program);
-    bool simple_raster = program && program->linked && program->native_execution &&
-        instances == 1 && !opaque_copy && !composite &&
+    const bool native_program = program && program->linked && program->native_execution;
+    const bool fixed_candidate = native_program && instances == 1 &&
+        (!program->interface_profile.requires_glsl_execution ||
+            program->interface_profile.opaque_texture_copy ||
+            program->interface_profile.fragment_operation ==
+                GlesFragmentOperation::ColorDodgeThenInverseLuminance);
+    // Most CA layers continue an already resident pass. Don't classify
+    // their matrices, samplers and vertex arrays for a fixed draw first.
+    const ContextState::FramebufferState* pass_framebuffer = nullptr;
+    // The synchronous GLI gate passes only a validated single-level
+    // resident attachment. Native frame predecessors carry a completion.
+    const bool replay_pass = guest_draw_ && predecessor && !predecessor->completion;
+    const bool continuation = fixed_candidate && context->bound_framebuffer &&
+        !pending_program_targets_.empty() && (replay_pass || [&] {
+            const auto fb = context->framebuffers.find(context->bound_framebuffer);
+            if (fb == context->framebuffers.end())
+                return false;
+            pass_framebuffer = &fb->second;
+            if (!fb->second.draw_buffers[0])
+                return false;
+            const auto& color = fb->second.color_attachments[0];
+            const auto* texture = std::as_const(resources_).texture(color.texture);
+            if (!texture || texture->levels.size() != 1)
+                return false;
+            const auto& [level, image] = *texture->levels.begin();
+            if (level != color.image_level() || !image.host_surface)
+                return false;
+            const auto it = pending_program_targets_.find(image.host_surface->key());
+            return it != pending_program_targets_.end() &&
+                it->second.binding.framebuffer_texture == color.texture &&
+                it->second.binding.framebuffer_level == level;
+        }());
+    // A new private pass can also require the program FIFO. Decide that
+    // before inspecting matrices and vertex arrays for a fixed draw.
+    const bool classify = fixed_candidate && !continuation &&
+        !prefer_program_draw(call, *context, *program);
+    const bool opaque_copy = classify && can_copy_opaque_texture(*context, *program);
+    const bool composite = classify && can_composite_texture(*context, *program);
+    const bool simple_raster = classify && !opaque_copy && !composite &&
         can_rasterize_simple_program(*context, *program);
-    if ((opaque_copy || composite || simple_raster) &&
-        prefer_program_draw(call, *context, *program)) {
-        simple_raster = false;
-        opaque_copy = false;
-        composite = false;
-    }
-    const bool execute_glsl = program && program->linked && program->native_execution &&
-        !opaque_copy && !composite && !simple_raster;
+    const bool execute_glsl = native_program && !opaque_copy && !composite && !simple_raster;
     if (execute_glsl &&
         (!program_renderer_ ||
             !program_renderer_->contains(context->current_program))) {
@@ -1781,6 +1825,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         program_draw->vertex_count = static_cast<std::uint32_t>(count);
         constexpr auto units = gles_abi::programmable_texture_unit_count;
         const auto& sampled = program->sampled_units();
+        std::size_t texture_count = 0;
         // A sampler2D cannot observe an unrelated cube/3D/array binding
         // on its unit. Avoid capturing those images and their writer fences.
         for (std::size_t unit = 0; unit < units; ++unit) {
@@ -1791,6 +1836,8 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
                 ? (bindings.bound_texture_rectangle ? bindings.bound_texture_rectangle
                                                     : context->default_texture_rectangle)
                 : context->texture_2d(bindings);
+            if (program_draw->textures[unit])
+                texture_count = std::max(texture_count, unit + 1);
             if (program->extra_texture_banks[unit]) {
                 program_draw->textures[units + unit] =
                     context->texture_cube(bindings);
@@ -1800,11 +1847,21 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
                 program_draw->textures[3 * units + unit] =
                     bindings.bound_texture_array ? bindings.bound_texture_array
                                                  : context->default_texture_array;
+                for (auto bank = 3U; bank; --bank) {
+                    const auto slot = bank * units + unit;
+                    if (program_draw->textures[slot]) {
+                        texture_count = std::max(texture_count, slot + 1);
+                        break;
+                    }
+                }
             }
             if (const auto sampler = context->bound_samplers[unit])
                 if (const auto* bound = resources_.sampler(sampler))
                     program_draw->samplers[unit] = *bound;
         }
+        program_draw->frozen_texture_count = static_cast<std::uint8_t>(texture_count);
+        if (!program->uniform_blocks.empty())
+            program_draw->uniform_buffers.reserve(program->uniform_blocks.size());
         for (const auto& block : program->uniform_blocks) {
             if (block.binding >= context->uniform_buffers.size() ||
                 block.data_size > gles_abi::uniform_block_bytes)
@@ -1849,7 +1906,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     vertices.clear();
     if (small && vertices.capacity() >= static_cast<std::size_t>(count))
         ++frame_work.vertex_reuses;
-    const auto index_type = indexed ? call.argument(ranged ? 4U : 2U) : 0;
+    const auto index_type = !indexed ? 0U : replay.empty() ? call.argument(ranged ? 4U : 2U) : replay[2];
     if (indexed && index_type != gles_abi::unsigned_byte &&
         index_type != gles_abi::unsigned_short &&
         index_type != gles_abi::unsigned_int) {
@@ -1859,9 +1916,20 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     const auto index_size = index_type == gles_abi::unsigned_int     ? 4U
                             : index_type == gles_abi::unsigned_short ? 2U
                                                                      : 1U;
-    const auto index_pointer = indexed ? call.argument(ranged ? 5U : 3U) : 0;
     const auto element_buffer_name =
         context->vertex_arrays().bound_element_array_buffer;
+    // The context-first ABI puts the element pointer itself on the stack.
+    // Include that load in the same short transaction as client indices
+    // and vertices, including GL_UNSIGNED_INT meshes.
+    std::optional<AddressSpace::ExclusiveAccess> mesh_access;
+    if (indexed && !guest_draw_ && !element_buffer_name && program_draw &&
+        count <= 512 && instances == 1 && !call.memory().owns_exclusive_access() &&
+        (call.prefix_argument(0) || ranged ||
+            std::ranges::any_of(context->vertex_arrays().generic_arrays, [](const auto& entry) {
+                return entry.second.enabled && !entry.second.buffer;
+            })))
+        mesh_access.emplace(call.memory());
+    const auto index_pointer = !indexed ? 0U : replay.empty() ? call.argument(ranged ? 5U : 3U) : replay[3];
     const auto record_elements = [&] {
         if (!indexed)
             return;
@@ -1880,7 +1948,9 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
-    Es1Draw es1 { *context, mode, !draw_tex && !programmable && !program_draw };
+    std::optional<Es1Draw> es1;
+    if (!program_draw)
+        es1.emplace(*context, mode, !draw_tex && !programmable);
     std::optional<LightingDraw> lighting;
     if (!draw_tex && !programmable && !program_draw &&
         context->enabled_capabilities.contains(gles_abi::lighting)) {
@@ -1889,6 +1959,13 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             lighting->back_colors.reserve(static_cast<std::size_t>(count));
     }
     const auto vertex_count = static_cast<std::uint32_t>(count);
+    // The fixed path counts reusable vertex capacity above. GLSL packets
+    // recycle their attribute descriptors and element vectors separately.
+    if (program_draw && !program->attributes.empty() &&
+        program_draw->attributes.capacity() >= program->attributes.size() &&
+        (!indexed || (index_size == 4 ? program_draw->indices_u32.capacity()
+                                      : program_draw->indices.capacity()) >= vertex_count))
+        ++frame_work.vertex_reuses;
     ClientBytes client_indices;
     std::span<const std::byte> indices;
     try {
@@ -1929,8 +2006,8 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
                 }
             }
         }
-        if (es1.points)
-            es1.sizes.reserve(vertex_count);
+        if (es1 && es1->points)
+            es1->sizes.reserve(vertex_count);
         if (!program_draw)
             vertices.reserve(vertex_count);
         else if (indexed && index_size == 4)
@@ -1962,6 +2039,10 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         } else if (std::endian::native == std::endian::little && index_size == 4) {
             program_draw->indices_u32.resize(vertex_count);
             std::memcpy(program_draw->indices_u32.data(), indices.data(), indices.size());
+        } else if (index_size == 1) {
+            program_draw->indices.resize(vertex_count);
+            std::transform(indices.begin(), indices.end(), program_draw->indices.begin(),
+                [](std::byte value) { return std::to_integer<std::uint16_t>(value); });
         } else if (index_size == 4) {
             for (std::uint32_t item = 0; item < vertex_count; ++item)
                 program_draw->indices_u32.push_back(index_at(item));
@@ -1973,7 +2054,10 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     } else if (!program_draw && !draw_tex) {
         auto minimum = index_at(0);
         auto maximum = minimum;
-        if (indexed) {
+        if (indexed && guest_draw_ && guest_draw_->indexed_vertices && !guest_draw_->indices.empty()) {
+            minimum = guest_draw_->first;
+            maximum = minimum + guest_draw_->indexed_vertices - 1;
+        } else if (indexed) {
             for (std::uint32_t item = 1; item < vertex_count; ++item) {
                 const auto index = index_at(item);
                 minimum = std::min(minimum, index);
@@ -1992,7 +2076,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         const auto range = static_cast<std::uint64_t>(maximum) - minimum + 1;
         // Two-sided lighting appends a back color for each output vertex,
         // including repeated indices. Do not skip those shade calls.
-        const bool reuse = !es1.points && !(lighting && lighting->two_side) &&
+        const bool reuse = !es1->points && !(lighting && lighting->two_side) &&
             indexed && range < vertex_count && range <= 4096;
         if (reuse)
             decoded.assign(range, 0U);
@@ -2003,7 +2087,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
                 continue;
             }
             const auto vertex = read_vertex(call, *context, index, inputs,
-                lighting ? &*lighting : nullptr, es1);
+                lighting ? &*lighting : nullptr, *es1);
             if (!vertex)
                 return set_gl_error(call, gles_abi::invalid_operation);
             vertices.push_back(*vertex);
@@ -2013,9 +2097,9 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     }
     try {
         if (lighting && lighting->two_side)
-            lighting->select_faces(vertices, mode, es1.plane_count != 0);
-        if (es1.plane_count && !es1.points)
-            es1.clip(vertices, mode, context->projection_matrix);
+            lighting->select_faces(vertices, mode, es1->plane_count != 0);
+        if (es1 && es1->plane_count && !es1->points)
+            es1->clip(vertices, mode, context->projection_matrix);
     } catch (const std::bad_alloc&) {
         return set_gl_error(call, gles_abi::out_of_memory);
     }
@@ -2024,6 +2108,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
+    mesh_access.reset();
     const auto submitted = program_draw || draw_tex ? vertex_count : vertices.size();
     if (submitted < GlesPrimitiveAssembler::minimum_vertex_count(mode))
         return;
@@ -2032,10 +2117,12 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             static_cast<std::uint32_t>(instances));
         return;
     }
-    const auto& framebuffer =
-        context->framebuffer_state(context->bound_framebuffer);
+    // No callback can change the binding between classification and here.
+    // A suspended draw returns and resolves the attachment again on retry.
+    const auto& framebuffer = pass_framebuffer ? *pass_framebuffer
+        : context->framebuffer_state(context->bound_framebuffer);
     std::uint32_t primary = 0;
-    if (program_draw && context->bound_framebuffer) {
+    if (program_draw && context->bound_framebuffer && !replay_pass) {
         // The deferred target follows the first live output, including FBOs
         // with no image at COLOR_ATTACHMENT0.
         for (auto i = 0U; i < framebuffer.draw_buffers.size(); ++i) {
@@ -2047,10 +2134,10 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         }
         program_draw->primary_slot = primary;
     }
-    const auto binding = predecessor
-                             ? std::optional { predecessor->binding }
-                             : resolve_render_target(call, *context, true,
-                                   context->bound_framebuffer, primary);
+    const auto output_count = replay_pass ? 1U : framebuffer.draw_buffers.size();
+    const auto resolved = predecessor ? std::nullopt :
+        resolve_render_target(call, *context, true, context->bound_framebuffer, primary);
+    const auto* binding = predecessor ? &predecessor->binding : resolved ? &*resolved : nullptr;
     if (!binding) {
         set_gl_error(call, gles_abi::invalid_operation);
         return;
@@ -2085,7 +2172,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             }
             // Secondary outputs are published immediately. Include their
             // previous resident contents in the same dependency as the inputs.
-            for (auto i = primary + 1U; i < framebuffer.draw_buffers.size(); ++i) {
+            for (auto i = primary + 1U; i < output_count; ++i) {
                 const auto& color = framebuffer.color_attachments[i];
                 if (!framebuffer.draw_buffers[i] || !color.texture)
                     continue;
@@ -2130,13 +2217,27 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     // rendering paths read native input on the worker before drawing.
     const auto capture_display = !binding->host_surface &&
                                  !binding->display_surface && display_;
-    auto target = capture_display ? std::optional { display_->capture_frame() }
+    std::optional<DisplayFrame> target;
+    if (program_draw && replay_pass && binding->host_surface && !renderer_->accelerated()) {
+        // replay_target validated a live, single-output resident pass.
+        // Software targets need only dimensions here. Preserve native
+        // surface handoff for camera scanout and accelerated renderers.
+        const auto size = binding->host_surface->descriptor();
+        target.emplace(size.width, size.height, 0, std::vector<std::uint32_t> {});
+    } else {
+        target = capture_display ? std::optional { display_->capture_frame() }
                                  : render_target(call, *binding);
+    }
     if (!target) {
         set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
-    const auto viewport = context->raster_box(context->viewport);
+    // A primary texture attachment has no multisample renderbuffer.
+    // Avoid resolving the same FBO for viewport, scissor and line width.
+    const auto& color0 = framebuffer.color_attachments[0];
+    const bool multisample = (!color0.texture || color0.renderbuffer) &&
+        context->framebuffer_samples(context->bound_framebuffer);
+    const auto viewport = multisample ? context->raster_box(context->viewport) : context->viewport;
     const auto viewport_width =
         viewport[2] > 0
             ? static_cast<std::uint32_t>(viewport[2])
@@ -2161,7 +2262,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         enabled(gles_abi::cull_face);
     state.scissor_enabled =
         enabled(gles_abi::scissor_test);
-    state.scissor_box = context->raster_box(context->scissor_box);
+    state.scissor_box = multisample ? context->raster_box(context->scissor_box) : context->scissor_box;
     state.color_mask = context->color_mask;
     if (!framebuffer.draw_buffers[primary])
         state.color_mask.fill(false);
@@ -2186,7 +2287,8 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     state.stencil_fail_back = context->stencil_fail_back;
     state.stencil_zfail_back = context->stencil_zfail_back;
     state.stencil_zpass_back = context->stencil_zpass_back;
-    if (const auto* stencil = current_stencil_buffer(call, *context)) {
+    if (const auto* stencil = !context->bound_framebuffer || framebuffer.stencil_renderbuffer
+            ? current_stencil_buffer(call, *context) : nullptr) {
         state.stencil_identity = stencil->identity;
         state.stencil_storage = stencil->storage;
         state.stencil_clears = stencil->clears;
@@ -2205,13 +2307,13 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     state.blend_equation_alpha = context->blend_equation_alpha;
     state.cull_mode = context->cull_mode;
     state.front_face = context->front_face;
-    state.line_width = context->line_width *
-        (context->framebuffer_samples(context->bound_framebuffer) ? 2.0F : 1.0F);
+    state.line_width = context->line_width * (multisample ? 2.0F : 1.0F);
     state.depth.range_near = context->depth_range_near;
     state.depth.range_far = context->depth_range_far;
     state.render_target_inverted_vertical = binding->inverted_vertical;
     state.render_target_premultiplied = binding->premultiplied;
-    if (const auto* depth = current_depth_buffer(call, *context)) {
+    if (const auto* depth = !context->bound_framebuffer || framebuffer.depth_renderbuffer
+            ? current_depth_buffer(call, *context) : nullptr) {
         state.depth.attachment = depth->identity;
         state.depth.storage = depth->storage;
         state.depth.clears = depth->clears;
@@ -2225,7 +2327,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             return;
     } else if (!program_draw && mode == gles_abi::points) {
         try {
-            es1.expand_points(*context, vertices, state);
+            es1->expand_points(*context, vertices, state);
         } catch (const std::bad_alloc&) {
             return set_gl_error(call, gles_abi::out_of_memory);
         }
@@ -2241,8 +2343,15 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     }
     auto* pixmap_surface = binding->pixmap_surface;
     std::array<std::uint32_t, gles_abi::texture_unit_count> refreshed { };
-    for (std::size_t unit_index = 0; unit_index < state.texture_units.size();
-        ++unit_index) {
+    const auto raster_units = program_draw
+        ? std::min(state.texture_units.size(), program_draw->texture_bindings().size())
+        : state.texture_units.size();
+    for (std::size_t unit_index = 0; unit_index < raster_units; ++unit_index) {
+        // The program already resolved sampler targets. Inactive units and
+        // resident inputs need neither an ES1 environment nor a writer lookup.
+        if (program_draw && (!program_draw->textures[unit_index] ||
+                program_draw->resident_sample_targets[unit_index] != TargetKey{}))
+            continue;
         const auto& unit = context->texture_units[unit_index];
         const auto rectangle_enabled = rectangle_unit(unit_index);
         auto& raster_unit = state.texture_units[unit_index];
@@ -2255,7 +2364,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         raster_unit.environment =
             programmable ? programmable->texture_environments[unit_index]
                          : unit.texture_environment;
-        raster_unit.texture = texture_name(unit_index);
+        raster_unit.texture = program_draw ? program_draw->textures[unit_index] : texture_name(unit_index);
         raster_unit.samples_render_target =
             state.fragment_operation !=
                 GlesFragmentOperation::TextureEnvironment &&
@@ -2270,8 +2379,6 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             continue;
         }
         if (!raster_unit.enabled)
-            continue;
-        if (program_draw && program_draw->resident_sample_targets[unit_index] != TargetKey{})
             continue;
         // Matching program bindings always require refresh below. Do it
         // once after the writer check, without first scanning every shared
@@ -2289,6 +2396,24 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
                 if (!image.surface_id) {
                     source = image.host_surface;
                 } else if (refresh) {
+                    // Validate the writer before the generation. Only owned
+                    // BGRA images can also reuse a CPU generation. Client
+                    // pages and video still require the full refresh below.
+                    const auto& cached = image.host_surface;
+                    if (program_draw && cached && cached->work_succeeded()) {
+                        const auto versions = cached->generations();
+                        const auto current = versions.gpu_newer() ? versions.gpu : versions.cpu;
+                        if (image.host_generation == current) {
+                            const auto local = surface_store_->layer_source(*image.surface_id);
+                            if (local && local->surface == cached && local->width == image.width &&
+                                local->height == image.height && (versions.gpu_newer() ||
+                                    (!local->provenance.client_memory && !surface_is_yuv422(local->pixel_format) &&
+                                        image.internal_format == gles_abi::bgra_apple))) {
+                                refreshed[unit_index] = raster_unit.texture;
+                                continue;
+                            }
+                        }
+                    }
                     source = surface_store_->host_surface(*image.surface_id);
                 } else {
                     // A different producer can change this source independently
@@ -2299,8 +2424,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
                     refresh = !source || shared.client_written ||
                         surface_is_yuv422(source->descriptor().pixel_format) ||
                         source != image.host_surface ||
-                        image.host_generation != std::max(source->cpu_generation(),
-                            source->gpu_generation());
+                        image.host_generation != source->pixel_generation();
                 }
             }
             refresh = refresh && level != texture->levels.end() && level->second.surface_id;
@@ -2344,8 +2468,9 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         }
         // Refresh remaining program bindings, including units for which
         // the raster path selected a different texture target.
-        for (std::size_t unit = 0; unit < program_draw->textures.size(); ++unit) {
-            const auto texture = program_draw->textures[unit];
+        const auto bindings = program_draw->texture_bindings();
+        for (std::size_t unit = 0; unit < bindings.size(); ++unit) {
+            const auto texture = bindings[unit];
             if (unit < program_draw->resident_sample_targets.size() &&
                 program_draw->resident_sample_targets[unit] != TargetKey{})
                 continue;
@@ -2356,7 +2481,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             if (error != gles_abi::no_error)
                 return set_gl_error(call, error);
         }
-        for (auto i = primary + 1U; i < framebuffer.draw_buffers.size(); ++i) {
+        for (auto i = primary + 1U; i < output_count; ++i) {
             if (!framebuffer.draw_buffers[i] ||
                 !framebuffer.color_attachments[i].texture)
                 continue;
@@ -3893,7 +4018,7 @@ void OpenGlesHle::set_blend_equation(const StateCall& call)
         return;
     }
     const auto rgb = call.argument(0);
-    const auto alpha = call.symbol.starts_with("_glBlendEquationSeparate")
+    const auto alpha = (call.live ? call.symbol.starts_with("_glBlendEquationSeparate") : call.words.size() == 2)
                            ? call.argument(1)
                            : rgb;
     if (!valid_blend_equation(rgb) || !valid_blend_equation(alpha)) {
@@ -4092,12 +4217,24 @@ void OpenGlesHle::set_bind_texture(const StateCall& call)
         return;
     }
     const auto name = call.argument(1);
+    auto& unit = context->texture_units[context->active_texture_unit];
+    auto& binding = target == gles_abi::texture_cube_map
+                        ? unit.bound_texture_cube
+                    : target == gles_abi::texture_3d ? unit.bound_texture_3d
+                    : target == gles_abi::texture_2d_array ? unit.bound_texture_array
+                    : target == gles_abi::texture_rectangle_apple
+                        ? unit.bound_texture_rectangle
+                        : unit.bound_texture_2d;
     std::uint32_t image = 0;
     if (name) {
         auto [it, inserted] = texture_names_.try_emplace(name);
         if (inserted)
             it->second = resources_.generate_texture();
         image = it->second;
+        // The slot already certifies this resource's immutable target.
+        // Deletion unbinds all contexts and removes the name mapping.
+        if (!inserted && image && image == binding)
+            return;
         const auto* texture = std::as_const(resources_).texture(image);
         if (texture && texture->target && texture->target != target)
             return set_gl_error(call.processor, gles_abi::invalid_operation);
@@ -4107,14 +4244,6 @@ void OpenGlesHle::set_bind_texture(const StateCall& call)
             resources_.texture(image)->target = target;
         }
     }
-    auto& unit = context->texture_units[context->active_texture_unit];
-    auto& binding = target == gles_abi::texture_cube_map
-                        ? unit.bound_texture_cube
-                    : target == gles_abi::texture_3d ? unit.bound_texture_3d
-                    : target == gles_abi::texture_2d_array ? unit.bound_texture_array
-                    : target == gles_abi::texture_rectangle_apple
-                        ? unit.bound_texture_rectangle
-                        : unit.bound_texture_2d;
     binding = image;
 }
 
@@ -4144,7 +4273,7 @@ void OpenGlesHle::set_blend_func(const StateCall& call)
     if ((constant_color(source) && constant_alpha(destination)) ||
         (constant_alpha(source) && constant_color(destination)))
         return set_gl_error(call.processor, gles_abi::invalid_operation);
-    if (call.symbol != "_glBlendFunc") {
+    if (call.live ? call.symbol != "_glBlendFunc" : call.words.size() == 4) {
         if (!valid_blend_factor(call.argument(2), true, programmable) ||
             !valid_blend_factor(call.argument(3), false, programmable)) {
             set_gl_error(call.processor, gles_abi::invalid_enum);
@@ -4250,11 +4379,13 @@ void OpenGlesHle::set_bind_buffer(const StateCall& call)
         set_gl_error(call.processor, gles_abi::invalid_enum);
         return;
     }
-    resources_.ensure_buffer(call.argument(1));
     auto& binding = target == gles_abi::array_buffer
                         ? context->bound_array_buffer
                         : context->vertex_arrays().bound_element_array_buffer;
-    binding = call.argument(1);
+    const auto name = call.argument(1);
+    if (name && !resources_.has_buffer(name))
+        resources_.ensure_buffer(name);
+    binding = name;
 }
 
 void OpenGlesHle::set_alpha_func(const StateCall& call)
@@ -4262,9 +4393,47 @@ void OpenGlesHle::set_alpha_func(const StateCall& call)
     alpha_function(call, std::bit_cast<float>(call.argument(1)));
 }
 
+namespace {
+    // A mutable resource lookup detaches every level still held by a queued
+    // draw. Reapplying a known filter or wrap needs no mutation. Leave first
+    // writes (including explicit rectangle defaults) and validation to the
+    // ordinary setter. Never retain a resource pointer across commands.
+    bool unchanged_sampling_parameter(const GlesResourceStore& resources,
+        const auto& call, std::uint32_t value)
+    {
+        const auto target = call.argument(0);
+        if (!call.context || (target != gles_abi::texture_2d &&
+                target != gles_abi::texture_rectangle_apple))
+            return false;
+        const auto parameter = call.argument(1);
+        if (parameter < gles_abi::texture_mag_filter || parameter > gles_abi::texture_wrap_t)
+            return false;
+        const auto& unit = call.context->texture_units[call.context->active_texture_unit];
+        const auto image = target == gles_abi::texture_2d ? unit.bound_texture_2d
+                                                          : unit.bound_texture_rectangle;
+        const auto* texture = image ? resources.texture(image) : nullptr;
+        if (!texture)
+            return false;
+        switch (parameter) {
+        case gles_abi::texture_mag_filter:
+            return texture->mag_filter == value;
+        case gles_abi::texture_min_filter:
+            return texture->min_filter_set && texture->min_filter == value;
+        case gles_abi::texture_wrap_s:
+            return texture->wrap_s_set && texture->wrap_s == value;
+        case gles_abi::texture_wrap_t:
+            return texture->wrap_t_set && texture->wrap_t == value;
+        default:
+            return false;
+        }
+    }
+}
+
 void OpenGlesHle::set_tex_parameteri(const StateCall& call)
 {
     const auto raw = call.argument(2);
+    if (unchanged_sampling_parameter(resources_, call, raw))
+        return;
     const auto value = continuous_parameter(call.argument(1))
                            ? std::bit_cast<std::uint32_t>(static_cast<float>(
                                  static_cast<std::int32_t>(raw)))
@@ -4287,7 +4456,9 @@ void OpenGlesHle::set_tex_parameterf(const StateCall& call)
         set_gl_error(call.processor, gles_abi::invalid_enum);
         return;
     }
-    set_texture_parameter(call, static_cast<std::uint32_t>(std::round(value)));
+    const auto rounded = static_cast<std::uint32_t>(std::round(value));
+    if (!unchanged_sampling_parameter(resources_, call, rounded))
+        set_texture_parameter(call, rounded);
 }
 
 void OpenGlesHle::set_tex_envi(const StateCall& call)
@@ -4774,7 +4945,8 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         try {
             clear_depth_stencil(call, *context, mask, context->depth_clear,
                 context->stencil_clear);
-            if (!(mask & gles_abi::color_buffer_bit))
+            if (!(mask & gles_abi::color_buffer_bit) ||
+                std::ranges::none_of(context->color_mask, [](bool enabled) { return enabled; }))
                 return;
             const auto& fb =
                 context->framebuffer_state(context->bound_framebuffer);
@@ -4820,7 +4992,8 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             return;
         }
         const auto target = binding->key;
-        if (all_channels && renderer_->accelerated() && command_encoder_) {
+        if (renderer_->accelerated() && command_encoder_ &&
+            (all_channels || (binding->backing_identifier && program_renderer_))) {
             const auto width = static_cast<std::int64_t>(frame->width);
             const auto height = static_cast<std::int64_t>(frame->height);
             std::int64_t left { };
@@ -4856,13 +5029,68 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             }
             if (right <= left || bottom <= top)
                 return;
-            write_native_async(call, *binding,
-                { static_cast<std::int32_t>(left),
-                    static_cast<std::int32_t>(top),
-                    static_cast<std::uint32_t>(right - left),
-                    static_cast<std::uint32_t>(bottom - top) },
-                clear_argb);
-            return;
+#if defined(__ANDROID__)
+            // Start the same resident pass as a programmable draw. In
+            // particular, a full IOSurface clear followed by a simple blit
+            // must not bounce through Vulkan before the next GLSL layer.
+            // Native pixmaps and FBOs share the normal publication boundaries.
+            const bool full = !left && !top && right == width && bottom == height;
+            const auto kind = binding->host_surface->descriptor().kind;
+            const bool private_fbo = binding->framebuffer_texture && !binding->backing_identifier &&
+                kind == PerfSurfaceKind::GlesRenderTarget && !binding->host_surface->presentation_leased();
+            const auto shared_target = [&] {
+                if (!binding->backing_identifier || kind != PerfSurfaceKind::CoreSurface ||
+                    frame->host_surface != binding->host_surface ||
+                    !native_target_live(*binding) || binding->host_surface->presentation_leased() ||
+                    !binding->host_surface->work_succeeded())
+                    return false;
+                // A scissored or masked scanout clear must load the old
+                // pixels. Keep that load and subsequent layers in one pass
+                // instead of invalidating the last published AHB in Vulkan.
+                if ((!full || !all_channels) && !binding->host_surface->scanout_presentation_sequence())
+                    return false;
+                const auto backing = surface_store_->find(*binding->backing_identifier);
+                return backing && !backing->provenance.client_memory;
+            };
+            if (jit_draws_ && context->client_api >= 2 && program_renderer_ && program_renderer_->initialized() &&
+                program_renderer_->shares_target_with(*renderer_) &&
+                (private_fbo || shared_target())) {
+                GlesProgramDraw clear;
+                clear.clear_argb = clear_argb;
+                clear.stencil_attachment = current_stencil_buffer(call, *context) != nullptr;
+                if (!program_draw_flush(*binding, clear)) {
+                    GlesRasterState state;
+                    state.resource_owner = renderer_owner_;
+                    state.render_target_inverted_vertical = binding->inverted_vertical;
+                    state.color_mask = context->color_mask;
+                    state.scissor_enabled = !full;
+                    state.scissor_box = scissor;
+                    std::size_t bytes {};
+                    std::shared_ptr<GlesProgramWorker::PreparedDraw> prepared;
+                    try {
+                        prepared = program_renderer_->prepare_draw(*frame, binding->key,
+                            std::move(clear), gles_abi::triangles, state, draw_issuer(call),
+                            bytes, true, true, *surface_store_);
+                    } catch (const std::bad_alloc&) {
+                        // No FIFO admission yet. The native clear needs no packet.
+                    } catch (const std::length_error&) {
+                        // Larger than the snapshot budget.
+                    }
+                    if (prepared)
+                        return submit_program_draw(call, *binding, { frame->width, frame->height },
+                            std::move(prepared), true);
+                }
+            }
+#endif
+            if (all_channels) {
+                write_native_async(call, *binding,
+                    { static_cast<std::int32_t>(left),
+                        static_cast<std::int32_t>(top),
+                        static_cast<std::uint32_t>(right - left),
+                        static_cast<std::uint32_t>(bottom - top) },
+                    clear_argb);
+                return;
+            }
         }
         {
             // Native frames carry dimensions and a surface, not CPU pixels.
@@ -4933,6 +5161,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         call.set_return(enabled ? 1U : 0U);
     });
     const auto generate_names = [this](UserlandHleCall& call) {
+        const GlesWorkTrace trace { "GLES allocate guest names" };
         const auto signed_count = static_cast<std::int32_t>(call.argument(0));
         const auto output = call.argument(1);
         if (current_context(call) == nullptr) {
@@ -4948,11 +5177,19 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         for (std::uint32_t index = 0; index < count; ++index) {
             std::uint32_t name;
             if (texture_names) {
-                while (!next_texture_name_ ||
-                       texture_names_.contains(next_texture_name_))
-                    ++next_texture_name_;
-                name = next_texture_name_++;
-                texture_names_.emplace(name, resources_.generate_texture());
+                // BindTexture can reserve arbitrary guest names. A normal
+                // monotonic allocation appends without a second tree walk.
+                for (;;) {
+                    name = next_texture_name_++;
+                    if (!name)
+                        continue;
+                    const auto before = texture_names_.size();
+                    auto it = texture_names_.try_emplace(texture_names_.end(), name);
+                    if (texture_names_.size() != before) {
+                        it->second = resources_.generate_texture();
+                        break;
+                    }
+                }
             } else {
                 name = resources_.generate_buffer();
             }
@@ -4999,6 +5236,12 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     add("_glGenerateMipmapOES", generate_mipmap);
     add("_glTexImage2D", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
+        // GLI puts the dimensions, format and pixel pointer on the stack.
+        // Take one VM snapshot, including any QuartzCore pitch metadata,
+        // and release it before the allocation and bulk pixel transfer.
+        std::optional<AddressSpace::ExclusiveAccess> arguments;
+        if (!call.memory().owns_exclusive_access())
+            arguments.emplace(call.memory());
         const auto level = static_cast<std::int32_t>(call.argument(1));
         const auto width = static_cast<std::int32_t>(call.argument(3));
         const auto height = static_cast<std::int32_t>(call.argument(4));
@@ -5015,18 +5258,19 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             set_gl_error(call, gles_abi::invalid_value);
             return;
         }
+        const auto format = call.argument(6);
+        const auto type = call.argument(7);
+        const auto pixels = call.argument(8);
+        const auto buffer = context->additional_binding(gles_abi::pixel_unpack_buffer);
+        const auto unpack = buffer ? context->unpack :
+            texture_unpack(call, context->unpack, static_cast<std::uint32_t>(width),
+                static_cast<std::uint32_t>(height), pixels);
+        arguments.reset();
         auto error = resources_.upload_texture_2d(call.memory(), binding,
             image_level, call.argument(2), static_cast<std::uint32_t>(width),
-            static_cast<std::uint32_t>(height), call.argument(6),
-            call.argument(7), call.argument(8),
-            context->additional_binding(gles_abi::pixel_unpack_buffer)
-                ? context->unpack
-                : texture_unpack(call, context->unpack,
-                      static_cast<std::uint32_t>(width),
-                      static_cast<std::uint32_t>(height)),
+            static_cast<std::uint32_t>(height), format, type, pixels, unpack,
             texture_client_bitmap_profile(call, context->guest_capabilities),
-            resources_.buffer(
-                context->additional_binding(gles_abi::pixel_unpack_buffer)));
+            resources_.buffer(buffer));
         if (error == gles_abi::no_error && level == 0)
             error = generate_texture_mipmaps(resources_, binding, false, image_level);
         if (error != gles_abi::no_error)
@@ -5069,6 +5313,12 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     });
     add("_glTexSubImage2D", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
+        // GLI puts the dimensions, format and pixel pointer on the stack.
+        // Take one VM snapshot, including any QuartzCore pitch metadata,
+        // and release it before the allocation and bulk pixel transfer.
+        std::optional<AddressSpace::ExclusiveAccess> arguments;
+        if (!call.memory().owns_exclusive_access())
+            arguments.emplace(call.memory());
         const auto level = static_cast<std::int32_t>(call.argument(1));
         const auto x = static_cast<std::int32_t>(call.argument(2));
         const auto y = static_cast<std::int32_t>(call.argument(3));
@@ -5089,19 +5339,20 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         const auto* texture = std::as_const(resources_).texture(binding);
         const auto previous = texture && texture->levels.contains(image_level)
             ? texture->levels.at(image_level).revision : 0;
+        const auto format = call.argument(6);
+        const auto type = call.argument(7);
+        const auto pixels = call.argument(8);
+        const auto buffer = context->additional_binding(gles_abi::pixel_unpack_buffer);
+        const auto unpack = buffer ? context->unpack :
+            texture_unpack(call, context->unpack, static_cast<std::uint32_t>(width),
+                static_cast<std::uint32_t>(height), pixels);
+        arguments.reset();
         auto error = resources_.update_texture_2d(call.memory(), binding,
             image_level, static_cast<std::uint32_t>(x),
             static_cast<std::uint32_t>(y), static_cast<std::uint32_t>(width),
-            static_cast<std::uint32_t>(height), call.argument(6),
-            call.argument(7), call.argument(8),
-            context->additional_binding(gles_abi::pixel_unpack_buffer)
-                ? context->unpack
-                : texture_unpack(call, context->unpack,
-                      static_cast<std::uint32_t>(width),
-                      static_cast<std::uint32_t>(height)),
+            static_cast<std::uint32_t>(height), format, type, pixels, unpack,
             texture_client_bitmap_profile(call, context->guest_capabilities),
-            resources_.buffer(
-                context->additional_binding(gles_abi::pixel_unpack_buffer)));
+            resources_.buffer(buffer));
         if (!error && previous && width && height) {
             const auto& updated = std::as_const(resources_).texture(binding)->levels.at(image_level);
             texture_updates.record(renderer_owner_, previous, updated.revision,

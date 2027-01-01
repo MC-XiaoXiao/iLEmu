@@ -132,7 +132,8 @@ bool DarwinPthreadRuntime::remove_workitem(
     auto& queue = workitems_[priority];
     const auto item = std::find_if(
         queue.begin(), queue.end(), [address](const auto& candidate) {
-            return candidate.address == address;
+            return candidate.delivery == DarwinWorkqueueDelivery::WorkItem &&
+                   candidate.address == address;
         });
     if (item == queue.end())
         return false;
