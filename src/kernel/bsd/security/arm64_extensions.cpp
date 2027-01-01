@@ -126,7 +126,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sandbox_extension(
             canonical = ("/" / relative).lexically_normal().generic_string();
             if (label && label->decide({ .operation = "file-issue-extension",
                     .guest_path = canonical,
-                    .file_mode = static_cast<std::uint16_t>(metadata->mode & 07777U),
+                    .file_mode = static_cast<std::uint16_t>(metadata->mode),
                     .extension_class = *extension_class }) != sandbox::Decision::Allow)
                 return ReturnValue::failure(error::operation_not_permitted);
             claims = {

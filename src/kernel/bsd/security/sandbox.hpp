@@ -34,7 +34,6 @@ enum class CallResult {
     std::uint32_t operation, std::uint32_t argument, bool lane = false);
 
 inline constexpr std::uint32_t check_operation = 2U;
-inline constexpr std::size_t ios7_daemon_profile_size = 1482;
 inline constexpr std::uint32_t compiled_profile_operation = 0U;
 inline constexpr std::uint32_t named_profile_operation = 1U;
 inline constexpr std::uint32_t container_path_operation = 4U;
@@ -89,13 +88,14 @@ struct FirmwareProfileIdentity {
     std::string_view signing_identifier;
 };
 
-[[nodiscard]] const FirmwareProfileIdentity* ios7_compiled_profile(
-    std::span<const std::byte> declaration);
+inline constexpr FirmwareProfileIdentity compiled_daemon_profile {
+    "com.apple.sandboxd", "com.apple.sandboxd"
+};
 [[nodiscard]] const FirmwareProfileIdentity* named_profile_identity(std::string_view name);
 [[nodiscard]] std::shared_ptr<const SeatbeltProfile> load_firmware_profile(
     const std::filesystem::path& rootfs, const PlatformTrustCache& trust,
     std::string_view name, DarwinVersion version,
-    std::span<const std::byte> declaration = {});
+    std::span<const std::byte> declaration, std::span<const std::byte> entitlements);
 
 } // namespace bsd::sandbox
 } // namespace ilemu

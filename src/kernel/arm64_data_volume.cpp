@@ -406,7 +406,7 @@ std::uint32_t Arm64DarwinKernel::check_seatbelt_vnode(const SeatbeltLabel& label
     return bsd::sandbox::evaluate(label, {
         .operation = operation,
         .guest_path = guest,
-        .file_mode = mode ? std::optional { static_cast<std::uint16_t>(*mode & 07777U) }
+        .file_mode = mode ? std::optional { static_cast<std::uint16_t>(*mode) }
                           : std::nullopt,
         .known_missing_vnode = known_missing,
     });

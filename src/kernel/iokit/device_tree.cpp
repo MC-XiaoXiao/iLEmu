@@ -255,6 +255,12 @@ void publish_firmware_device_tree_locked(
         nodes.push_back({ "IODeviceTree:/arm-io/disp0",
             { { "dot-pitch", { KernelSharedState::IOKitRegistryProperty::Kind::Data,
                                   std::move(pitch) } } }, 2 });
+        // MobileGestalt expects the product node even when the bootloader
+        // has no enclosure color override. Leave the color cells unset.
+        using Kind = KernelSharedState::IOKitRegistryProperty::Kind;
+        nodes.push_back({ "IODeviceTree:/product",
+            { { "device-colors", { Kind::Data, std::vector<std::byte>(16) } },
+              { "device-color-policy", { Kind::Data, std::vector<std::byte>(4) } } }, 0 });
     } else {
         if (error || size > maximum_tree_size)
             return;

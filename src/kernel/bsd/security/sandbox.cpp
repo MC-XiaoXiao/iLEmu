@@ -293,6 +293,7 @@ std::uint32_t install_firmware_profile(AddressSpace64& memory, KernelSharedState
     std::uint32_t generation;
     try {
         std::optional<PlatformTrustCache> trust;
+        std::vector<std::byte> entitlements;
         {
             const std::lock_guard lock { state.mach_mutex };
             const auto found = state.processes.find(caller);
@@ -308,9 +309,10 @@ std::uint32_t install_firmware_profile(AddressSpace64& memory, KernelSharedState
                 return error::operation_not_permitted;
             generation = found->second.audit_identity_version;
             trust = state.platform_trust_cache;
+            entitlements = found->second.code_signature_entitlements;
         }
         auto profile = load_firmware_profile(
-            rootfs, *trust, identity.name, state.darwin_version, declaration);
+            rootfs, *trust, identity.name, state.darwin_version, declaration, entitlements);
         if (!profile)
             return error::invalid_argument;
         const auto execution = profile->decide({ .operation = "load-unsigned-code" });
@@ -357,21 +359,14 @@ std::uint32_t install_compiled_arm64(AddressSpace64& memory, KernelSharedState& 
             return error::bad_address;
         return accept_compatibility_profile(state, caller);
     }
-    const bool embedded = state.darwin_version >= DarwinGeneration::Ios8;
-    if (!size || size > 64 * 1024 || (!embedded && size != ios7_daemon_profile_size))
+    if (!size || size > 64 * 1024)
         return error::no_syscall;
     try {
         std::vector<std::byte> declaration(size);
         if (!read_slot(raw, 0) || !memory.copy_out(read_slot(raw, 0), declaration))
             return error::bad_address;
-        if (embedded) {
-            constexpr FirmwareProfileIdentity daemon { "com.apple.sandboxd", "com.apple.sandboxd" };
-            return install_firmware_profile(
-                memory, state, caller, rootfs, daemon, nullptr, declaration);
-        }
-        const auto* identity = ios7_compiled_profile(declaration);
-        return identity ? install_firmware_profile(memory, state, caller, rootfs, *identity, nullptr)
-                        : error::no_syscall;
+        return install_firmware_profile(
+            memory, state, caller, rootfs, compiled_daemon_profile, nullptr, declaration);
     } catch (const std::bad_alloc&) {
         return error::no_memory;
     } catch (const std::exception&) {
