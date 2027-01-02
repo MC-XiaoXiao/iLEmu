@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "kernel/kernel.hpp"
 #include "execution/kernel_entry.hpp"
 #include "kernel/kernel_mach_task_identity.hpp"

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 #include "register_writes.hpp"
 #include "arm_memory/vector_transfer.hpp"

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // Evaluate retained knote sources without consuming their pending events.
 // XNU reference: bsd/kern/kern_event.c, filt_proc/user/timer and knote_activate.
 #include "kernel/kernel.hpp"

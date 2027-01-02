@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 
 // A dynamic-size memcpy can call libc with guest TLS installed.

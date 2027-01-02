@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "arm/floating_arithmetic.hpp"
 #include "floating_context.hpp"
 namespace ilemu::arm {

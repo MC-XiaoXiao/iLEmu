@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 namespace ilemu::execution {
 // ARMv6K adds ARM-state hints without the ARMv6T2 instruction extensions.

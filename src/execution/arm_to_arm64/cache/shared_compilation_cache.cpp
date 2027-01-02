@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "arm64/shared_compilation_cache.hpp"
 #include "compilation_key.hpp"
 #include "published_trace.hpp"

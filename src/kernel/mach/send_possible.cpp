@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Deliver ipc_entry send-possible notifications when a port has capacity.
 // Reference: xnu-2422.1.72/osfmk/ipc/ipc_right.c, ipc_port.c.

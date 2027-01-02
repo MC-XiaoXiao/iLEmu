@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 #include "foundation/execution_memory.hpp"
 #include "foundation/address_space.hpp"

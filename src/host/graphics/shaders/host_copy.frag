@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 #version 450
 
 // Host copies modulate one RGBA texture. Subrectangles use texel

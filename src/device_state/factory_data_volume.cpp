@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "device_state/factory_data_volume.hpp"
 
 #include "foundation/rootfs_path_resolver.hpp"

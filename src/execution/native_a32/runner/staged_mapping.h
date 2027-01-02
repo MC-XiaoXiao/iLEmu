@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 
 // Caller holds vm_op_lock. The anonymous reservation stays inaccessible

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "foundation/dyld_cache_lookup_hle.hpp"
 #include "foundation/address_space.hpp"
 #include "foundation/cpu.hpp"

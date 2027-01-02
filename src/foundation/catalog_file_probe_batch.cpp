@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "catalog_file_probe_batch.hpp"
 #include "foundation/host_resource_controller.hpp"
 #include <algorithm>

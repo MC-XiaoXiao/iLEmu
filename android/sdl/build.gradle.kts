@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Keep the pinned SDL Java frontend in its own dependency module.
 // Its native library is built by the app's NDK CMake project from the same tree.
 plugins {

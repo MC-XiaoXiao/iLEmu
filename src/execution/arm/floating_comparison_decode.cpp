@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "floating_comparison_decode.hpp"
 namespace ilemu::arm {
 bool decode_floating_comparison(Instruction& out, std::uint32_t word,

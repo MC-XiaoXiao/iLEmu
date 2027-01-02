@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "foundation/cpu.hpp"
 #include "graphics/program_target_cache.hpp"
 #include "graphics/gles_program_renderer.hpp"

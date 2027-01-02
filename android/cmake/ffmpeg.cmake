@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MPL-2.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Build the existing host decoder against target libraries, independently of
 # the desktop pkg-config database. Shared libraries keep FFmpeg replaceable.
 set(_ffmpeg_libraries avformat avcodec swresample avutil)

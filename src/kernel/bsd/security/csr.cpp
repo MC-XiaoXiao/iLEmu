@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // XNU3789 bsd/kern/kern_csr.c: a normal boot without a CSR override has
 // active_config=0. Queries report the guest boot policy, not the host's policy.
 #include "kernel/kernel.hpp"

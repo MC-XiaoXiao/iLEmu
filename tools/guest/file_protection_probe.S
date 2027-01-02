@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Freestanding ARM32 syscall regression. Use a disposable writable rootfs.
 // Build with GET_CMD=62/SET_CMD=63 for early iOS 4, or 63/64 for iOS 4.3+.

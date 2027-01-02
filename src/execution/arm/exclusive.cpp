@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "exclusive.hpp"
 namespace ilemu::arm {
 bool decode_exclusive(Instruction& out, std::uint32_t word, bool thumb) noexcept

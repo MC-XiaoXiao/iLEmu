@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "host_execution/code_memory.hpp"
 #include "code_pool.hpp"
 #include <cstring>

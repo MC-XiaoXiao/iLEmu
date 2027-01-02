@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "device_state/application_installation.hpp"
 #include "foundation/cpu.hpp"
 #include "foundation/output.hpp"

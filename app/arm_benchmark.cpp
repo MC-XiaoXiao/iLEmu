@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "app/arm_benchmark.hpp"
 #include "arm64/executor.hpp"
 #include "arm_interpreter/interpreter.hpp"

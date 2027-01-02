@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "kernel/arm64_file_sync.hpp"
 #include "foundation/darwin_errno.hpp"
 

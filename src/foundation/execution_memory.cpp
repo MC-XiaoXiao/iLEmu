@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "execution_memory_impl.hpp"
 #include "foundation/address_space.hpp"
 #include "foundation/arm_cpu_model.hpp"

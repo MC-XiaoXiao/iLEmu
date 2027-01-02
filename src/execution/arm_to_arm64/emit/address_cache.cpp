@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "address_cache.hpp"
 #include "native_frame.hpp"
 #include "compiler/address_windows.hpp"

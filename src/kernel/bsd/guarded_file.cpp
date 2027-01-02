@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Guarded file descriptors reuse the normal VFS and descriptor lifecycle.
 // ABI reference: XNU bsd/kern/kern_guarded.c, guarded_open_np/guarded_close_np.
 #include "kernel/kernel.hpp"

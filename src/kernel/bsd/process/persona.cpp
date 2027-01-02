@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // XNU3789 bsd/kern/sys_persona.c and bsd/sys/persona.h (ARM32).
 #include "kernel/kernel.hpp"
 #include "kernel/darwin_abi.hpp"

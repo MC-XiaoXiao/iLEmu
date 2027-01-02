@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "arm/a32_decode.hpp"
 #include "simd_duplicate.hpp"
 #include "simd_immediate_decode.hpp"

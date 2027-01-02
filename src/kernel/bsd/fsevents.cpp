@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // Darwin ARM32 /dev/fsevents device and cloned fileglob ABI, XNU 2050.
 #include "kernel/kernel.hpp"
 #include "kernel/darwin_abi.hpp"

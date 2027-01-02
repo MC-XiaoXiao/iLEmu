@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "vector_memory_emitter.hpp"
 
 namespace ilemu::execution::arm64 {

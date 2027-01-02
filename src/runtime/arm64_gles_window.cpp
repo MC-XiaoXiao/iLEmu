@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "arm64_host_gles.hpp"
 
 #include "foundation/address_space64.hpp"

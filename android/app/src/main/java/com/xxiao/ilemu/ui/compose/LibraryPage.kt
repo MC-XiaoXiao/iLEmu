@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 package com.xxiao.ilemu.ui.compose
 
 import androidx.compose.foundation.layout.Arrangement

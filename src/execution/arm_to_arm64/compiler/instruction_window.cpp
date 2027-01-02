@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "instruction_window.hpp"
 #include "address_windows.hpp"
 #include "address_segments.hpp"

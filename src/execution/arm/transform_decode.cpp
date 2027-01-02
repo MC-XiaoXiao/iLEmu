@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "transform_decode.hpp"
 #include "bitfield_decode.hpp"
 #include "arm/integer_transform.hpp"

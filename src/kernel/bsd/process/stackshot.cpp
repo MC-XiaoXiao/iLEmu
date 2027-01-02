@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // XNU3789 bsd/kern/stackshot.c and kern/telemetry.c. The ARM32 firmware
 // wrapper passes a 44-byte config: its two uint64 output pointers start at28/36.
 #include "kernel/kernel.hpp"

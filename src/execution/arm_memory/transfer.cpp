@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "arm_memory/transfer.hpp"
 #include "arm/integer_semantics.hpp"
 #include "endian.hpp"

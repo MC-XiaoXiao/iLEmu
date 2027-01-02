@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // Assertion transitions follow XNU3789 ipc_importance.c/task_policy.c.
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-3789.1.32/osfmk/ipc/ipc_importance.c
 #include "mach/task_importance.hpp"

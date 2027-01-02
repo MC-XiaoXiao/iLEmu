@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "trace_views.hpp"
 #include "compiler/instruction_window.hpp"
 #include "compiler/dynamic_backedge.hpp"

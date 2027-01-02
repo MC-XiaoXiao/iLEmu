@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "network/apple80211_layout.hpp"
 
 #include "arm/a32_decode.hpp"

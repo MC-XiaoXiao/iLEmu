@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "a32_transfer.hpp"
 namespace ilemu::arm {
 bool decode_a32_transfer(Instruction& out, std::uint32_t word,

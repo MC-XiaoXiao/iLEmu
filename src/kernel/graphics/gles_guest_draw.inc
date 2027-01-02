@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* start..last is a non-wrapping inclusive range. The host page tag
    covers 1..16 pages (extra pages in bits 28..31). An untagged pointer must be
    entirely within the original stack page. */

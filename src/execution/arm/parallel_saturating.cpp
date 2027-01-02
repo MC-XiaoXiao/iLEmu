@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "arm/parallel_saturating.hpp"
 #include "parallel_saturating_decode.hpp"
 #include <algorithm>

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "event_poll_index.hpp"
 #include "native_process_runtime.hpp"
 #include "guest_host_continuation.hpp"

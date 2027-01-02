@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "code_pool.hpp"
 #if defined(__linux__)
 #include <oaknut/dual_code_block.hpp>

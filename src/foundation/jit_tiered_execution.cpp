@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "foundation/jit_tiered_execution.hpp"
 #include "arm_interpreter/interpreter.hpp"
 #include "foundation/performance.hpp"

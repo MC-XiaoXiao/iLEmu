@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 .macro entry name, opcode, kind
     .word .L\name - .Lblob, .L\name\()_fallback - .Lblob
 .endm

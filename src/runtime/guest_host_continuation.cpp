@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "guest_host_continuation.hpp"
 
 #include "foundation/host_file_pager.hpp"

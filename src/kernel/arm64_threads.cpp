@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "kernel/arm64_darwin_kernel.hpp"
 
 #include "foundation/address_space64.hpp"

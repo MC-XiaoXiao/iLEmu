@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "arm_memory/exclusive.hpp"
 #include "endian.hpp"
 namespace ilemu::execution::arm_memory {

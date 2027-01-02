@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <app/mig_command.hpp>
 #include <device_state/darwin_configuration.hpp>
 #include <foundation/output.hpp>

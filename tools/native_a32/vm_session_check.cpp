@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Host transport double. Build with -fno-access-control, assertions enabled,
 // and the foundation libraries (omit the production runner_client object).
 #include "foundation/address_space.hpp"

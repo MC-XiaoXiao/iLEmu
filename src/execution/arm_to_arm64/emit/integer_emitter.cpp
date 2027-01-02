@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "integer_emitter.hpp"
 #include "arm/multiply.hpp"
 #include "arm/pc_write.hpp"

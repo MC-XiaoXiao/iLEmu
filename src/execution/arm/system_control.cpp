@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "system_control.hpp"
 namespace ilemu::arm {
 bool decode_system_control(

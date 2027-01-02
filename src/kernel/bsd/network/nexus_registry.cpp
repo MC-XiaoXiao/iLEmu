@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // XNU nexus controller/provider ownership; compact ARM ABI from the firmware's
 // os_nexus_controller_register_provider and nxprov_params_adjust implementations.
 #include "kernel/nexus_registry.hpp"

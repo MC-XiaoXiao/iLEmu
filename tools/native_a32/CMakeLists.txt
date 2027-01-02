@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MPL-2.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Explicit targets only. The session check substitutes a transport double.
 function(add_vm_check check dependency)
     add_executable(${check} ${check}.cpp)

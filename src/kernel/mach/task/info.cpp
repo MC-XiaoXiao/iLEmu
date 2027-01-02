@@ -1,7 +1,5 @@
 #include <foundation/task_vm_events.hpp>
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Native task_info MIG transport. ARM flavors 4/5 share the narrow layout;
 // XNU 792--4903 osfmk/kern/task.c and osfmk/mach/task_info.h.

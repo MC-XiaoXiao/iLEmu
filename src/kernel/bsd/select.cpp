@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // XNU bsd/kern/sys_generic.c: select and pselect share descriptor scanning;
 // pselect installs its temporary mask atomically with entering the wait.
 #include "kernel/kernel.hpp"

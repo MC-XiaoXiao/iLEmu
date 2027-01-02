@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "foundation/host_file_pager.hpp"
 #include "foundation/performance.hpp"
 #include "foundation/prepared_file_pages.hpp"

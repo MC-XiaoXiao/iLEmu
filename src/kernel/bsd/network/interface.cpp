@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Darwin ARM32 interface queries. See bsd/sys/sockio.h, bsd/net/if.h,
 // bsd/net/if.c and bsd/netinet/in.c in xnu-792.24.17 to xnu-3248.60.10.
 #include "kernel/kernel_network.hpp"

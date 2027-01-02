@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #if defined(__linux__)
 #include "runner_client.hpp"
 #include "runner_reaper.hpp"

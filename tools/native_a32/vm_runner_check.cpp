@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Android arm64, link runner_client.cpp and build with -fno-access-control.
 #include "runner_session.hpp"
 #include "exchange_scope.hpp"

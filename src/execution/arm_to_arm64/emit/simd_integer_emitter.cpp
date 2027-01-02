@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "simd_emitter.hpp"
 namespace ilemu::execution::arm64 {
 void SimdEmitter::integer(const arm::VectorIntegerOperands& v)

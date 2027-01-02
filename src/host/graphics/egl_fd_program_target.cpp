@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "egl_fd_program_target.hpp"
 #include "graphics/display.hpp"
 #include "graphics/host_graphics.hpp"

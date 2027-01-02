@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // Bounded process-shared subscriptions; wire format follows XNU 2050.
 #include "kernel/fsevents.hpp"
 

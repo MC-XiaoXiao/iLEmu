@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: MPL-2.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Boot the iPhone 5 game session with its existing firmware and saved user data.
 set -euo pipefail
 

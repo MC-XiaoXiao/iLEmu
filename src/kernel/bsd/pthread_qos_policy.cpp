@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "../mach/support.hpp"
 #include "kernel/kernel.hpp"
 #include "kernel/mach_thread_policy_abi.hpp"

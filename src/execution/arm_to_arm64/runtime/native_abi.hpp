@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 #include "arm_memory/exclusive.hpp"
 #include "arm_memory/multiple.hpp"

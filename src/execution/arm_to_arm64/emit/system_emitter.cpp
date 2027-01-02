@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "system_emitter.hpp"
 #include "execution/arm_state.hpp"
 #include "runtime/native_abi.hpp"

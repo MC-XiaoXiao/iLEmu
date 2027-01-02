@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "arm64/executor.hpp"
 #include "execution/context.hpp"
 #include "arm/t32_decode.hpp"

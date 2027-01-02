@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "app/executor_factory.hpp"
 #include "arm64/executor.hpp"
 #include "arm64/shared_compilation_cache.hpp"

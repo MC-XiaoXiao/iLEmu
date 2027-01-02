@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "vulkan_fd_program_target.hpp"
 #include "vulkan_program_transfer.hpp"
 #include "graphics/host_graphics.hpp"

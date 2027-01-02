@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // Compact ARM32 nxctl socket-option records, as used by libsystem_kernel.
 #include "kernel/kernel.hpp"
 #include "kernel/darwin_abi.hpp"

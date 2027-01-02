@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "t32_plain_immediate.hpp"
 namespace ilemu::arm {
 void decode_t32_plain_arithmetic(Instruction& out, unsigned first,

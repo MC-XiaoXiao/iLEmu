@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "shift_count_range.hpp"
 #include <oaknut/oaknut.hpp>
 namespace ilemu::execution::arm64 {

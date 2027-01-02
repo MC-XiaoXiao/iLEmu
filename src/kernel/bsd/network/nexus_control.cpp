@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 // XNU skywalk/nexus/nexus_syscalls.c. Compact ARM32 provider registration and
 // controller-init ABI are confirmed by the firmware's libsystem_kernel wrappers.
 #include "kernel/kernel.hpp"

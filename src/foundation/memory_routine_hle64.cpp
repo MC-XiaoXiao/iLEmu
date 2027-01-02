@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "foundation/memory_routine_hle64.hpp"
 
 #include <cstring>

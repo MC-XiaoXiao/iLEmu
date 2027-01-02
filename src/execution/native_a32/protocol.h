@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MPL-2.0 */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef ILEMU_NATIVE_A32_PROTOCOL_H
 #define ILEMU_NATIVE_A32_PROTOCOL_H
 
