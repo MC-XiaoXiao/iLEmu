@@ -31,6 +31,7 @@ public:
     std::shared_ptr<AudioInput> microphone() override;
     std::shared_ptr<CameraInput> camera() override;
     std::shared_ptr<SensorInput> sensors() override;
+    std::shared_ptr<BatteryInput> battery() override;
     HostMemorySnapshot memory_snapshot() const override;
     HostMemoryBudgetSnapshot memory_budget_snapshot() const override;
     std::uint64_t thread_cpu_time_nanoseconds() const override;

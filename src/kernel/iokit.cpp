@@ -32,6 +32,7 @@
 #include "kernel/kernel_iokit_audio.hpp"
 #include "kernel/kernel_iokit_audio_abi.hpp"
 #include "kernel/kernel_iokit_baseband.hpp"
+#include "kernel/kernel_iokit_battery.hpp"
 #include "kernel/kernel_iokit_camera.hpp"
 #include "kernel/kernel_iokit_display.hpp"
 #include "kernel/kernel_iokit_graphics.hpp"
@@ -46,7 +47,6 @@
 #include "network/wifi_state.hpp"
 
 #include "iokit/arm64_display.hpp"
-#include "iokit/battery.hpp"
 #include "iokit/binary_serialization.hpp"
 #include "iokit/connect_method.hpp"
 #include "iokit/device_tree.hpp"

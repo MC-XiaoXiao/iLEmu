@@ -4,6 +4,7 @@
 #endif
 
 #include "android_host.hpp"
+#include "android_battery.hpp"
 #include "android_camera.hpp"
 #include "android_sensors.hpp"
 #include "app/command_line.hpp"
@@ -192,6 +193,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_xxiao_ilemu_NativeBridge_prepare(
     stop_requested.store(false);
     ilemu::android_camera()->reset();
     ilemu::android_sensors()->reset();
+    ilemu::android_battery()->reset();
     ilemu::JitArtifactStore::begin_native_session_retention();
     return JNI_TRUE;
 }

@@ -498,15 +498,21 @@ public:
     // Unlike text commands, requests with a reply cannot travel over the FIFO.
     bool post_control(LiveControlCommand command)
     {
+        ControlChannel* control_wake { };
         {
             std::lock_guard lock { state_->mutex };
             if (state_->done || state_->stopping.load() ||
                 state_->commands.size() >= max_queued_commands)
                 return false;
             state_->commands.push_back(std::move(command));
+            state_->has_commands.store(true, std::memory_order_release);
+            if (!state_->active.load())
+                control_wake = state_->native_control;
         }
         state_->physical_input.publish();
         state_->wake_guest(true);
+        if (control_wake)
+            control_wake->wake_event_wait();
         return true;
     }
     std::unique_ptr<DisplayPresenter> wrap_display(std::unique_ptr<DisplayPresenter> real)

@@ -20,6 +20,7 @@ class ControlChannel;
 class DisplayPresenter;
 class CameraInput;
 class SensorInput;
+class BatteryInput;
 struct DeviceModel;
 
 struct SessionAudio {
@@ -44,6 +45,7 @@ public:
     [[nodiscard]] virtual std::shared_ptr<AudioInput> microphone() { return {}; }
     [[nodiscard]] virtual std::shared_ptr<CameraInput> camera() { return {}; }
     [[nodiscard]] virtual std::shared_ptr<SensorInput> sensors() { return {}; }
+    [[nodiscard]] virtual std::shared_ptr<BatteryInput> battery() { return {}; }
     [[nodiscard]] virtual HostMemorySnapshot memory_snapshot() const = 0;
     [[nodiscard]] virtual HostMemoryBudgetSnapshot
     memory_budget_snapshot() const = 0;

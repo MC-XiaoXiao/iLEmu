@@ -86,6 +86,7 @@
 #include "foundation/deadline_queue.hpp"
 #include "foundation/device_display_profile.hpp"
 #include "foundation/device_identity.hpp"
+#include "foundation/battery_input.hpp"
 #include "foundation/device_input_profile.hpp"
 #include "foundation/device_peripheral_profiles.hpp"
 #include "foundation/device_security_profile.hpp"
@@ -674,6 +675,7 @@ struct KernelSharedState {
         return matches_launch_gesture_locked(pid);
     } };
     std::shared_ptr<SensorInput> sensors;
+    std::shared_ptr<BatteryInput> battery;
     std::shared_ptr<class CameraInput> camera_input;
     std::shared_ptr<class AudioInput> audio_input;
     CameraHardwareProfile camera_profile { };
@@ -1233,6 +1235,7 @@ struct KernelSharedState {
         std::vector<std::uint64_t> reference;
         std::uint32_t service_object { };
         bool holds_wake_port { };
+        bool wide_notification { false };
     };
     struct IOKitDisplayVSync {
         std::uint32_t owner_pid { };
@@ -2636,6 +2639,7 @@ struct KernelSharedState {
     std::set<std::pair<std::uint32_t, std::uint32_t>> semaphore_terminations;
     std::unordered_map<std::uint32_t, IOKitIterator> iokit_iterators;
     std::map<std::uint32_t, IOKitService> iokit_services;
+    std::optional<BatteryStatus> published_battery_status;
     std::uint32_t iokit_registry_root_object {
         mach_task_identity::initial_io_registry_options_name
     };

@@ -41,6 +41,7 @@ enum class LiveControlCommandKind {
     Status,
     Camera,
     Sensor,
+    BatterySync,
     Processes,
     Threads,
     Help,

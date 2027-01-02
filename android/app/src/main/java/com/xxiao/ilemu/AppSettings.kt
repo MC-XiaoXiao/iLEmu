@@ -31,6 +31,9 @@ internal class AppSettings private constructor(context: Context) {
     var microphonePermissionRequested: Boolean
         get() = preferences.getBoolean("microphonePermissionRequested", false)
         set(value) { preferences.edit().putBoolean("microphonePermissionRequested", value).apply() }
+    var syncHostBattery: Boolean
+        get() = preferences.getBoolean("syncHostBattery", false)
+        set(value) { preferences.edit().putBoolean("syncHostBattery", value).apply() }
     init {
         // Preserve the previous camera audio policy and any prior denial.
         if (!preferences.contains("useHostMicrophone")) {

@@ -432,7 +432,7 @@ namespace {
         state.iokit_interest_notifications.emplace(notifier,
             KernelSharedState::IOKitInterestNotification { process.pid,
                 wake_object, std::string { interest }, std::move(references),
-                request.destination, true });
+                request.destination, true, true });
         if (!port_reply(state, request, id, notifier))
             mach_support::terminate_receive_object_locked(state, notifier);
     }

@@ -21,6 +21,7 @@ namespace kernel_iokit::battery {
 
     // The caller holds KernelSharedState::mach_mutex.
     [[nodiscard]] std::uint32_t ensure_service_locked(KernelSharedState& state);
+    bool sync_locked(KernelSharedState& state);
 
 } // namespace kernel_iokit::battery
 } // namespace ilemu

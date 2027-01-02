@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "android_host.hpp"
+#include "android_battery.hpp"
 #include "android_camera.hpp"
 #include "android_sensors.hpp"
 #include "runtime/host_event_owner.hpp"
@@ -96,6 +97,7 @@ void AndroidHost::run_guest_control(bool jit_control_input,
 
 std::shared_ptr<CameraInput> AndroidHost::camera() { return android_camera(); }
 std::shared_ptr<SensorInput> AndroidHost::sensors() { return android_sensors(); }
+std::shared_ptr<BatteryInput> AndroidHost::battery() { return android_battery(); }
 
 void AndroidHost::initialize_graphics()
 {

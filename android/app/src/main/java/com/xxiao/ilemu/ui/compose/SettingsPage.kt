@@ -81,6 +81,7 @@ internal fun SettingsPage(
     var bindVolumeKeys by remember { mutableStateOf(prefs.bindVolumeKeys) }
     var useHostCamera by remember { mutableStateOf(prefs.useHostCamera) }
     var useHostMicrophone by remember { mutableStateOf(prefs.useHostMicrophone) }
+    var syncHostBattery by remember { mutableStateOf(prefs.syncHostBattery) }
     var networkAccess by remember { mutableStateOf(prefs.networkAccess) }
     var sessionExecutor by remember { mutableStateOf(prefs.sessionExecutor) }
     var logTailKiB by remember { mutableIntStateOf(prefs.logTailKiB) }
@@ -176,6 +177,17 @@ internal fun SettingsPage(
                     onCheckedChange = {
                         simulateScreenBrightness = it
                         prefs.simulateScreenBrightness = it
+                    },
+                )
+            }
+            item(key = "syncHostBattery", contentType = "switch") {
+                SwitchSettingsItem(
+                    title = stringResource(R.string.settings_sync_host_battery),
+                    summary = stringResource(R.string.settings_sync_host_battery_summary),
+                    checked = syncHostBattery,
+                    onCheckedChange = {
+                        syncHostBattery = it
+                        prefs.syncHostBattery = it
                     },
                 )
             }

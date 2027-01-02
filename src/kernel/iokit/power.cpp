@@ -9,6 +9,7 @@
 #include "power.hpp"
 #include "seatbelt.hpp"
 
+#include "../mach/support.hpp"
 #include "foundation/address_space.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "mach/device_mig_ids.hpp"
@@ -283,14 +284,16 @@ namespace {
                 return std::nullopt;
             const auto wake_object =
                 resolve_name_locked(state, process.pid, *wake_name);
-            if (wake_object == 0)
+            if (wake_object == 0 || !state.mach_port_objects.contains(wake_object))
                 return darwin::mach_message::receive_invalid_data;
             notification_object = state.allocate_mach_object();
             static_cast<void>(
                 state.mach_port_objects.create(notification_object));
+            mach_support::retain_kernel_send_right_locked(state, wake_object);
             state.iokit_interest_notifications.emplace(notification_object,
                 KernelSharedState::IOKitInterestNotification { process.pid,
-                    wake_object, std::move(type), std::move(reference) });
+                    wake_object, std::move(type), std::move(reference),
+                    remote_object, true, false });
             notification_name =
                 copyout_send_locked(state, process.pid, notification_object);
         }

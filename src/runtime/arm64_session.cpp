@@ -36,6 +36,7 @@
 #include "kernel/arm64_file_sync.hpp"
 #include "kernel/kernel_clock.hpp"
 #include "kernel/mach_timer.hpp"
+#include "kernel/kernel_iokit_battery.hpp"
 #include "kernel/kernel_iokit_display.hpp"
 #include "kernel/kernel_iokit_hid.hpp"
 #include "kernel/kernel_network.hpp"
@@ -570,6 +571,7 @@ namespace {
         if (device_.keybag.apple_key_store_available)
             shared_->key_store = open_session_key_store(options.rootfs);
         shared_->sensors = host.sensors();
+        shared_->battery = host.battery();
         if (!shared_->sensors)
             shared_->sensors = std::make_shared<SensorInput>();
         shared_->arm64_display =
@@ -1510,6 +1512,11 @@ namespace {
         case LiveControlCommandKind::Sensor:
             sensor_control(*shared_->sensors, command.message, output_);
             break;
+        case LiveControlCommandKind::BatterySync: {
+            const std::lock_guard lock { shared_->mach_mutex };
+            kernel_iokit::battery::sync_locked(*shared_);
+            break;
+        }
         case LiveControlCommandKind::Help:
             output_.marker(
                 "[control] touch, tap, drag/swipe x1 y1 x2 y2 [duration-ms] [steps], button, home, lock, "
@@ -2552,6 +2559,10 @@ namespace {
 
     void Arm64Session::run()
     {
+        if (shared_->battery) {
+            const std::lock_guard lock { shared_->mach_mutex };
+            kernel_iokit::battery::sync_locked(*shared_);
+        }
         struct CompletionWake {
             bool host_sockets;
             Arm64FileSync& file_sync;
@@ -2778,9 +2789,11 @@ void run_arm64_session(const BootOptions& options,
                   LockdownPublicModel { device_state.activation_override,
                       device_state.lockdown_capabilities })
             : nullptr;
-    Arm64Session { options, configuration, std::move(device), public_model,
-        display.get(), host, output }
-        .run();
+    {
+        Arm64Session session { options, configuration, std::move(device),
+            public_model, display.get(), host, output };
+        host.run_guest_control(true, [&](bool) { session.run(); });
+    }
     persist_session_device_state(options.rootfs, device_state, output);
 }
 

@@ -63,6 +63,7 @@ class EmulatorActivity : SDLActivity() {
 
     private var hostCamera: HostCamera? = null
     private var hostSensors: HostSensors? = null
+    private var hostBattery: HostBattery? = null
     private var frame: PhoneFrame? = null
     private var chassis: DeviceChassis? = null
     private var screenshots: SessionScreenshots? = null
@@ -151,6 +152,7 @@ class EmulatorActivity : SDLActivity() {
         edgeToEdgeConfigured = true
         applyEdgeToEdge()
         val settings = AppSettings(this)
+        if (booting && settings.syncHostBattery) hostBattery = HostBattery(this).also { it.start() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback)
         val keepAwake = settings.keepAwake
@@ -742,6 +744,8 @@ class EmulatorActivity : SDLActivity() {
         hostCamera?.stop()
         releaseAllControls()
         hostSensors?.stop(); screenshots?.close()
+        hostBattery?.stop()
+        hostBattery = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !mBrokenLibraries)
             onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback)
         try { super.onDestroy() } finally {

@@ -346,6 +346,8 @@
     <string name="settings_section_interaction">显示与交互</string>
     <string name="settings_keep_awake">保持屏幕常亮</string>
     <string name="settings_simulate_screen_brightness">模拟屏幕亮度</string>
+    <string name="settings_sync_host_battery">模拟电池状态</string>
+    <string name="settings_sync_host_battery_summary">同步本机电量与充电状态</string>
     <string name="settings_haptics">按键振动反馈</string>
     <string name="settings_bind_volume_keys">使用物理音量键</string>
     <string name="settings_bind_volume_keys_summary">开启后用于触发模拟音量键，不再调节本机音量</string>

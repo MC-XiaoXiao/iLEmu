@@ -1782,6 +1782,7 @@ void EmulatorSession::run()
     auto sensors = host.sensors();
     if (!sensors) sensors = std::make_shared<SensorInput>();
     initial->kernel->set_sensor_input(sensors);
+    initial->kernel->set_battery_input(host.battery());
     auto audio_sink = audio.sink;
     if (audio_sink) {
         initial->kernel->set_audio_sink(audio_sink);
@@ -4114,6 +4115,7 @@ void EmulatorSession::run()
     std::vector<SystemButtonInput> scheduled_buttons;
     host.run_guest_control(!native_a32, [&](bool independent_event_owner) {
         control_owner = true;
+        initial_runtime->kernel->sync_battery();
         name_runtime_thread("ilemu-control");
 #if defined(__ANDROID__)
         // Android's windowed session has a dedicated guest control thread.
@@ -5350,6 +5352,9 @@ void EmulatorSession::run()
                         break;
                     case LiveControlCommandKind::Sensor:
                         runtime_detail::sensor_control(*sensors, command.message, output);
+                        break;
+                    case LiveControlCommandKind::BatterySync:
+                        initial_runtime->kernel->sync_battery();
                         break;
                     case LiveControlCommandKind::Processes:
                         diagnostics.processes(command.message);

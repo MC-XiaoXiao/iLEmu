@@ -187,6 +187,9 @@ namespace service_open_extended {
 
 namespace service_interest_notification {
 
+    inline constexpr std::uint32_t message_identifier = 53;
+    inline constexpr std::uint32_t service_message_notification_type = 160;
+    inline constexpr std::uint32_t battery_status_changed_message = 0xe0024100U;
     inline constexpr std::uint32_t request_descriptor_count = 1;
     inline constexpr std::uint32_t reply_size = 40;
     inline constexpr std::uint32_t maximum_interest_name_size = 128;

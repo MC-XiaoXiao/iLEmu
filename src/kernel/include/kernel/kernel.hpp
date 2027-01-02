@@ -65,6 +65,7 @@
 #include "kernel/darwin_tty_abi.hpp"
 #include "kernel/hid_event_system_hle.hpp"
 #include "kernel/iokit_method_hle.hpp"
+#include "kernel/kernel_iokit_battery.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/mach_arm_thread_abi.hpp"
 #include "kernel/mach_exception_delivery.hpp"
@@ -449,6 +450,17 @@ public:
     void set_sensor_input(std::shared_ptr<SensorInput> input)
     {
         shared_state_->sensors = std::move(input);
+    }
+    void set_battery_input(std::shared_ptr<BatteryInput> input)
+    {
+        shared_state_->battery = std::move(input);
+    }
+    void sync_battery()
+    {
+        if (!shared_state_->battery)
+            return;
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        kernel_iokit::battery::sync_locked(*shared_state_);
     }
     void set_audio_decoder(std::shared_ptr<AudioDecoder> decoder)
     {
