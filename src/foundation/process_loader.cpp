@@ -3,7 +3,7 @@
 // Map guest executables and libraries and construct their initial
 // execution state.
 
-#include "foundation/process_loader.hpp"
+#include "foundation/host_process_image.hpp"
 
 #include "foundation/executable_catalog.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
@@ -13,16 +13,24 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace ilemu {
+
+// Internal to the ARM32 loader and parser. Public parse() still returns an
+// independently mutable value for callers that apply their own load slide.
+std::shared_ptr<const MachOImage> cached_process_image(const std::filesystem::path& path,
+    ArmArchitectureVersion architecture, const GuestFileGeneration& generation,
+    const ContentIdentity& identity);
+
 namespace {
 
     constexpr std::uint32_t mh_execute = 0x2U;
@@ -48,7 +56,6 @@ namespace {
         return range;
     }
 
-    constexpr std::size_t maximum_interpreter_line = 256;
     constexpr std::size_t maximum_interpreter_depth = 4;
     constexpr std::string_view launch_services_directory_name {
         "LS_DATABASE_DIR="
@@ -79,28 +86,11 @@ namespace {
         };
     }
 
-    std::optional<InterpreterDirective> read_interpreter_directive(
-        const std::filesystem::path& path, ArmArchitectureVersion architecture,
-        std::shared_ptr<const MachOImage>& cached)
+    InterpreterDirective interpreter_directive(
+        const std::filesystem::path& path, const std::string& prefix)
     {
-        const auto close_file = [](std::FILE* file) { std::fclose(file); };
-        std::unique_ptr<std::FILE, decltype(close_file)> input {
-            std::fopen(path.c_str(), "rb"), close_file };
-        if (!input) {
-            throw std::runtime_error { "cannot open executable: " +
-                                       path.string() };
-        }
-        cached = MachOImage::cached_executable(path, ::fileno(input.get()), architecture);
-        if (cached)
-            return std::nullopt;
-        std::array<char, maximum_interpreter_line> prefix { };
-        const auto count = std::fread(prefix.data(), 1, prefix.size(), input.get());
-        if (count < 2 || prefix[0] != '#' || prefix[1] != '!') {
-            return std::nullopt;
-        }
-        const auto newline = std::find(prefix.begin() + 2,
-            prefix.begin() + static_cast<std::ptrdiff_t>(count), '\n');
-        if (newline == prefix.begin() + static_cast<std::ptrdiff_t>(count)) {
+        const auto newline = std::find(prefix.begin() + 2, prefix.end(), '\n');
+        if (newline == prefix.end()) {
             throw std::runtime_error { "interpreter directive is too long: " +
                                        path.string() };
         }
@@ -188,8 +178,7 @@ ProcessLoader::ProcessLoader(std::filesystem::path rootfs, AddressSpace& memory,
 {
 }
 
-std::filesystem::path ProcessImageLoader::host_path(
-    const std::string& guest_path) const
+static void validate_image_path(const std::string& guest_path)
 {
     std::filesystem::path relative { guest_path };
     if (relative.is_absolute()) {
@@ -205,57 +194,151 @@ std::filesystem::path ProcessImageLoader::host_path(
             };
         }
     }
+}
+
+std::filesystem::path ProcessImageLoader::host_path(const std::string& guest_path) const
+{
+    validate_image_path(guest_path);
     return RootfsPathResolver { rootfs_ }.resolve(guest_path);
 }
 
-MachOImage ProcessImageLoader::parse_catalogued(
-    const std::filesystem::path& path) const
+namespace {
+// Keep LRU hits immutable through interpreter resolution and validation.
+// Only successful preparations need an independently slideable value.
+struct ProcessImage {
+    std::variant<MachOImage, std::shared_ptr<const MachOImage>> storage;
+
+    const MachOImage& view() const
+    {
+        if (const auto* owned = std::get_if<MachOImage>(&storage))
+            return *owned;
+        return *std::get<std::shared_ptr<const MachOImage>>(storage);
+    }
+
+    MachOImage take() &&
+    {
+        if (auto* owned = std::get_if<MachOImage>(&storage))
+            return std::move(*owned);
+        return view();
+    }
+};
+
+GuestFileGeneration file_generation(const ExecutableCatalogFileGeneration& g)
 {
-    const auto* entry = catalog_ ? catalog_->find_path(path) : nullptr;
+    return { g.device, g.inode, g.file_size, g.modified_seconds,
+        g.modified_nanoseconds, g.changed_seconds, g.changed_nanoseconds };
+}
+
+ProcessImage parse_catalogued(const std::filesystem::path& path,
+    ArmArchitectureVersion architecture, ExecutableCatalog* catalog)
+{
+    const auto* entry = catalog ? catalog->find_path(path) : nullptr;
     if (!entry || !entry->file_size || !entry->uuid)
-        return MachOImage::parse(path, architecture_);
+        return { MachOImage::parse(path, architecture) };
     // Compare the recorded generation with fstat inside the parser instead
     // of normalizing, looking up and statting the same path again here.
     const auto record = std::ranges::find(entry->file_generations, path,
         &ExecutableCatalogPathGeneration::path);
     if (record == entry->file_generations.end())
-        return MachOImage::parse(path, architecture_);
-    const auto& g = record->generation;
-    auto image = MachOImage::parse(path, architecture_, entry->content_identity,
-        ImmutableSnapshotKind::RuntimeHot, std::nullopt, {},
-        GuestFileGeneration { g.device, g.inode, g.file_size, g.modified_seconds,
-            g.modified_nanoseconds, g.changed_seconds, g.changed_nanoseconds });
-    if (image.file_size() != entry->file_size || image.uuid() != entry->uuid) {
-        return MachOImage::parse(path, architecture_);
-    }
-    return image;
+        return { MachOImage::parse(path, architecture) };
+    const auto generation = file_generation(record->generation);
+    if (auto cached = cached_process_image(path, architecture, generation, entry->content_identity);
+        cached && cached->file_size() == entry->file_size && cached->uuid() == entry->uuid)
+        return { std::move(cached) };
+    auto image = MachOImage::parse(path, architecture, entry->content_identity,
+        ImmutableSnapshotKind::RuntimeHot, std::nullopt, {}, generation);
+    // A generation mismatch already discarded the catalog hint inside
+    // read_file_snapshot. Keep that pinned snapshot across path replacement.
+    if (image.file_generation() == generation &&
+        (image.file_size() != entry->file_size || image.uuid() != entry->uuid))
+        return { MachOImage::parse(path, architecture) };
+    return { std::move(image) };
 }
+
+void register_if_changed(ExecutableCatalog& catalog, const MachOImage& image)
+{
+    // register_image detaches the entire catalog and rebuilds the entry-point
+    // set. Reuse only complete metadata for this path, slice and generation.
+    // Old manifests have empty entry-point lists and must be refreshed.
+    const auto* entry = catalog.find_path(image.path());
+    if (entry && image.file_generation() && image.uuid() && entry->uuid == image.uuid() &&
+        entry->content_identity == image.content_identity() &&
+        entry->file_size == image.file_size() && entry->file_type == image.file_type() &&
+        entry->cpu_type == image.cpu_type() && entry->cpu_subtype == image.cpu_subtype() &&
+        entry->fat_container == image.fat_container() && !entry->reliable_entry_points.empty() &&
+        !entry->kinds.empty() &&
+        !entry->kinds.contains(ExecutableCatalogKind::DynamicMapping) &&
+        std::ranges::any_of(entry->file_generations, [&](const auto& record) {
+            return record.path == image.path() &&
+                file_generation(record.generation) == *image.file_generation();
+        }) && std::ranges::all_of(image.segments(), [&](const auto& segment) {
+            if (!(segment.initial_protection & 4) || !segment.file_size)
+                return true;
+            return std::ranges::find(entry->mappings, ExecutableMappingIdentity {
+                segment.file_offset, segment.file_size, segment.vm_address, segment.vm_size
+            }) != entry->mappings.end();
+        }))
+        return;
+    static_cast<void>(catalog.register_image(image));
+}
+} // namespace
 
 PreparedProcessImage ProcessImageLoader::prepare(std::string guest_executable,
     std::vector<std::string> arguments) const
 {
-    const auto requested_path = guest_executable;
-    auto invocation =
-        resolve_invocation(std::move(guest_executable), std::move(arguments));
-    auto mapped_executable = std::move(invocation.executable_path);
-    arguments = std::move(invocation.arguments);
+    auto host = host_path(guest_executable);
+    return prepare_resolved_process_image(rootfs_, architecture_, catalog_,
+        std::move(guest_executable), std::move(host), std::move(arguments));
+}
 
-    auto executable = invocation.cached ? *invocation.cached
-                                        : parse_catalogued(invocation.host_executable);
-    executable.require_supported_encryption();
-    if (!executable.dynamic_linker() || !executable.entry_point()) {
+PreparedProcessImage prepare_resolved_process_image(
+    const std::filesystem::path& rootfs, ArmArchitectureVersion architecture,
+    ExecutableCatalog* catalog, std::string guest, std::filesystem::path host,
+    std::vector<std::string> arguments)
+{
+    validate_image_path(guest);
+    const RootfsPathResolver resolver { rootfs };
+    if (arguments.empty())
+        arguments.push_back(guest);
+    auto mapped_executable = guest;
+    auto executable = [&]() -> ProcessImage {
+        for (std::size_t depth = 0;; ++depth) {
+            try {
+                return parse_catalogued(host, architecture, catalog);
+            } catch (const InterpreterScript& script) {
+                const auto directive = interpreter_directive(host, script.prefix);
+                if (depth == maximum_interpreter_depth)
+                    throw std::runtime_error { "interpreter nesting limit exceeded: " + guest };
+                std::vector<std::string> next;
+                next.reserve(arguments.size() + 1U + directive.argument.has_value());
+                next.push_back(directive.path);
+                if (directive.argument)
+                    next.push_back(*directive.argument);
+                next.push_back(mapped_executable);
+                std::move(arguments.begin() + 1, arguments.end(), std::back_inserter(next));
+                arguments = std::move(next);
+                mapped_executable = directive.path;
+                validate_image_path(mapped_executable);
+                host = resolver.resolve(mapped_executable);
+            }
+        }
+    }();
+    const auto& main = executable.view();
+    main.require_supported_encryption();
+    if (!main.dynamic_linker() || !main.entry_point()) {
         throw std::runtime_error {
             "executable lacks LC_LOAD_DYLINKER or LC_UNIXTHREAD"
         };
     }
-    auto dynamic_linker =
-        parse_catalogued(host_path(*executable.dynamic_linker()));
-    dynamic_linker.require_supported_encryption();
-    if (!dynamic_linker.entry_point()) {
+    validate_image_path(*main.dynamic_linker());
+    auto dynamic_linker = parse_catalogued(resolver.resolve(*main.dynamic_linker()),
+        architecture, catalog);
+    dynamic_linker.view().require_supported_encryption();
+    if (!dynamic_linker.view().entry_point()) {
         throw std::runtime_error { "dynamic linker lacks LC_UNIXTHREAD" };
     }
-    return { requested_path, std::move(mapped_executable), std::move(arguments),
-        std::move(executable), std::move(dynamic_linker), { } };
+    return { std::move(guest), std::move(mapped_executable), std::move(arguments),
+        std::move(executable).take(), std::move(dynamic_linker).take(), { } };
 }
 
 LoadedProcess ProcessLoader::load(std::string guest_executable,
@@ -268,15 +351,15 @@ LoadedProcess ProcessLoader::load(std::string guest_executable,
 LoadedProcess ProcessLoader::load(PreparedProcessImage prepared,
     std::vector<std::string> environment)
 {
-    auto mapped_executable = std::move(prepared.executable_path);
-    auto arguments = std::move(prepared.arguments);
-    auto executable = std::move(prepared.executable);
-    auto dynamic_linker = std::move(prepared.dynamic_linker);
+    auto& mapped_executable = prepared.executable_path;
+    auto& arguments = prepared.arguments;
+    auto& executable = prepared.executable;
+    auto& dynamic_linker = prepared.dynamic_linker;
     executable.require_supported_encryption();
     dynamic_linker.require_supported_encryption();
     if (catalog_) {
-        static_cast<void>(catalog_->register_image(executable));
-        static_cast<void>(catalog_->register_image(dynamic_linker));
+        register_if_changed(*catalog_, executable);
+        register_if_changed(*catalog_, dynamic_linker);
     }
     const auto bounds = darwin_address_bounds(version_);
     const auto first_reserved = std::min<std::uint64_t>(
@@ -374,40 +457,31 @@ LoadedProcess ProcessLoader::load(PreparedProcessImage prepared,
     if (!core_animation_ogl_is_explicit)
         environment.emplace_back(core_animation_ogl_setting);
 
-    std::vector<AddressSpace::CopyInOperation> stack_writes;
-    stack_writes.reserve(arguments.size() + environment.size() + 2U);
     std::uint32_t string_cursor = stack_top;
     auto push_string = [&](const std::string& value) {
-        const auto bytes = static_cast<std::uint32_t>(value.size() + 1);
-        if (bytes > string_cursor - stack_base) {
+        if (value.size() >= string_cursor - stack_base) {
             throw std::runtime_error {
                 "initial stack strings exceed stack mapping"
             };
         }
-        string_cursor -= bytes;
-        const auto* data = reinterpret_cast<const std::byte*>(value.c_str());
-        stack_writes.push_back({ string_cursor, { data, bytes } });
+        string_cursor -= static_cast<std::uint32_t>(value.size() + 1);
         return string_cursor;
     };
 
-    std::vector<std::uint32_t> argument_pointers;
-    argument_pointers.reserve(arguments.size());
-    for (auto it = arguments.rbegin(); it != arguments.rend(); ++it) {
-        argument_pointers.push_back(push_string(*it));
-    }
-    std::reverse(argument_pointers.begin(), argument_pointers.end());
-
-    std::vector<std::uint32_t> environment_pointers;
-    environment_pointers.reserve(environment.size());
-    for (auto it = environment.rbegin(); it != environment.rend(); ++it) {
-        environment_pointers.push_back(push_string(*it));
-    }
-    std::reverse(environment_pointers.begin(), environment_pointers.end());
-    const auto apple_vector_executable_path =
-        (version_ >= DarwinGeneration::Ios4)
-            ? mapped_executable
-            : "executable_path=" + mapped_executable;
-    const auto executable_path = push_string(apple_vector_executable_path);
+    // Fill the final dyld vector directly. Its zero-initialized gaps terminate
+    // argv, envp and apple. Preserve the original reverse string placement.
+    const auto env_begin = 3U + arguments.size();
+    std::vector<std::uint32_t> words(6U + arguments.size() + environment.size());
+    words[1] = static_cast<std::uint32_t>(arguments.size());
+    for (auto i = arguments.size(); i != 0; --i)
+        words[1U + i] = push_string(arguments[i - 1U]);
+    for (auto i = environment.size(); i != 0; --i)
+        words[env_begin + i - 1U] = push_string(environment[i - 1U]);
+    std::string legacy_path;
+    if (version_ < DarwinGeneration::Ios4)
+        legacy_path = "executable_path=" + mapped_executable;
+    const auto& apple_path = legacy_path.empty() ? mapped_executable : legacy_path;
+    words[words.size() - 2U] = push_string(apple_path);
 
     const auto text_segment = std::find_if(executable.segments().begin(),
         executable.segments().end(), [](const MachSegment& segment) {
@@ -420,18 +494,7 @@ LoadedProcess ProcessLoader::load(PreparedProcessImage prepared,
     }
     const auto main_header = text_segment->vm_address;
 
-    std::vector<std::uint32_t> words;
-    words.reserve(6 + argument_pointers.size() + environment_pointers.size());
-    words.push_back(main_header); // dyld's ARM start shim consumes this first.
-    words.push_back(static_cast<std::uint32_t>(argument_pointers.size()));
-    words.insert(
-        words.end(), argument_pointers.begin(), argument_pointers.end());
-    words.push_back(0);
-    words.insert(
-        words.end(), environment_pointers.begin(), environment_pointers.end());
-    words.push_back(0);
-    words.push_back(executable_path);
-    words.push_back(0);
+    words[0] = main_header; // dyld's ARM start shim consumes this first.
 
     const auto word_bytes =
         static_cast<std::uint32_t>(words.size() * sizeof(std::uint32_t));
@@ -450,7 +513,23 @@ LoadedProcess ProcessLoader::load(PreparedProcessImage prepared,
         for (auto& word : words)
             word = std::bit_cast<std::uint32_t>(little_endian_word(word));
     }
-    stack_writes.push_back({ stack_pointer, std::as_bytes(std::span { words }) });
+    // The descending placements above form one contiguous string block.
+    // Prepare each stack page once per block instead of once per variable.
+    // Leave the alignment gap between the strings and the vector untouched.
+    std::string strings;
+    strings.reserve(stack_top - string_cursor);
+    const auto append = [&](const std::string& value) {
+        strings.append(value.c_str(), value.size() + 1);
+    };
+    append(apple_path);
+    for (const auto& variable : environment)
+        append(variable);
+    for (const auto& argument : arguments)
+        append(argument);
+    const std::array<AddressSpace::CopyInOperation, 2> stack_writes {{
+        { string_cursor, std::as_bytes(std::span { strings }) },
+        { stack_pointer, std::as_bytes(std::span { words }) },
+    }};
     if (!memory_.copy_in_batch(stack_writes))
         throw std::runtime_error { "failed to write initial stack vector" };
 
@@ -464,44 +543,6 @@ LoadedProcess ProcessLoader::load(PreparedProcessImage prepared,
         stack_pointer,
         main_header,
     };
-}
-
-ProcessImageLoader::ResolvedInvocation ProcessImageLoader::resolve_invocation(
-    std::string guest_executable, std::vector<std::string> arguments) const
-{
-    if (arguments.empty()) {
-        arguments.push_back(guest_executable);
-    }
-    auto mapped_executable = guest_executable;
-    auto host = host_path(mapped_executable);
-    std::shared_ptr<const MachOImage> cached;
-    for (std::size_t depth = 0; depth < maximum_interpreter_depth; ++depth) {
-        const auto directive = read_interpreter_directive(host, architecture_, cached);
-        if (!directive) {
-            break;
-        }
-        std::vector<std::string> interpreter_arguments;
-        interpreter_arguments.reserve(arguments.size() + 2U);
-        interpreter_arguments.push_back(directive->path);
-        if (directive->argument) {
-            interpreter_arguments.push_back(*directive->argument);
-        }
-        interpreter_arguments.push_back(mapped_executable);
-        if (arguments.size() > 1U) {
-            interpreter_arguments.insert(interpreter_arguments.end(),
-                arguments.begin() + 1, arguments.end());
-        }
-        arguments = std::move(interpreter_arguments);
-        mapped_executable = directive->path;
-        host = host_path(mapped_executable);
-        if (depth + 1U == maximum_interpreter_depth &&
-            read_interpreter_directive(host, architecture_, cached)) {
-            throw std::runtime_error { "interpreter nesting limit exceeded: " +
-                                       guest_executable };
-        }
-    }
-    return ResolvedInvocation { std::move(mapped_executable),
-        std::move(arguments), std::move(host), std::move(cached) };
 }
 
 bool ProcessLoader::validate(std::string guest_executable) const

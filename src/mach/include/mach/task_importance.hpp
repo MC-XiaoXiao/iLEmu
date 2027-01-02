@@ -122,6 +122,7 @@ public:
     void set_temporary_owner();
     bool set_watch_task(std::shared_ptr<TaskImportance> task);
     [[nodiscard]] std::shared_ptr<TaskImportance> receiver_task() const;
+    [[nodiscard]] bool receives_for(const TaskImportance* task) const;
     void set_transit(std::shared_ptr<ImportancePort> destination);
     void clear_receiver();
     void deactivate();
@@ -156,6 +157,8 @@ public:
     void retarget(std::shared_ptr<ImportanceRecipient> target);
     [[nodiscard]] bool externalize_legacy();
     [[nodiscard]] std::shared_ptr<ImportanceElement> source() const;
+    [[nodiscard]] bool has_source() const;
+    [[nodiscard]] bool targets(const ImportanceRecipient* recipient) const;
     [[nodiscard]] bool inheritance() const noexcept { return inheritance_; }
     [[nodiscard]] std::uint32_t external_refs() const;
     std::uint32_t drop_external(std::uint32_t count);
@@ -175,7 +178,13 @@ private:
     void adjust_external(std::int64_t delta);
     std::shared_ptr<ImportanceRecipient> target_;
     std::shared_ptr<ImportanceElement> source_;
-    std::shared_ptr<ImportanceElement> propagation_source_;
+    // Most links propagate directly from source_. Only an inherited
+    // provenance needs a second strong reference to the sender task.
+    std::shared_ptr<TaskImportance> propagation_task_;
+    [[nodiscard]] ImportanceElement* propagation_source() const noexcept
+    {
+        return propagation_task_ ? propagation_task_.get() : source_.get();
+    }
     std::list<ImportanceAssertion*>::iterator source_link_;
     bool linked_ { };
     bool active_ { true };

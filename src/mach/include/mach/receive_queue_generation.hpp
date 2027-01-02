@@ -85,9 +85,22 @@ public:
         virtual ~Notifier() = default;
         virtual void notify() noexcept = 0;
     };
-    struct DirtyStamp {
+    // A bucket pins just the publication cell, never the subscription or
+    // its reverse pages. Checking the weak owner's expiry needs no promotion.
+    // A concurrent retirement can at most post a late, lifetime-safe signal.
+    struct DirtyStamp;
+    struct Publication {
+        std::weak_ptr<DirtyStamp> owner;
         std::atomic_uint64_t generation { };
         std::shared_ptr<Notifier> notifier;
+
+        void reset(std::uint64_t stamp) noexcept
+        {
+            generation.store(stamp, std::memory_order_release);
+        }
+    };
+    struct DirtyStamp {
+        std::shared_ptr<Publication> publication { std::make_shared<Publication>() };
 
         // Writer-only reverse indices follow the stamp across subscription
         // moves. A sole listener occupies slot zero, requiring no page.
@@ -128,7 +141,7 @@ public:
                 source_id = 0;
                 mask.reset();
             }
-            dirty->notifier = notifier;
+            dirty->publication->notifier = notifier;
         }
     };
 
@@ -146,7 +159,7 @@ public:
     {
         const auto stamp = snapshot();
         if (subscribed(task, mask)) {
-            task.dirty->generation.store(stamp, std::memory_order_release);
+            task.dirty->publication->reset(stamp);
             return;
         }
         update_subscription(task, mask, stamp);
@@ -177,7 +190,7 @@ public:
     {
         return !matches(task) ||
             topology_.load(std::memory_order_acquire) > observed ||
-            task.dirty->generation.load(std::memory_order_acquire) > observed;
+            task.dirty->publication->generation.load(std::memory_order_acquire) > observed;
     }
 
     void note_enqueue(std::uint32_t object)
@@ -193,8 +206,9 @@ public:
         // generation. A scheduler consuming a dirty bit must see both.
         auto& listeners = subscribers_[changed_bucket];
         for (std::size_t i = 0; i < listeners.size();) {
-            if (const auto dirty = listeners[i].lock()) {
-                dirty->generation.store(next, std::memory_order_release);
+            const auto& cell = listeners[i];
+            if (!cell->owner.expired()) {
+                cell->generation.store(next, std::memory_order_release);
                 ++i;
             } else {
                 remove_listener(changed_bucket, i);
@@ -202,8 +216,8 @@ public:
         }
         global_.store(next, std::memory_order_release);
         for (const auto& listener : listeners) {
-            if (const auto dirty = listener.lock(); dirty && dirty->notifier)
-                dirty->notifier->notify();
+            if (const auto& notifier = listener->notifier)
+                notifier->notify();
         }
         completed_global_.store(next, std::memory_order_release);
     }
@@ -236,14 +250,27 @@ public:
     [[nodiscard]] std::uint64_t snapshot_with_topology(
         std::uint32_t object, std::uint64_t topology) const noexcept
     {
-        return std::max(topology,
-            objects_[bucket(object)].load(std::memory_order_acquire));
+        return bucket_snapshot(bucket(object), topology);
+    }
+
+    [[nodiscard]] std::uint64_t bucket_snapshot(
+        std::size_t index, std::uint64_t topology) const noexcept
+    {
+        const auto stamp = objects_[index].load(std::memory_order_acquire);
+        return stamp > topology ? stamp : topology;
+    }
+
+    // A cached negative stamp is max(topology, bucket). Once topology
+    // exceeds the observation there is no reason to touch the bucket.
+    [[nodiscard]] bool bucket_current(std::size_t index, std::uint64_t topology,
+        std::uint64_t observed) const noexcept
+    {
+        return observed >= topology && bucket_snapshot(index, topology) == observed;
     }
 
     [[nodiscard]] std::uint64_t snapshot(std::uint32_t object) const
     {
-        return std::max(topology_.load(std::memory_order_acquire),
-            objects_[bucket(object)].load(std::memory_order_acquire));
+        return bucket_snapshot(bucket(object), topology_snapshot());
     }
 
     [[nodiscard]] std::uint64_t latest(const DependencyMask& mask) const noexcept
@@ -264,13 +291,24 @@ public:
         std::size_t& count) const noexcept
     {
         count = 0;
-        const auto current = snapshot();
-        if (current == observed)
+        return visit_changed_buckets(observed, snapshot(), [&](std::uint16_t bucket) {
+            if (count == buckets.size())
+                return false;
+            buckets[count++] = bucket;
             return true;
-        if (current < observed || topology_.load(std::memory_order_acquire) > observed)
-            return false;
-        const auto distance = current - observed;
-        if (distance > std::min(journal_size, buckets.size()))
+        });
+    }
+
+    // The visitor only gathers candidate indices. A failed traversal must
+    // discard the entire list, including any prefix delivered to the visitor.
+    template<class Visitor>
+    [[nodiscard]] bool visit_changed_buckets(std::uint64_t observed,
+        std::uint64_t sampled, Visitor&& visit) const noexcept
+    {
+        if (sampled == observed)
+            return true;
+        const auto distance = sampled - observed;
+        if (sampled < observed || distance > journal_size || topology_changed_since(observed))
             return false;
         DependencyMask seen;
         for (std::uint64_t offset = 1; offset <= distance; ++offset) {
@@ -282,7 +320,8 @@ public:
             const auto changed = static_cast<std::uint16_t>(record & (bucket_count - 1));
             if (!seen.test(changed)) {
                 seen.set(changed);
-                buckets[count++] = changed;
+                if (!visit(changed))
+                    return false;
             }
         }
         return true;
@@ -340,9 +379,10 @@ private:
         if (!task.dirty || task.source) {
             auto fresh = std::make_shared<DirtyStamp>();
             if (task.dirty)
-                fresh->notifier = task.dirty->notifier;
+                fresh->publication->notifier = task.dirty->publication->notifier;
             task.dirty = std::move(fresh);
         }
+        task.dirty->publication->owner = task.dirty;
         task.mask.reset();
         task.source = this;
         task.source_id = instance_id_;
@@ -351,7 +391,7 @@ private:
 
     void apply_mask(Subscription& task, const DependencyMask& mask, std::uint64_t stamp)
     {
-        task.dirty->generation.store(stamp, std::memory_order_release);
+        task.dirty->publication->reset(stamp);
         for (auto active = mask.summary | task.mask.summary; active; active &= active - 1) {
             const auto w = static_cast<std::size_t>(std::countr_zero(active));
             const auto old = task.mask.word(w);
@@ -374,11 +414,11 @@ private:
         if (listeners.size() >= 16 && listeners.size() == listeners.capacity()) {
             // Bound expired entries even for buckets never enqueued.
             for (auto i = listeners.size(); i-- > 0;)
-                if (listeners[i].expired())
+                if (listeners[i]->owner.expired())
                     remove_listener(index, i);
         }
         task.dirty->set_position(index, listeners.size());
-        listeners.emplace_back(task.dirty);
+        listeners.push_back(task.dirty->publication);
         // Each set bit owns exactly one slot, even if a later allocation fails.
         task.mask.set(index);
     }
@@ -389,7 +429,7 @@ private:
         if (slot != listeners.size() - 1) {
             listeners[slot] = std::move(listeners.back());
             // The old tail had a nonzero index, so its page already exists.
-            if (const auto moved = listeners[slot].lock())
+            if (const auto moved = listeners[slot]->owner.lock())
                 moved->set_position(index, slot);
         }
         listeners.pop_back();
@@ -397,7 +437,7 @@ private:
 
     static inline std::atomic_uint64_t next_instance_id_ { 1 };
     std::uint64_t instance_id_ { next_instance_id_.fetch_add(1U, std::memory_order_relaxed) };
-    std::array<std::vector<std::weak_ptr<DirtyStamp>>, bucket_count> subscribers_;
+    std::array<std::vector<std::shared_ptr<Publication>>, bucket_count> subscribers_;
     std::atomic_uint64_t global_ { 1 };
     std::atomic_uint64_t completed_global_ { 1 };
     std::atomic_uint64_t topology_ { 1 };

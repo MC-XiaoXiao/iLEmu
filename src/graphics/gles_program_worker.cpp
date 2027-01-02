@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "../host/graphics/vulkan_program_transfer.hpp"
 #include "foundation/android_thread_affinity.hpp"
 #include "graphics/frame_work_counters.hpp"
+#include "graphics/gles_clip_position.hpp"
+#include "graphics/gles_vertex_format.hpp"
 #include "gles_camera_scanout.hpp"
+#include "gles_shader_scan.hpp"
 #include "graphics/program_target_cache.hpp"
 #include "graphics/gles_prepared_textures.hpp"
 #include "graphics/gles_program_renderer.hpp"
 #include "graphics/gles_renderer_owner.hpp"
+#if defined(__ANDROID__)
+#include "graphics/surface_store.hpp"
+#include <android/trace.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -17,6 +25,7 @@
 #include <cstring>
 #include <deque>
 #include <iterator>
+#include <memory_resource>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -30,10 +39,76 @@
 #endif
 
 namespace ilemu {
+#if defined(__ANDROID__)
+// Nested draw, capture and import sections share their outer command's
+// enable check. Recheck at the next independent command or guest boundary.
+struct GlesWorkTrace::State {
+    unsigned depth {};
+    bool tracing {};
+};
+GlesWorkTrace::GlesWorkTrace(const char* name)
+{
+    // Resolve Android's thread-local storage just once per scope.
+    static thread_local State state;
+    state_ = &state;
+    if (!state.depth++)
+        state.tracing = ATrace_isEnabled();
+    if (state.tracing)
+        ATrace_beginSection(name);
+}
+
+GlesWorkTrace::~GlesWorkTrace()
+{
+    if (state_->tracing)
+        ATrace_endSection();
+    --state_->depth;
+}
+#endif
+
 struct GlesWorkResult::Credits {
     // Failed capacity probes arm the next release under this same mutex.
     // Command completion always signals independently of payload credits.
     std::mutex mutex;
+    // Slots contain only freed allocation storage, never a live packet,
+    // surface, callback or receipt. Exchange gives exactly one thread
+    // ownership even if submitters race or weak observers retire late.
+    struct Blocks {
+        std::array<std::atomic<void*>, 128> slots {};
+        std::atomic<std::size_t> bytes {}, take {};
+        alignas(64) std::atomic<std::size_t> put {};
+
+        ~Blocks()
+        {
+            for (auto& slot : slots)
+                ::operator delete(slot.load(std::memory_order_relaxed));
+        }
+
+        void* acquire(std::size_t size)
+        {
+            auto extent = bytes.load(std::memory_order_relaxed);
+            if (!extent)
+                bytes.compare_exchange_strong(extent, size, std::memory_order_relaxed);
+            if (extent == size) {
+                const auto i = take.load(std::memory_order_relaxed);
+                if (auto* block = slots[i % slots.size()].exchange(nullptr, std::memory_order_acquire)) {
+                    take.store(i + 1, std::memory_order_relaxed);
+                    return block;
+                }
+            }
+            return ::operator new(size);
+        }
+
+        void release(void* block, std::size_t size) noexcept
+        {
+            if (bytes.load(std::memory_order_relaxed) == size) {
+                const auto i = put.fetch_add(1, std::memory_order_relaxed);
+                block = slots[i % slots.size()].exchange(block, std::memory_order_acq_rel);
+            }
+            if (block)
+                ::operator delete(block);
+        }
+    };
+    Blocks prepared, resident, results_storage;
     struct Mesh {
         std::vector<GlesProgramDraw::Attribute> attributes;
         std::vector<std::uint16_t> indices;
@@ -48,7 +123,9 @@ struct GlesWorkResult::Credits {
             spill.swap(draw.spill);
         }
     };
-    std::array<Mesh, 8> meshes;
+    // Keep enough empty meshes to cover a burst of queued quads even
+    // when a whole pass retires before the next producer slice.
+    std::array<Mesh, 128> meshes;
     std::size_t mesh_count {};
     std::size_t count { }, bytes { }, results { }, result_bytes { };
     std::size_t preparations { }, preparation_bytes { };
@@ -58,6 +135,35 @@ struct GlesWorkResult::Credits {
 
 namespace {
     using Credits = GlesWorkResult::Credits;
+    // allocate_shared rebinds this allocator to its control block type.
+    // Keep the pool alive even if a weak observer outlives its executor.
+    template<class T>
+    struct DrawAllocator {
+        using value_type = T;
+        std::shared_ptr<Credits> owner;
+        Credits::Blocks* blocks;
+
+        DrawAllocator(const std::shared_ptr<Credits>& storage, Credits::Blocks& pool)
+            : owner { storage }, blocks { &pool } {}
+        template<class U>
+        DrawAllocator(const DrawAllocator<U>& other) noexcept
+            : owner { other.owner }, blocks { other.blocks } {}
+
+        T* allocate(std::size_t n)
+        {
+            if (n != 1 || alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+                return std::allocator<T> {}.allocate(n);
+            return static_cast<T*>(blocks->acquire(sizeof(T)));
+        }
+        void deallocate(T* ptr, std::size_t n) noexcept
+        {
+            if (n != 1 || alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+                return std::allocator<T> {}.deallocate(ptr, n);
+            blocks->release(ptr, sizeof(T));
+        }
+        bool operator==(const DrawAllocator&) const = default;
+    };
+
     constexpr std::size_t command_limit = 256;
     constexpr std::size_t payload_limit = 64U * 1024U * 1024U;
 
@@ -87,15 +193,49 @@ namespace {
             completion_wake();
     }
 
+    // Draw teardown commonly releases both the immutable packet and its
+    // result. Return those credits with the command under a single lock.
+    // This scope exists only during destruction, never during execution.
+    // A retained packet or observer destroyed elsewhere takes the normal
+    // locked path, as does any object from a different executor.
+    struct CreditReturns {
+        Credits* owner;
+        std::size_t preparations {}, preparation_bytes {}, results {}, result_bytes {};
+        Credits::Mesh mesh {};
+
+        bool apply_locked()
+        {
+            owner->preparations -= preparations;
+            owner->preparation_bytes -= preparation_bytes;
+            owner->results -= results;
+            owner->result_bytes -= result_bytes;
+            if (mesh.attributes.capacity() && owner->mesh_count < owner->meshes.size())
+                owner->meshes[owner->mesh_count++] = std::move(mesh);
+            const bool prep = preparations && std::exchange(owner->preparation_capacity_blocked, false);
+            const bool result = results && std::exchange(owner->result_capacity_blocked, false);
+            return prep || result;
+        }
+    };
+    thread_local CreditReturns* returning_credits {};
+
     struct PayloadCredit {
         std::shared_ptr<Credits> credits;
         std::size_t bytes {};
         Credits::Mesh recycled;
 
+        PayloadCredit() = default;
+        PayloadCredit(PayloadCredit&&) noexcept = default;
         ~PayloadCredit()
         {
             if (!credits)
                 return;
+            if (auto* batch = returning_credits; batch && batch->owner == credits.get()) {
+                ++batch->preparations;
+                batch->preparation_bytes += bytes;
+                if (!batch->mesh.attributes.capacity())
+                    batch->mesh = std::move(recycled);
+                return;
+            }
             {
                 std::lock_guard lock { credits->mutex };
                 if (recycled.attributes.capacity() && credits->mesh_count < credits->meshes.size())
@@ -123,7 +263,24 @@ namespace {
         std::unique_ptr<GlesProgramRenderer> renderer;
         GlesDeferredCpuRenderer* deferred_cpu { };
         GlesPrivateTargetReuse* reuse {};
-        bool feedback {}, multiple_feedback {};
+        bool feedback {}, multiple_feedback {}, uniform_snapshots {}, resident_parameters {};
+
+        // Resolve the optional fixed-renderer interfaces only when the
+        // renderer changes. Compare ownership too, since addresses recycle.
+        std::weak_ptr<GlesRenderer> fixed_owner;
+        GlesRenderer* fixed_identity {};
+        GlesProgramDestinationCapture* destination_capture {};
+        GlesProgramBatchPublisher* batch_publisher {};
+        void select_fixed(const std::shared_ptr<GlesRenderer>& fixed)
+        {
+            if (fixed_identity == fixed.get() && !fixed_owner.owner_before(fixed) &&
+                !fixed.owner_before(fixed_owner))
+                return;
+            fixed_owner = fixed;
+            fixed_identity = fixed.get();
+            destination_capture = dynamic_cast<GlesProgramDestinationCapture*>(fixed.get());
+            batch_publisher = dynamic_cast<GlesProgramBatchPublisher*>(fixed.get());
+        }
         // FIFO-only. A pre-mutation rejection leaves the native attachment
         // at the predecessor of the rejected chain.
         struct Rejection {
@@ -146,11 +303,51 @@ namespace {
         std::shared_ptr<const CameraScanout> camera;
         GlesRenderTargetKey camera_target { };
         ProgramSampleCache samples;
+#if defined(__ANDROID__)
+        ProgramTargetPool<GlesProgramScratch, 2U * 1024U * 1024U> scratch_pool;
+#endif
         struct Resident {
             std::shared_ptr<GlesProgramTarget> shared_target;
-            bool inverted_vertical { }, failed { };
+#if defined(__ANDROID__)
+            std::shared_ptr<GlesProgramScratch> scratch;
+            // Borrowed from shared_target for the lifetime of this entry.
+            GlesProgramImageState* image_state {};
+#endif
+            bool failed { };
         };
         std::map<GlesRenderTargetKey, Resident> resident_targets;
+        // Map nodes stay stable on insertion. All removals go through take().
+        GlesRenderTargetKey recent_key {};
+        Resident* recent {};
+        Resident& destination(GlesRenderTargetKey key)
+        {
+            if (!recent || key != recent_key) {
+                recent = &resident_targets[key];
+                recent_key = key;
+            }
+            return *recent;
+        }
+        GlesRenderTargetKey sample_key {};
+        const Resident* sample {};
+        bool can_sample(GlesRenderTargetKey key)
+        {
+            if (!sample || sample_key != key) {
+                const auto found = resident_targets.find(key);
+                if (found == resident_targets.end())
+                    return false;
+                sample_key = key;
+                sample = &found->second;
+            }
+            return !sample->failed;
+        }
+        auto take(GlesRenderTargetKey key)
+        {
+            if (key == sample_key)
+                sample = nullptr;
+            if (key == recent_key)
+                recent = nullptr;
+            return resident_targets.extract(key);
+        }
     };
 
     struct CommandScheduling {
@@ -220,6 +417,33 @@ namespace {
                 *next = std::move(credits_->meshes[--credits_->mesh_count]);
             return true;
         }
+        // Render captures live in the result allocation. Use a typed thunk
+        // instead of creating and destroying a std::function on every draw.
+        // Reset after publication to break the packet -> receipt cycle.
+        struct RenderOps {
+            bool (*run)(GlesWorkResult&);
+            void (*release)(GlesWorkResult&);
+        };
+        template<class Execute>
+        std::shared_ptr<GlesWorkResult> submit_render(std::size_t bytes,
+            Execute execute, std::size_t command_bytes, Backend* error_owner)
+        {
+            struct RenderResult final : GlesWorkResult {
+                std::optional<Execute> callback;
+            };
+            static constexpr RenderOps ops {
+                [](GlesWorkResult& work) {
+                    return (*static_cast<RenderResult&>(work).callback)(work.frame);
+                },
+                [](GlesWorkResult& work) { static_cast<RenderResult&>(work).callback.reset(); }
+            };
+            auto result = std::allocate_shared<RenderResult>(
+                DrawAllocator<RenderResult> { credits_, credits_->results_storage });
+            result->callback.emplace(std::move(execute));
+            return submit_host(bytes, {}, command_bytes, {}, {}, {}, nullptr,
+                Emergency::None, error_owner, {}, std::move(result), &ops);
+        }
+
         std::shared_ptr<GlesWorkResult> submit_host(std::size_t bytes,
             std::function<bool(DisplayFrame&)> execute,
             std::size_t command_bytes = 0,
@@ -227,7 +451,10 @@ namespace {
             Scheduling scheduling = { },
             std::shared_ptr<const GlesWorkCompletion> predecessor = { },
             bool* defer_wake = nullptr, Emergency emergency = Emergency::None,
-            Backend* error_owner = nullptr)
+            Backend* error_owner = nullptr,
+            std::span<const ProgramPublication> publications = {},
+            std::shared_ptr<GlesWorkResult> result = {},
+            const RenderOps* render = nullptr)
         {
             const bool flush = emergency == Emergency::Flush;
             const bool deferred_readback = emergency == Emergency::DeferredReadback;
@@ -235,7 +462,8 @@ namespace {
             if ((emergency != Emergency::None && (command_bytes || write_target || scheduling.domain)) ||
                 ((deferred_discard || flush) && bytes) || bytes > payload_limit || command_bytes > payload_limit)
                 throw std::length_error { "GLES result exceeds 64 MiB" };
-            auto result = std::make_shared<GlesWorkResult>();
+            if (!result)
+                result = std::make_shared<GlesWorkResult>();
             std::function<void()> release_readback;
             if (deferred_readback) {
                 release_readback = [credits = credits_] {
@@ -246,9 +474,17 @@ namespace {
                     notify_completion();
                 };
             }
+            // A lone native publication has the command's exact status
+            // and ticket. Reuse its completion and normal write rollback.
+            const bool single_publication = !bytes && !write_target && publications.size() == 1 &&
+                publications.front().lifetime && publications.front().surface;
+            if (single_publication) {
+                write_target = publications.front().surface;
+                publications = {};
+            }
             Command command { 0, command_bytes,
                 { result, bytes, write_target, predecessor, std::move(execute), error_owner,
-                    deferred_discard ? credits_.get() : nullptr },
+                    deferred_discard ? credits_.get() : nullptr, render, single_publication },
                 std::move(scheduling) };
             std::unique_lock lock { credits_->mutex };
             if (stopping_)
@@ -268,18 +504,41 @@ namespace {
                 throw std::overflow_error { "GLES sequence space exhausted" };
             const auto sequence = next_sequence_;
             result->assign_sequence(sequence, weak_from_this());
+            // Share the FIFO ticket, but never a sibling's terminal status.
+            // The execute closure retains the batch through Work::run.
+            auto& writers = command.work.writers;
+            writers.reserve(publications.size());
+            for (const auto& item : publications) {
+                if (!item.lifetime)
+                    continue;
+                auto writer = std::make_unique<GlesWorkResult>();
+                writer->assign_sequence(sequence, weak_from_this());
+                writers.push_back({ item, std::move(writer) });
+            }
             std::shared_ptr<const GlesWorkCompletion> previous;
-            if (write_target &&
-                !write_target->begin_write(
-                    result->completion(), previous, predecessor))
-                return { };
+            std::size_t claimed = 0;
+            const auto rollback = [&] {
+                while (claimed) {
+                    auto& writer = writers[--claimed];
+                    writer.item.surface->abandon_write(writer.result->completion(), std::move(writer.prior));
+                }
+                if (write_target)
+                    write_target->abandon_write(result->completion(), std::move(previous));
+            };
+            if (write_target && !write_target->begin_write(result->completion(), previous, predecessor))
+                return {};
             command.sequence = sequence;
             try {
+                for (; claimed < writers.size(); ++claimed) {
+                    auto& writer = writers[claimed];
+                    if (!writer.item.surface->begin_write(writer.result->completion(), writer.prior)) {
+                        rollback();
+                        return {};
+                    }
+                }
                 commands_.push_back(std::move(command));
             } catch (...) {
-                if (write_target)
-                    write_target->abandon_write(
-                        result->completion(), std::move(previous));
+                rollback();
                 throw;
             }
             ++next_sequence_;
@@ -487,7 +746,9 @@ namespace {
         void spin_for_activity(std::uint64_t observed) const
         {
             const auto changed = [&] {
-                return activity_counter_.load(std::memory_order_acquire) != observed;
+                // This is only a wake hint. run() always takes the queue
+                // mutex before reading a command or deciding to sleep.
+                return activity_counter_.load(std::memory_order_relaxed) != observed;
             };
             if (changed())
                 return;
@@ -537,13 +798,21 @@ namespace {
             Backend* error_owner {}; // Retained by the draw/clear closure.
 
             Credits* discard_credit { };
+            const RenderOps* render {};
+            bool single_publication {};
+            struct PublicationWriter {
+                const ProgramPublication& item;
+                std::unique_ptr<GlesWorkResult> result;
+                std::shared_ptr<const GlesWorkCompletion> prior {};
+            };
+            std::vector<PublicationWriter> writers {};
 
             void run()
             {
                 bool success = false;
                 try {
-                    success = (!predecessor || predecessor->succeeded()) &&
-                              execute(result->frame);
+                    success = render ? render->run(*result)
+                        : (!predecessor || predecessor->succeeded()) && execute(result->frame);
                 } catch (...) {
                 }
                 if (result->frame.pixels.size() >
@@ -562,8 +831,13 @@ namespace {
                     discard_credit->deferred_discard = false;
                 }
                 // Snapshot before the next FIFO command can overwrite it.
-                result->publish(success, success && result->frame.host_surface
-                    ? result->frame.host_surface->pixel_generation() : 0);
+                for (const auto& writer : writers) {
+                    const auto& item = writer.item;
+                    writer.result->publish(item.succeeded,
+                        item.succeeded ? item.surface->pixel_generation() : 0);
+                }
+                const auto& surface = single_publication ? write_target : result->frame.host_surface;
+                result->publish(success, success && surface ? surface->pixel_generation() : 0);
             }
         };
 
@@ -657,10 +931,20 @@ namespace {
             ++frame_work.commands;
             {
                 FrameWorkTimer timer { frame_work.worker_ns };
+                const GlesWorkTrace trace { command.work.error_owner ? "GLES render command" :
+                    command.work.single_publication || !command.work.writers.empty() ? "GLES publication" :
+                    command.work.write_target ? "Graphics surface write" : "Graphics host work" };
                 command.work.run();
             }
             executing_work_sequence = 0;
-            command.work = { };
+            CreditReturns returned { credits_.get() };
+            if (command.work.render) {
+                auto* previous = std::exchange(returning_credits, &returned);
+                command.work.render->release(*command.work.result);
+                command.work = {};
+                returning_credits = previous;
+            } else
+                command.work = {};
             command.scheduling.domain.reset();
             {
                 std::unique_lock lock { credits_->mutex };
@@ -674,7 +958,7 @@ namespace {
                                                         : commands_.front().sequence - 1U;
                 retiring = owners_retiring_ != 0;
                 command_blocked = std::exchange(credits_->command_capacity_blocked, false);
-                result_blocked = credits_->result_capacity_blocked;
+                result_blocked = returned.apply_locked() || credits_->result_capacity_blocked;
                 --credits_->count;
                 credits_->bytes -= command.bytes;
                 if (assisted) {
@@ -757,7 +1041,11 @@ namespace {
         std::size_t owners_retiring_ {};
         std::shared_ptr<Credits> credits_;
         std::condition_variable available_;
-        std::deque<Command> commands_;
+        // All FIFO mutations are serialized by the credit lock. Recycle
+        // deque blocks locally instead of freeing them on the worker and
+        // allocating them again on the submitting thread.
+        std::pmr::unsynchronized_pool_resource command_storage_;
+        std::pmr::deque<Command> commands_ { &command_storage_ };
         Command* active_command_ { };
         std::weak_ptr<const GlesRenderer> last_compositor_;
         std::uint64_t next_sequence_ { 1 }, completed_sequence_ { };
@@ -841,12 +1129,16 @@ namespace {
     struct UniformSnapshot {
         std::uint32_t name {};
         std::size_t bytes {};
-        std::shared_ptr<const GlesProgramState::Program> program;
+        // A strong COW handle here would force a full uniform-vector clone
+        // on the next setter even after every queued draw had retired.
+        std::weak_ptr<const GlesProgramState::Uniforms> values;
 
         bool matches(const GlesProgramDraw& draw) const
         {
-            return program && name == draw.program && draw.state &&
-                program->uniforms.same_snapshot(draw.state->uniforms);
+            if (!bytes || name != draw.program || !draw.state)
+                return false;
+            const auto snapshot = values.lock();
+            return snapshot && snapshot->same_snapshot(draw.state->uniforms);
         }
     };
 
@@ -862,13 +1154,18 @@ namespace {
         GlesRenderTargetKey target;
         GlesProgramDraw draw;
         std::shared_ptr<const CameraScanout> camera;
-        std::shared_ptr<const GlesProgramState::Program> frozen_uniforms;
         GlesRasterState raster;
         GlesPreparedTextures textures;
         SurfaceCpuReadback target_capture;
         std::shared_ptr<GlesProgramTarget> shared_target;
         GlesRenderer::ProgramTargetLoad load { GlesRenderer::ProgramTargetLoad::Preserve };
         std::uint32_t mode;
+
+        template<class Draw>
+        DrawPacket(PayloadCredit&& reservation, Draw&& input, const GlesRasterState& state)
+            : credit { std::move(reservation) }, draw { std::forward<Draw>(input) }, raster { state }
+        {
+        }
 
         ~DrawPacket()
         {
@@ -910,6 +1207,15 @@ namespace {
 
 class GlesProgramWorker::PreparedDraw {
 public:
+    template<class Draw>
+    PreparedDraw(PayloadCredit&& reservation, Draw&& input, const GlesRasterState& state)
+        : packet { std::move(reservation), std::forward<Draw>(input), state }
+    {
+    }
+    static ProgramPublications& pending_commits(GlesProgramWorker& worker);
+    static std::shared_ptr<GlesWorkResult> publish(GlesProgramWorker& worker,
+        std::shared_ptr<GlesRenderer> renderer, std::shared_ptr<ProgramPublications> batch,
+        std::size_t bytes);
     std::weak_ptr<Backend> backend;
     // The FIFO keeps an alias to the packet subobject. Admission metadata
     // stays producer-only even if the worker starts before submit returns.
@@ -937,15 +1243,59 @@ namespace {
     // Keep uncached draws in one allocation. Clear packets and cached
     // programs do not need to construct a second, empty program object.
     struct DrawWithProgram final : PreparedDraw {
+        using PreparedDraw::PreparedDraw;
         GlesProgramState::Program program;
     };
 
+    // Keep the resident-only descriptors out of ordinary draw/clear packets.
+    struct DrawWithResident final : PreparedDraw {
+        using PreparedDraw::PreparedDraw;
+        std::array<GlesResourceStore::Texture, 2> parameters;
+    };
+
     std::shared_ptr<GlesProgramTarget> capture_shared_program_target(
-        GlesPrivateTargetReuse* reuse, GlesRenderer& fixed_renderer,
+        Backend& backend, const std::shared_ptr<GlesRenderer>& fixed, DisplayFrame& baseline,
         const std::shared_ptr<HostSurface>& surface, bool inverted, GlesRenderer::ProgramTargetLoad load,
-        bool fused = false)
+        bool allow_reuse, Backend::Resident* fused = nullptr)
     {
-        if (reuse) {
+        auto& fixed_renderer = *fixed;
+        // Texture capture precedes destination capture. Drop only the cache's
+        // immutable reference. Actual readers (including feedback aliases)
+        // and GPU submissions still pin the allocation in the Vulkan pool.
+        if (fixed_renderer.program_target_api() == GlesProgramTarget::Api::AndroidHardwareBuffer) {
+            backend.samples.erase(surface.get());
+#if defined(__ANDROID__)
+            backend.select_fixed(fixed);
+            if (auto* capture = backend.destination_capture) {
+                const auto size = surface->descriptor();
+                const bool scratch = fused && size.kind == PerfSurfaceKind::GlesRenderTarget &&
+                    std::uint64_t { size.width } * size.height <= 2U * 1024U * 1024U;
+                // A preserve load with a canonical GPU image first tries
+                // its exact AHB. Don't evict an unrelated scratch receipt
+                // just to throw it away when that handback succeeds.
+                const bool fresh = scratch && surface->initial_zero_fill();
+                if (scratch && (load == GlesRenderer::ProgramTargetLoad::Overwrite || fresh)) {
+                    fused->scratch = backend.scratch_pool.take(size.width, size.height);
+                    // A fresh private attachment can die on this FIFO without
+                    // ever crossing into Vulkan. Keep exact AHB pool hits and
+                    // all nonzero preserve loads on the normal path.
+                    if (!fused->scratch && fresh && allow_reuse && backend.reuse && inverted) {
+                        if (auto local = backend.reuse->recycle_private_target(fixed_renderer,
+                                surface, inverted, load == GlesRenderer::ProgramTargetLoad::Overwrite))
+                            return local;
+                    }
+                }
+                return capture->capture_destination(surface, inverted, load, baseline,
+                    scratch ? &fused->scratch : nullptr);
+            }
+#else
+            static_cast<void>(baseline);
+#endif
+            // Without the Android destination interface, never enter the
+            // FD recycling path below with an unclassified preserve load.
+            return fixed_renderer.capture_program_target(surface, inverted, load);
+        }
+        if (auto* reuse = allow_reuse ? backend.reuse : nullptr) {
             auto reused = reuse->reusable_private_target(fixed_renderer, *surface, inverted);
             if (!reused && fused && surface->descriptor().kind == PerfSurfaceKind::GlesRenderTarget)
                 reused = reuse->recycle_private_target(fixed_renderer, surface, inverted,
@@ -965,9 +1315,10 @@ namespace {
     std::size_t payload_bytes(const DisplayFrame& frame,
         const GlesProgramDraw& draw, const GlesRasterState& raster,
         bool read_target, GlesProgramWorker::TargetCapture capture, const UniformSnapshot* cached,
-        std::size_t& uniform_bytes, std::span<const std::uint32_t> textures)
+        std::size_t& uniform_bytes, std::size_t& borrowed_bytes,
+        std::span<const std::uint32_t> textures, bool resident_only)
     {
-        std::size_t bytes = sizeof(PreparedDraw);
+        std::size_t bytes = resident_only ? sizeof(DrawWithResident) : sizeof(PreparedDraw);
         const auto add = [&](std::size_t size, std::size_t count = 1) {
             if (count > (payload_limit - bytes) / size)
                 throw std::length_error { "GLES draw snapshot exceeds 64 MiB" };
@@ -1007,8 +1358,11 @@ namespace {
         for (const auto& attribute : draw.attributes) {
             add(sizeof(attribute));
             const auto size = attribute.buffer.empty() ? attribute.byte_count : attribute.buffer.size();
+            const auto padding = (4U - (size & 3U)) & 3U;
             add(1, size);
-            add(1, (4U - (size & 3U)) & 3U);
+            add(1, padding);
+            if (!attribute.buffer.empty())
+                borrowed_bytes += size + padding;
         }
         for (const auto& buffer : draw.uniform_buffers) {
             add(sizeof(buffer));
@@ -1020,7 +1374,8 @@ namespace {
             add(1, uniform_bytes);
         } else if (draw.state && !draw.state->uniforms.empty()) {
             const auto before = bytes;
-            add(sizeof(GlesProgramState::Program) + 2 * sizeof(void*));
+            if (!cached)
+                add(sizeof(GlesProgramState::Program) + 2 * sizeof(void*));
             for (const auto& [location, uniform] : draw.state->uniforms) {
                 static_cast<void>(location);
                 add(sizeof(uniform) + 4 * sizeof(void*));
@@ -1031,7 +1386,7 @@ namespace {
             }
             uniform_bytes = bytes - before;
         }
-        if (raster.resources)
+        if (!resident_only && raster.resources && !textures.empty())
             add(1, GlesPreparedTextures::payload_bytes(
                        *raster.resources, textures, payload_limit, &draw));
         return bytes;
@@ -1042,34 +1397,37 @@ namespace {
         Credits::Mesh* next, const DisplayFrame& frame, GlesRenderTargetKey target,
         Draw&& draw, std::uint32_t mode, const GlesRasterState& raster, const SurfaceStore& surfaces,
         bool native_display_input, bool copy_pixels,
-        UniformSnapshot* cached, std::size_t uniform_bytes, std::size_t texture_count)
+        UniformSnapshot* cached, std::size_t uniform_bytes, std::size_t borrowed_bytes,
+        std::size_t texture_count, bool resident_only)
     {
-        // Only the COW uniform handle is needed from the linked program.
+        // Reserve before allocation or moving the caller's mesh. Construct
+        // the draw and raster directly in their final storage. In particular
+        // do not zero an empty inline vertex block just to overwrite it.
+        PayloadCredit reservation;
+        if (!executor.reserve_preparation(reservation, bytes, next))
+            return {};
         static const GlesProgramState::Program empty;
         const auto* uniforms = &empty;
         std::shared_ptr<PreparedDraw> prepared;
-        const bool cacheable = cached && uniform_bytes && uniform_bytes <= uniform_cache_limit;
-        if (uniform_bytes && !cacheable) {
-            auto owned = std::make_shared<DrawWithProgram>();
-            owned->program.uniforms = draw.state->uniforms;
+        std::span<GlesResourceStore::Texture> params;
+        if (resident_only) {
+            auto owned = std::allocate_shared<DrawWithResident>(
+                DrawAllocator<DrawWithResident> { reservation.credits, reservation.credits->resident },
+                std::move(reservation), std::forward<Draw>(draw), raster);
+            params = std::span { owned->parameters }.first(texture_count);
+            prepared = std::move(owned);
+        } else if (uniform_bytes && !cached) {
+            auto owned = std::make_shared<DrawWithProgram>(
+                std::move(reservation), std::forward<Draw>(draw), raster);
+            owned->program.uniforms = owned->packet.draw.state->uniforms;
             uniforms = &owned->program;
             prepared = std::move(owned);
         } else {
-            prepared = std::make_shared<PreparedDraw>();
+            prepared = std::allocate_shared<PreparedDraw>(
+                DrawAllocator<PreparedDraw> { reservation.credits, reservation.credits->prepared },
+                std::move(reservation), std::forward<Draw>(draw), raster);
         }
         auto* packet = &prepared->packet;
-        // Pick up the next small mesh under the existing credit lock.
-        if (!executor.reserve_preparation(packet->credit, bytes, next))
-            return {};
-        if (cacheable) {
-            if (!cached->matches(draw)) {
-                auto frozen = std::make_shared<GlesProgramState::Program>();
-                frozen->uniforms = draw.state->uniforms;
-                *cached = { draw.program, uniform_bytes, std::move(frozen) };
-            }
-            packet->frozen_uniforms = cached->program;
-            uniforms = packet->frozen_uniforms.get();
-        }
         // EGL consumes owned CPU pixels. Its input preparation reads a native
         // display source or target before draw admission, without guest readers.
         if (native_display_input) {
@@ -1084,118 +1442,353 @@ namespace {
             packet->frame.pixels = frame.pixels;
         packet->target = target;
         packet->mode = mode;
-        packet->draw = std::forward<Draw>(draw);
-        packet->draw.freeze_attributes();
+        packet->draw.freeze_attributes(borrowed_bytes);
+        if (cached && uniform_bytes) {
+            packet->draw.uniform_snapshot = packet->draw.state->uniforms;
+            if (uniform_bytes <= uniform_cache_limit) {
+                const std::shared_ptr<const GlesProgramState::Uniforms> snapshot {
+                    prepared, &*packet->draw.uniform_snapshot };
+                *cached = { packet->draw.program, uniform_bytes, snapshot };
+            }
+        } else
+            packet->draw.uniform_snapshot.reset();
         packet->draw.state = uniforms;
-        packet->raster = raster;
-        if (raster.resources)
+        packet->draw.frozen_texture_count = static_cast<std::uint8_t>(texture_count);
+        packet->draw.resident_parameters = {};
+        if (resident_only) {
+            // Only EGL consumes these descriptors. Never pin the source
+            // storage or copy guest levels for an ordered resident read.
+            for (std::size_t i = 0; i < texture_count; ++i) {
+                const auto name = packet->draw.textures[i];
+                if (!name)
+                    continue;
+                const auto* source = raster.resources->texture(name);
+                if (!source)
+                    continue;
+                static_cast<GlesResourceStore::TextureParameters&>(params[i]) = *source;
+                params[i].name = name;
+                params[i].target = source->target;
+            }
+            packet->draw.resident_parameters = params;
+        } else if (raster.resources && texture_count) {
             packet->textures = GlesPreparedTextures { *raster.resources,
                 std::span { packet->draw.textures }.first(texture_count), surfaces, &packet->draw };
+        }
         packet->raster.resources = &packet->textures.resources();
+#if defined(__ANDROID__)
+        auto& frozen = packet->draw;
+        frozen.generation_cached_units = 0;
+        for (std::size_t unit = 0; unit < std::min(texture_count, frozen.sampled_images.size()); ++unit) {
+            if (!frozen.textures[unit] || frozen.resident_sample_targets[unit] != GlesRenderTargetKey{})
+                continue;
+            const auto* texture = packet->textures.resources().texture(frozen.textures[unit]);
+            if (!texture || texture->levels.size() != 1)
+                continue;
+            const auto& image = texture->levels.begin()->second;
+            if (!image.host_surface || !image.argb_generation || image.argb_generation != image.host_generation)
+                continue;
+            if (image.surface_id) {
+                const auto backing = surfaces.provenance(*image.surface_id);
+                if (!backing || backing->client_memory)
+                    continue;
+            }
+            frozen.generation_cached_units |= 1U << unit;
+        }
+#endif
         return prepared;
+    }
+
+    // Accept straight-line local initializers before the sole ES2 output.
+    // No helper bodies, macros, comments, other built-ins or extra outputs.
+    // A comparison in place of the assignment must not pass this check.
+    std::string_view single_fragment_assignment(std::string_view source)
+    {
+        const auto body = source.find('{');
+        if (body == source.npos || source.find_first_of("#/\\\r") != source.npos ||
+            source.find('\0') != source.npos || source.find("gl_") < body ||
+            source.find("discard") != source.npos)
+            return {};
+        shader::Cursor cursor { source.substr(body + 1) };
+        for (;;) {
+            auto local = cursor;
+            local.spaces();
+            local.precision();
+            const auto type = local.word();
+            if (type != "vec4" && type != "vec3" && type != "vec2" && type != "float")
+                break;
+            if (!local.spaces() || local.word().empty() || !local.token("="))
+                return {};
+            const auto end = local.rest.find_first_of(";{}");
+            if (end == local.rest.npos || local.rest[end] != ';' ||
+                local.rest.substr(0, end).find("gl_") != source.npos)
+                return {};
+            local.rest.remove_prefix(end + 1);
+            cursor = local;
+        }
+        if (!cursor.token("gl_FragColor") && !(cursor.token("gl_FragData") &&
+                cursor.token("[") && cursor.token("0") && cursor.token("]")))
+            return {};
+        if (!cursor.token("=") || cursor.take("=") || cursor.rest.find("gl_") != source.npos)
+            return {};
+        const auto end = cursor.rest.find_first_of(";{}");
+        if (end == cursor.rest.npos || cursor.rest[end] != ';')
+            return {};
+        const auto expression = cursor.rest.substr(0, end);
+        cursor.rest.remove_prefix(end + 1);
+        if (!cursor.token("}"))
+            return {};
+        cursor.spaces();
+        return cursor.rest.empty() ? expression : std::string_view {};
+    }
+
+    // For a linked vec4 constructor, a final scalar literal supplies alpha.
+    // Require the entire RHS, so a later multiply or swizzle cannot undo it.
+    bool literal_opaque_alpha(std::string_view expression)
+    {
+        shader::Cursor cursor { expression };
+        if (!cursor.token("vec4") || !cursor.token("("))
+            return false;
+        std::size_t argument = 0;
+        unsigned depth = 0;
+        for (std::size_t i = 0; i < cursor.rest.size(); ++i) {
+            const auto c = cursor.rest[i];
+            if (c == '(')
+                ++depth;
+            else if (c == ',' && !depth)
+                argument = i + 1;
+            else if (c == ')') {
+                if (depth) {
+                    --depth;
+                    continue;
+                }
+                shader::Cursor alpha { cursor.rest.substr(argument) };
+                if (!alpha.number("1") || !alpha.token(")"))
+                    return false;
+                alpha.spaces();
+                return alpha.rest.empty();
+            }
+        }
+        return false;
     }
 } // namespace
 
 bool GlesProgramDraw::overwrites_color(const DisplayFrame& frame,
     std::uint32_t mode, const GlesRasterState& raster) const
 {
-    const bool triangles = mode == gles_abi::triangles;
-    const bool strip = mode == gles_abi::triangle_strip;
-    if (!state || !state->interface_profile.unconditional_color_write ||
-        !frame.width || !frame.height ||
-        (!triangles && !strip && mode != gles_abi::triangle_fan) ||
-        instance_count != 1 || vertex_count != (triangles ? 6U : 4U) ||
-        (!indices.empty() && !indices_u32.empty()) || primary_slot ||
-        !color_outputs.empty() || depth_test || raster.depth.test ||
-        raster.stencil_test || raster.blend_enabled || raster.cull_enabled ||
-        raster.alpha_test.function != gles_abi::always || raster.viewport_x ||
-        raster.viewport_y || raster.viewport_width != frame.width ||
-        raster.viewport_height != frame.height ||
-        std::ranges::find(raster.color_mask, false) != raster.color_mask.end())
+    if (!frame.width || !frame.height || primary_slot || !color_outputs.empty() ||
+        !feedback_samples.empty() || std::ranges::find(raster.color_mask, false) != raster.color_mask.end())
         return false;
     const auto& box = raster.scissor_box;
     if (raster.scissor_enabled && (box[0] > 0 || box[1] > 0 ||
             std::int64_t { box[0] } + box[2] < frame.width ||
             std::int64_t { box[1] } + box[3] < frame.height))
         return false;
+    if (clear_argb)
+        return true; // glClear ignores viewport and fragment tests.
+    const bool triangles = mode == gles_abi::triangles;
+    const bool strip = mode == gles_abi::triangle_strip;
+    const auto quad_vertices = triangles ? 6U : 4U;
+    // Some CA passes leave blending enabled with copy factors. Both
+    // channels must be independent of the destination, including alpha.
+    const auto copy_blend = [&](bool opaque) {
+        const auto replaces = [opaque](std::uint32_t source, std::uint32_t destination, bool alpha) {
+            // Source-only modulation still replaces the old pixels. Never
+            // admit DST_* or SRC_ALPHA_SATURATE as a source factor.
+            const bool independent = source == gles_abi::one || source == gles_abi::source_alpha ||
+                source == gles_abi::one_minus_source_alpha || source == gles_abi::source_color ||
+                source == gles_abi::one_minus_source_color;
+            return independent && (destination == gles_abi::zero ||
+                (opaque && (destination == gles_abi::one_minus_source_alpha ||
+                    (alpha && destination == gles_abi::one_minus_source_color))));
+        };
+        const auto arithmetic = [](std::uint32_t equation) {
+            return equation == gles_abi::func_add || equation == gles_abi::func_subtract ||
+                equation == gles_abi::func_reverse_subtract;
+        };
+        return replaces(raster.blend_source, raster.blend_destination, false) &&
+            (!raster.blend_alpha || replaces((*raster.blend_alpha)[0], (*raster.blend_alpha)[1], true)) &&
+            arithmetic(raster.blend_equation_rgb) && arithmetic(raster.blend_equation_alpha);
+    };
+    // A stencil-writing pass can still paint every pixel. Require consistent
+    // draw/raster state and no rejecting comparison on either face.
+    const bool stencil_rejects = stencil_test != raster.stencil_test ||
+        (stencil_test && stencil_attachment &&
+            (raster.stencil_func_front != gles_abi::always || raster.stencil_func_back != gles_abi::always));
+    if (!state || state->interface_profile.framebuffer_fetch ||
+        (!triangles && !strip && mode != gles_abi::triangle_fan) ||
+        instance_count != 1 || vertex_count < quad_vertices ||
+        (!indices.empty() && !indices_u32.empty()) || (depth_test && depth_function != gles_abi::always) ||
+        (raster.depth.test && raster.depth.function != gles_abi::always) ||
+        stencil_rejects || (raster.blend_enabled && !copy_blend(true)) || raster.cull_enabled ||
+        raster.alpha_test.function != gles_abi::always || raster.viewport_x ||
+        raster.viewport_y || raster.viewport_width != frame.width ||
+        raster.viewport_height != frame.height)
+        return false;
+    auto position = state->draw_attributes.position;
+    bool direct_position = false;
+    const bool need_opaque = raster.blend_enabled && !copy_blend(state->interface_profile.opaque_texture_copy);
+    if (!state->interface_profile.unconditional_color_write || need_opaque) {
+        // ES2 has two spellings for the sole output. Reuse the strict shader
+        // proof (including highp position, directives and discard exclusions)
+        // for filtered gl_FragColor expressions. Never infer coverage from
+        // a sampler name, filter profile or the texture's alpha.
+        constexpr std::string_view output = "gl_FragColor";
+        const auto& source = state->fragment_source;
+        if (source.size() + state->vertex_source.size() > shader::max_source_bytes)
+            return false;
+        // Repeated passes normally share a program. Key by exact sources
+        // so a relink or recycled guest name cannot inherit an old proof.
+        struct Proof {
+            std::string vertex, fragment;
+            bool writes {};
+            std::string clip_attribute;
+            bool matrix {}, opaque {};
+        };
+        static thread_local Proof last;
+        if (last.fragment != source || last.vertex != state->vertex_source) {
+            last = { state->vertex_source, source, false, {}, false, false };
+            const auto expression = single_fragment_assignment(source);
+            last.opaque = literal_opaque_alpha(expression);
+            const auto pos = source.find(output);
+            if (pos != source.npos && source.find(output, pos + output.size()) == source.npos &&
+                source.find("gl_FragData") == source.npos) {
+                auto normalized = source;
+                normalized.replace(pos, output.size(), "gl_FragData[0]");
+                last.writes = shader::cached_profile(last.vertex, normalized)->unconditional_color_write;
+            }
+            // Color-only and alternate textured quads need not declare the
+            // compositor's exact texcoord0_0 expression.
+            // Reject preprocessing, comments, helpers and all extra statements.
+            // The position verifier checks declarations, control flow, scope
+            // and writes independently of attribute names or binding indices.
+            if (!last.writes && !expression.empty()) {
+                if (const auto clip = gles_clip_position_attribute(last.vertex)) {
+                    last.clip_attribute = clip->name;
+                    last.matrix = clip->matrix_position;
+                }
+            }
+        }
+        if (need_opaque && !last.opaque)
+            return false;
+        if (!state->interface_profile.unconditional_color_write && !last.writes) {
+            const auto found = state->attributes.find(last.clip_attribute);
+            if (last.clip_attribute.empty() || found == state->attributes.end())
+                return false;
+            position = found->second;
+            direct_position = !last.matrix;
+        }
+    }
     const auto* uniform = state->uniform_at(state->draw_uniforms.vertex_matrix);
-    if (!uniform || uniform->name != "vertex_matrix" || uniform->type != 0x8b5cU ||
-        uniform->values.size() != 16 || !state->draw_attributes.position ||
-        state->interface_profile.position_attribute != "vertex_position")
+    if (!position || (!direct_position && (!uniform || uniform->name != "vertex_matrix" ||
+            uniform->type != 0x8b5cU || uniform->values.size() != 16 ||
+            state->interface_profile.position_attribute != "vertex_position")))
         return false;
     // Some GPUs flush subnormal operands to zero. A large operand on the
     // other side of the multiply can make this a coverage-sized error.
     const auto supported = [](float v) {
         return std::isfinite(v) && std::fpclassify(v) != FP_SUBNORMAL;
     };
-    const auto& m = uniform->values;
+    static constexpr std::array<float, 16> identity { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const auto m = direct_position ? std::span<const float> { identity } : std::span<const float> { uniform->values };
+    // Affine XY only. A constant orthographic Z translation must stay
+    // inside the clip volume. Perspective and Z-dependent XY are excluded.
+    const bool exchanged = std::abs(static_cast<double>(m[1]) * m[4]) >
+        std::abs(static_cast<double>(m[0]) * m[5]);
     for (unsigned i = 0; i < 16; ++i) {
-        if (!supported(m[i]) ||
-            (i != 0 && i != 5 && i != 12 && i != 13 && m[i] != (i == 15 ? 1.F : 0.F)))
+        const bool xy = i == 0 || i == 1 || i == 4 || i == 5;
+        if (!supported(m[i]) || (i == 14 && std::abs(m[i]) > 1) ||
+            (!xy && i != 10 && i != 12 && i != 13 && i != 14 && m[i] != (i == 15 ? 1.F : 0.F)))
             return false;
     }
-    const auto a = std::ranges::find(attributes, *state->draw_attributes.position,
+    const auto a = std::ranges::find(attributes, *position,
         &Attribute::location);
     if (a == attributes.end() || a->size < 2 || a->size > 4 ||
-        a->type != gles_abi::float_type || a->integer || a->divisor)
+        a->integer || a->divisor ||
+        (a->type != gles_abi::float_type && a->type != gles_abi::half_float &&
+            a->type != gles_abi::unsigned_short && a->type != gles_abi::unsigned_byte &&
+            (a->normalized || (a->type != gles_abi::short_type && a->type != gles_abi::byte))) ||
+        std::any_of(std::next(a), attributes.end(),
+            [&](const auto& other) { return other.location == a->location; }))
         return false;
-    const auto width = a->size * sizeof(float);
+    const auto width = gles_vertex_width(a->type, a->size);
     const auto stride = a->stride ? a->stride : width;
     const auto bytes = bytes_for(*a);
-    const bool indexed = !indices.empty() || !indices_u32.empty();
-    const auto points = indexed ? 4U : vertex_count;
-    if (stride < width || bytes.size() < width ||
-        (bytes.size() - width) / stride < points - 1)
+    if (!width || stride < width || bytes.size() < width ||
+        (!indices.empty() && indices.size() != vertex_count) ||
+        (!indices_u32.empty() && indices_u32.size() != vertex_count))
         return false;
 
+    // Test the first two triangles, including reordered indices and seam
+    // vertices. Once they replace every pixel, subsequent primitives in
+    // the same batch cannot reintroduce the original destination.
     using Order = std::array<unsigned, 6>;
-    Order order =
-        strip ? Order { 0, 1, 2, 2, 1, 3 } : Order { 0, 1, 2, 0, 2, 3 };
-    if (indexed) {
-        const auto valid = [&](const auto& elements) {
-            if (!triangles)
-                return std::ranges::equal(
-                    elements, std::array { 0U, 1U, 2U, 3U });
-            if (elements.size() != order.size())
-                return false;
-            std::ranges::copy(elements, order.begin());
-            return order == Order { 0, 1, 2, 2, 3, 0 } ||
-                   order == Order { 0, 1, 2, 1, 3, 2 } ||
-                   order == Order { 0, 1, 2, 0, 2, 3 } ||
-                   order == Order { 0, 1, 2, 3, 2, 1 };
-        };
-        if (!(indices.empty() ? valid(indices_u32) : valid(indices)))
+    const Order order = triangles ? Order { 0, 1, 2, 3, 4, 5 }
+        : strip ? Order { 0, 1, 2, 2, 1, 3 } : Order { 0, 1, 2, 0, 2, 3 };
+    std::array<std::array<float, 4>, 6> p {};
+    const auto quad = std::span { p }.first(quad_vertices);
+    for (unsigned i = 0; i < quad_vertices; ++i) {
+        const auto index = !indices.empty() ? indices[i] : !indices_u32.empty() ? indices_u32[i] : i;
+        if (index > (bytes.size() - width) / stride)
             return false;
-    } else if (triangles) {
-        order = { 0, 1, 2, 3, 4, 5 };
-    }
-
-    std::array<std::array<float, 4>, 6> p { };
-    for (unsigned i = 0; i < points; ++i) {
         p[i][3] = 1;
-        std::memcpy(p[i].data(), bytes.data() + i * stride, width);
+        const auto vertex = bytes.subspan(std::size_t { index } * stride, width);
+        if (a->type == gles_abi::float_type)
+            std::memcpy(p[i].data(), vertex.data(), width);
+        else if (!decode_gles_vertex(vertex, std::span { p[i] }.first(a->size), a->type, a->normalized))
+            return false;
+        // Only exact UNORM endpoints and normal half values are portable
+        // across vertex fetch implementations.
+        if (a->type == gles_abi::half_float) {
+            if (std::ranges::any_of(p[i], [](float v) { return v != 0 && std::abs(v) < 0x1p-14F; }))
+                return false;
+        } else if (a->normalized && a->type != gles_abi::float_type &&
+            std::ranges::any_of(p[i], [](float v) { return v != 0 && v != 1; }))
+            return false;
         if (p[i][3] != 1 || !std::ranges::all_of(p[i], supported))
             return false;
+        // Screen-space layers may carry a depth. With no Z contribution
+        // to XY or W, clipping is the only way it can affect coverage.
+        if (m[10] != 0 && p[i][2] != 0) {
+            const double z = static_cast<double>(m[10]) * p[i][2];
+            const double margin = std::abs(m[10]) == 1 && m[14] == 0
+                ? 0 : (1 + std::abs(z) + std::abs(m[14])) / 4096;
+            if (std::abs(z + m[14]) + margin > 1)
+                return false;
+        }
     }
     for (unsigned axis = 0; axis < 2; ++axis) {
-        const auto [lo, hi] = std::ranges::minmax(std::span { p }.first(points),
-            { }, [axis](const auto& v) { return v[axis]; });
-        const double scale = m[axis * 5], offset = m[12 + axis];
+        const auto input = exchanged ? 1U - axis : axis;
+        const auto [lo, hi] = std::ranges::minmax(quad,
+            { }, [input](const auto& v) { return v[input]; });
+        const double scale = m[input * 4 + axis], offset = m[12 + axis];
         const auto [a0, a1] =
-            std::minmax({ lo[axis] * scale, hi[axis] * scale });
-        // Highp multiply/add error including cancellation. Multiplying by
-        // +/-1 with zero translation is exact, even at large viewports.
-        const double margin = std::abs(scale) == 1 && offset == 0
-                                  ? 0
-                                  : (1 + std::max(std::abs(a0), std::abs(a1)) +
-                                        std::abs(offset)) /
-                                        4096;
+            std::minmax({ lo[input] * scale, hi[input] * scale });
+        // Bound both endpoints of each opposite edge, not just the
+        // projected bounding box. A rotated box can leave corners uncovered.
+        const auto other = 1U - input;
+        const double cross = m[other * 4 + axis];
+        double shift = 0;
+        if (cross != 0)
+            for (const auto& v : quad)
+                shift = std::max(shift, std::abs(cross * v[other]));
+        // Unit scale without translation is exact. For bounded pixel-space
+        // projections budget highp rounding in the multiply and add. Keep
+        // the wider error bound for arbitrary scales and cancellation.
+        const double magnitude = std::max(std::abs(a0), std::abs(a1));
+        const bool unit_square = std::abs(scale) == 2 && std::abs(offset) == 1 &&
+            lo[input] == 0 && hi[input] == 1;
+        const bool centered = offset == 0 && a0 == -a1;
+        const bool orthographic = shift == 0 && magnitude <= 2.01 &&
+            (centered || (std::abs(offset) == 1 && (a0 == 0 || a1 == 0))) && std::abs(scale) <= 2 &&
+            std::max(std::abs(lo[input]), std::abs(hi[input])) <= 16384;
+        const double margin = shift == 0 && (unit_square || (std::abs(scale) == 1 && offset == 0))
+            ? 0 : shift + (1 + magnitude + shift + std::abs(offset)) / (orthographic ? 32768 : 4096);
         const double inset = 0.25 / (axis ? frame.height : frame.width);
-        if (margin >= 1 || a0 + offset + margin > -1 + inset ||
+        if (magnitude > 65536 || std::abs(offset) > 65536 || a0 + offset + margin > -1 + inset ||
             a1 + offset - margin < 1 - inset)
             return false;
-        for (unsigned i = 0; i < points; ++i)
-            if (p[i][axis] != lo[axis] && p[i][axis] != hi[axis])
+        for (unsigned i = 0; i < quad_vertices; ++i)
+            if (p[i][input] != lo[input] && p[i][input] != hi[input])
                 return false;
     }
     // Each triangle must contain three different corners, and their
@@ -1217,6 +1810,11 @@ GlesWorkResult::~GlesWorkResult()
         release_credit();
     if (!credits_)
         return;
+    if (auto* batch = returning_credits; batch && batch->owner == credits_.get()) {
+        ++batch->results;
+        batch->result_bytes += credit_bytes_;
+        return;
+    }
     {
         std::lock_guard lock { credits_->mutex };
         --credits_->results;
@@ -1473,7 +2071,10 @@ struct GlesProgramWorker::State {
     std::string name;
     GlesProgramTarget::Identity target;
     bool published { }, initialized { }, dirty { };
-    std::set<std::uint32_t> linked;
+    // The same compact name range as the GLI producer. This tracks host
+    // executables independently of the guest's link/delete state.
+    std::array<std::uint32_t, 32> linked_mask {};
+    std::set<std::uint32_t> large_linked;
     // Direct-mapped and bounded independently of the number of programs.
     // Every packet is still charged its full logical uniform payload.
     std::array<UniformSnapshot, 8> uniform_cache {};
@@ -1484,8 +2085,15 @@ struct GlesProgramWorker::State {
         std::uint64_t epoch;
         std::shared_ptr<const GlesWorkCompletion> completion;
         GlesRenderTargetKey captured_target {};
+        // Keep a producer-side COW reference until reap acquires Ready.
+        // use_count() alone does not synchronize a setter with the last
+        // renderer read when the worker drops its packet concurrently.
+        GlesProgramState::Uniforms uniforms {};
     };
-    std::deque<Pending> pending;
+    std::pmr::unsynchronized_pool_resource pending_storage;
+    std::pmr::deque<Pending> pending { &pending_storage };
+    // Core-only. At most one readback batch can await a store commit.
+    ProgramPublications pending_commits;
     std::set<std::size_t> errors;
     std::map<std::size_t, std::uint64_t> epochs;
 
@@ -1499,11 +2107,14 @@ struct GlesProgramWorker::State {
     {
         while (!pending.empty()) {
             auto& entry = pending.front();
-            if (!entry.completion->ready())
-                break;
-            const auto success = entry.completion->succeeded();
-            if (!success && entry.epoch == epochs.at(entry.issuer))
-                errors.insert(entry.issuer);
+            // A successful acquire also proves readiness. If the worker
+            // completes between probes, recheck success after observing Ready.
+            if (!entry.completion->succeeded()) {
+                if (!entry.completion->ready())
+                    break;
+                if (!entry.completion->succeeded() && entry.epoch == epochs.at(entry.issuer))
+                    errors.insert(entry.issuer);
+            }
             pending.pop_front();
         }
     }
@@ -1530,6 +2141,8 @@ std::unique_ptr<GlesProgramWorker> GlesProgramWorker::begin_create(
             backend->reuse = dynamic_cast<GlesPrivateTargetReuse*>(backend->renderer.get());
             if (backend->renderer) {
                 backend->renderer->use_dedicated_thread();
+                backend->uniform_snapshots = backend->renderer->supports_uniform_snapshots();
+                backend->resident_parameters = backend->renderer->supports_resident_parameters();
                 backend->feedback = backend->renderer->supports_feedback_samples(false);
                 backend->multiple_feedback = backend->renderer->supports_feedback_samples(true);
                 info.name = std::string { backend->renderer->name() };
@@ -1589,6 +2202,7 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_flush()
     if (!state_->dirty)
         return {};
     auto result = state_->executor->submit_host(0, [backend = state_->backend](DisplayFrame&) {
+        const GlesWorkTrace trace { "EGL flush" };
         return backend->renderer->flush_commands();
     }, 0, {}, {}, {}, nullptr, ProgramExecutor::Emergency::Flush);
     if (result)
@@ -1736,10 +2350,14 @@ GlesProgramWorker::enqueue_precision(
 void GlesProgramWorker::record_program(std::uint32_t program, bool present)
 {
     invalidate_uniforms(program);
-    if (present)
-        state_->linked.insert(program);
+    if (program / 32 < state_->linked_mask.size()) {
+        auto& word = state_->linked_mask[program / 32];
+        const auto bit = 1U << (program % 32);
+        word = present ? word | bit : word & ~bit;
+    } else if (present)
+        state_->large_linked.insert(program);
     else
-        state_->linked.erase(program);
+        state_->large_linked.erase(program);
 }
 
 void GlesProgramWorker::invalidate_uniforms(std::uint32_t program)
@@ -1766,7 +2384,9 @@ void GlesProgramWorker::reuse_mesh(GlesProgramDraw& draw)
 
 bool GlesProgramWorker::contains(std::uint32_t program) const
 {
-    return state_->linked.contains(program);
+    if (program / 32 < state_->linked_mask.size())
+        return (state_->linked_mask[program / 32] & (1U << (program % 32))) != 0;
+    return state_->large_linked.contains(program);
 }
 std::shared_ptr<GlesProgramWorker::PreparedDraw>
 GlesProgramWorker::prepare_draw(const DisplayFrame& frame,
@@ -1873,23 +2493,30 @@ GlesProgramWorker::State::prepare(const DisplayFrame& frame,
     std::vector<std::uint32_t>* owned_pixels, std::uint64_t previous_sequence,
     std::shared_ptr<const DisplayFrame> retained_frame)
 {
+    const GlesWorkTrace trace { "GLES prepare draw" };
     if (!draw.state && !draw.clear_argb)
         throw std::invalid_argument { "GLES draw has no uniform state" };
-    auto* cached = draw.cache_uniforms && draw.state
+    auto* cached = draw.cache_uniforms && draw.state && initialized && backend->uniform_snapshots
         ? &uniform_cache[draw.program % uniform_cache.size()] : nullptr;
-    std::size_t uniform_bytes {};
+    std::size_t uniform_bytes {}, borrowed_bytes {};
     const auto textures = draw.texture_bindings();
-    bytes = payload_bytes(frame, draw, raster, read_target, capture, cached, uniform_bytes, textures);
+    bool resident_only = cached && raster.resources && backend->resident_parameters &&
+        !textures.empty() && textures.size() <= 2;
+    for (std::size_t i = 0; resident_only && i < textures.size(); ++i)
+        if (textures[i] && draw.resident_sample_targets[i] == GlesRenderTargetKey {})
+            resident_only = false;
+    bytes = payload_bytes(frame, draw, raster, read_target, capture, cached,
+        uniform_bytes, borrowed_bytes, textures, resident_only);
 #if defined(__ANDROID__)
     std::shared_ptr<const CameraScanout> camera;
-    if (native_target)
+    if (native_target && !draw.clear_argb)
         camera = camera_quad(frame, draw, mode, raster, surfaces);
 #endif
     const bool overwrite = native_target && read_target && draw.overwrites_color(frame, mode, raster);
     auto prepared = snapshot(*executor, bytes, draw.cache_uniforms ? &next_mesh : nullptr,
         frame, key, std::forward<Draw>(draw), mode, raster, surfaces,
         read_target && !native_target && frame.host_surface,
-        !owned_pixels && !retained_frame, cached, uniform_bytes, textures.size());
+        !owned_pixels && !retained_frame, cached, uniform_bytes, borrowed_bytes, textures.size(), resident_only);
     if (!prepared)
         return {};
     prepared->backend = backend;
@@ -1943,6 +2570,7 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
         [backend = state_->backend, packet = PreparedDraw::retain_packet(draw),
             read_target = draw->read_target, renderer = std::move(renderer),
             surface = std::move(surface), reuse_private_target](DisplayFrame&) {
+            const GlesWorkTrace trace { "GLES split input capture" };
             const bool share_images = renderer->program_target_api() !=
                     GlesProgramTarget::Api::None &&
                 renderer->program_target_identity() ==
@@ -1967,8 +2595,8 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
                     renderer->program_target_identity() ==
                         backend->renderer->program_target_identity()) {
                     packet->shared_target = capture_shared_program_target(
-                        reuse_private_target ? backend->reuse : nullptr, *renderer, surface,
-                        packet->raster.render_target_inverted_vertical, packet->load);
+                        *backend, renderer, packet->frame, surface,
+                        packet->raster.render_target_inverted_vertical, packet->load, reuse_private_target);
                     return packet->shared_target != nullptr;
                 }
                 packet->target_capture.renderer = renderer;
@@ -2200,7 +2828,7 @@ GlesProgramWorker::enqueue_deferred_cpu_readback(GlesRenderTargetKey target,
                 result->value = { 0, 0, frame.width, frame.height };
                 return true;
             }
-            auto* renderer = dynamic_cast<GlesDeferredCpuRenderer*>(backend->renderer.get());
+            auto* renderer = backend->deferred_cpu;
             return renderer && renderer->readback_deferred_cpu(frame, target, sequence, result->value);
         }, 0, { }, { }, { }, nullptr, credit == ReadbackCredit::Emergency
             ? ProgramExecutor::Emergency::DeferredReadback : ProgramExecutor::Emergency::None);
@@ -2244,6 +2872,7 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_private_draw(
 std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw_impl(
     const std::shared_ptr<PreparedDraw>& draw, DrawOutput output, PrivateTarget target)
 {
+    const GlesWorkTrace submit_trace { "GLES submit draw" };
     if (draw->accepted)
         return draw->accepted;
     const auto epoch = state_->epochs.find(draw->issuer);
@@ -2264,36 +2893,39 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw_impl(
     // case. Nothing after successful admission allocates or can lose the job.
     state_->pending.emplace_back();
     try {
-        auto result = state_->executor->submit_host(
+        auto result = state_->executor->submit_render(
             result_bytes,
             [backend = state_->backend, packet = PreparedDraw::retain_packet(draw), readback,
                 fixed = draw->deferred_renderer, surface = draw->deferred_surface,
                 first = draw->read_target, target = std::move(target)](DisplayFrame& result_frame) {
                 // Immediate ARM64 readbacks do not leave a pending target.
                 Backend::Resident transient;
-                auto& resident = readback ? transient : backend->resident_targets[packet->target];
+                auto& resident = readback ? transient : backend->destination(packet->target);
                 if (first)
                     resident = {};
                 if (resident.failed)
                     return false;
                 resident.failed = true;
-                for (const auto key : packet->draw.resident_sample_targets) {
+                for (const auto& key : packet->draw.resident_sample_targets) {
                     if (key == GlesRenderTargetKey{})
                         continue;
-                    const auto source = backend->resident_targets.find(key);
-                    if (source == backend->resident_targets.end() || source->second.failed)
+                    if (!backend->can_sample(key))
                         return false;
                 }
                 if (fixed) {
-                    if (!packet->textures.capture(fixed, &packet->draw, &backend->samples,
-                            backend->reuse, packet->target))
-                        return false;
-                    packet->textures.complete_worker_fallback();
+                    if (packet->textures.needs_capture()) {
+                        const GlesWorkTrace trace { "GLES sampled input capture" };
+                        if (!packet->textures.capture(fixed, &packet->draw, &backend->samples,
+                                backend->reuse, packet->target))
+                            return false;
+                        packet->textures.complete_worker_fallback();
+                    }
                     if (first) {
+                        const GlesWorkTrace capture_trace { "GLES destination capture" };
                         packet->frame.pixels.clear();
                         packet->shared_target = capture_shared_program_target(
-                            backend->reuse, *fixed, surface,
-                            packet->raster.render_target_inverted_vertical, packet->load, true);
+                            *backend, fixed, packet->frame, surface,
+                            packet->raster.render_target_inverted_vertical, packet->load, true, &resident);
                         if (!packet->shared_target)
                             return false;
                     }
@@ -2325,17 +2957,25 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw_impl(
                 if (backend->camera_target == packet->target)
                     backend->camera.reset();
                 FrameWorkTimer timer { frame_work.draw_ns };
+                const GlesWorkTrace trace { packet->draw.clear_argb ? "EGL initial clear" : "EGL draw" };
                 auto& renderer = *backend->renderer;
+                // A PrivateFifo command has no retained baseline credit.
+                // Keep its temporary CPU input local, including on rejection.
+                std::optional<DisplayFrame> private_input;
                 if (target.surface) {
                     // Keep the fixed renderer's storage alive even if the
                     // guest retires while this command is queued or running.
                     static_cast<void>(target.lifetime);
                     if (target.capture_native) {
-                        backend->samples.erase(target.surface.get());
+                        private_input.emplace();
+                        private_input->width = packet->frame.width;
+                        private_input->height = packet->frame.height;
+                        if (target.renderer->program_target_api() != GlesProgramTarget::Api::AndroidHardwareBuffer)
+                            backend->samples.erase(target.surface.get());
                         try {
                             packet->shared_target = capture_shared_program_target(
-                                backend->reuse, *target.renderer, target.surface,
-                                packet->raster.render_target_inverted_vertical, packet->load);
+                                *backend, target.renderer, *private_input, target.surface,
+                                packet->raster.render_target_inverted_vertical, packet->load, true);
                         } catch (...) {
                             // No shader draw ran. The CPU path can still run.
                         }
@@ -2360,20 +3000,43 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw_impl(
                         return true;
                     }
                 }
-                const auto& input = packet->input_frame();
+                const auto& input = private_input && !private_input->pixels.empty()
+                    ? *private_input : packet->input_frame();
+#if defined(__ANDROID__)
+                // A failed EGL wait consumes its fd. Drop the cached lease
+                // even if import threw, so the next draw can capture a new
+                // synchronized image. Already queued readers keep their refs.
+                struct SampleGuard {
+                    ProgramSampleCache& cache;
+                    const GlesProgramDraw& draw;
+                    bool succeeded {};
+                    ~SampleGuard()
+                    {
+                        if (!succeeded)
+                            for (const auto& image : draw.sampled_images)
+                                if (image)
+                                    cache.erase(image->surface().get());
+                    }
+                } samples { backend->samples, packet->draw };
+#endif
                 bool drawn;
                 if (packet->shared_target) {
                     drawn = renderer.draw_shared_target(input, packet->target,
                         packet->draw, packet->mode, packet->raster, packet->shared_target);
                     if (drawn) {
-                        // Capture and failed draws preserve aliases. Invalidate
-                        // sampled images only after a successful color write.
-                        if (packet->draw.clear_argb || (packet->draw.vertex_count &&
+                        // A split draw can repopulate the cache between
+                        // capture and write. A fused AHB capture above has
+                        // already erased this entry on the same serial FIFO.
+                        const bool just_erased = first && fixed &&
+                            fixed->program_target_api() == GlesProgramTarget::Api::AndroidHardwareBuffer;
+                        if (!just_erased && (packet->draw.clear_argb || (packet->draw.vertex_count &&
                                 packet->draw.instance_count && std::ranges::any_of(
-                                    packet->raster.color_mask, [](bool enabled) { return enabled; })))
+                                    packet->raster.color_mask, [](bool enabled) { return enabled; }))))
                             backend->samples.erase(packet->shared_target->surface().get());
-                        resident.shared_target = packet->shared_target;
-                        resident.inverted_vertical = packet->raster.render_target_inverted_vertical;
+                        resident.shared_target = std::move(packet->shared_target);
+#if defined(__ANDROID__)
+                        resident.image_state = renderer.image_state(*resident.shared_target);
+#endif
                     }
                     if (drawn && packet->camera) {
                         backend->camera = packet->camera;
@@ -2388,13 +3051,22 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw_impl(
                         packet->draw, packet->mode, packet->raster);
                 }
                 resident.failed = !drawn;
+#if defined(__ANDROID__)
+                samples.succeeded = drawn;
+                if (drawn && resident.image_state) {
+                    // A continuation draw invalidates the clear proof even
+                    // though it does not capture a new shared_target.
+                    resident.image_state->solid_color = packet->load == GlesRenderer::ProgramTargetLoad::Overwrite
+                        ? packet->draw.clear_argb : std::nullopt;
+                }
+#endif
                 // Capture this draw before another command can reuse its target.
                 if (!drawn || !readback)
                     return drawn;
                 if (target.surface)
                     return renderer.readback(result_frame, packet->target) &&
                         result_frame.host_surface == target.surface && result_frame.pixels.empty();
-                if (packet->owned_cpu_input && !packet->shared_target &&
+                if (packet->owned_cpu_input && !resident.shared_target &&
                     input.pixels.size() == std::size_t { input.width } * input.height) {
                     // A complete CPU baseline also permits geometry-derived
                     // bounds when the guest did not enable a scissor.
@@ -2408,13 +3080,15 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw_impl(
                 }
                 return renderer.readback(result_frame, packet->target);
             },
-            draw->bytes, {}, {}, {}, nullptr, ProgramExecutor::Emergency::None, state_->backend.get());
+            draw->bytes, state_->backend.get());
         if (!result) {
             state_->pending.pop_back();
             return { };
         }
         state_->pending.back() = { result->sequence(), draw->issuer, draw->epoch,
-            result->completion(), draw->deferred_surface ? draw->deferred_surface->key() : GlesRenderTargetKey {} };
+            result->completion(), draw->deferred_surface ? draw->deferred_surface->key() : GlesRenderTargetKey {},
+            draw->packet.draw.uniform_snapshot ? *draw->packet.draw.uniform_snapshot
+                                               : draw->packet.draw.state->uniforms };
         state_->dirty = true;
         if (draw->deferred_surface)
             draw->deferred_surface->record_read(result->completion());
@@ -2436,8 +3110,10 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_clear(
     state_->reap();
     state_->pending.emplace_back();
     try {
-        auto result = state_->executor->submit_host(0,
+        auto result = state_->executor->submit_render(0,
             [backend = state_->backend, key, color, mask, scissor_enabled, box](DisplayFrame&) {
+                FrameWorkTimer timer { frame_work.draw_ns };
+                const GlesWorkTrace trace { "EGL resident clear" };
                 auto it = backend->resident_targets.find(key);
                 if (it == backend->resident_targets.end() || it->second.failed)
                     return false;
@@ -2446,8 +3122,33 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_clear(
                 auto& resident = it->second;
                 resident.failed = true;
                 resident.failed = !backend->renderer->clear(key, color, mask, scissor_enabled, box);
+#if defined(__ANDROID__)
+                if (!resident.failed && resident.image_state) {
+                    auto& solid = resident.image_state->solid_color;
+                    solid.reset();
+                    const auto size = resident.shared_target->surface()->descriptor();
+                    const bool full = !scissor_enabled || (box[0] <= 0 && box[1] <= 0 &&
+                        std::int64_t { box[0] } + box[2] >= size.width &&
+                        std::int64_t { box[1] } + box[3] >= size.height);
+                    if (full && std::ranges::all_of(mask, [](bool bit) { return bit; })) {
+                        // The HLE supplies already rounded, optionally
+                        // premultiplied bytes. Reject any other float input.
+                        std::uint32_t argb = 0;
+                        for (const auto channel : { 3U, 0U, 1U, 2U }) {
+                            const float value = color[channel];
+                            if (!(value >= 0 && value <= 1))
+                                return true;
+                            const auto byte = static_cast<std::uint32_t>(value * 255.F + 0.5F);
+                            if (static_cast<float>(byte) / 255.F != value)
+                                return true;
+                            argb = (argb << 8U) | byte;
+                        }
+                        solid = argb;
+                    }
+                }
+#endif
                 return !resident.failed;
-            }, 0, {}, {}, {}, nullptr, ProgramExecutor::Emergency::None, state_->backend.get());
+            }, 0, state_->backend.get());
         if (!result) {
             state_->pending.pop_back();
             return {};
@@ -2470,11 +3171,15 @@ std::span<const GlesProgramDraw::ColorOutput> GlesProgramWorker::color_outputs(
 bool GlesProgramWorker::owns_target_read(GlesRenderTargetKey key,
     const GlesWorkCompletion& reader) const
 {
-    for (const auto& pending : state_->pending) {
-        if (pending.sequence >= reader.sequence())
-            return pending.completion.get() == &reader && pending.captured_target == key;
-    }
-    return false;
+    // A long blur chain can queue many draws before the first capture
+    // retires. Admissions append in sequence order, even across issuers.
+    const auto& pending = state_->pending;
+    if (pending.empty() || reader.sequence() < pending.front().sequence ||
+        reader.sequence() > pending.back().sequence)
+        return false;
+    const auto it = reader.sequence() == pending.front().sequence ? pending.begin() :
+        std::ranges::lower_bound(pending, reader.sequence(), {}, &State::Pending::sequence);
+    return it != pending.end() && it->completion.get() == &reader && it->captured_target == key;
 }
 
 bool GlesProgramWorker::has_pending_work() const noexcept
@@ -2524,12 +3229,55 @@ bool GlesProgramWorker::issuer_ready(
 bool GlesProgramWorker::enqueue_discard(GlesRenderTargetKey key)
 {
     return state_->executor->submit_host(0, [backend = state_->backend, key](DisplayFrame&) {
-        backend->resident_targets.erase(key);
+        const GlesWorkTrace trace { "EGL discard" };
+#if defined(__ANDROID__)
+        auto entry = backend->take(key);
+#else
+        backend->take(key);
+#endif
         if (backend->camera_target == key)
             backend->camera.reset();
         backend->renderer->discard_target(key);
+#if defined(__ANDROID__)
+        // All resident reads precede this discard on the very same GL
+        // stream. Published, failed and immutable sample images never enter.
+        if (!entry.empty() && !entry.mapped().failed && entry.mapped().scratch &&
+            entry.mapped().shared_target) {
+            const auto size = entry.mapped().shared_target->surface()->descriptor();
+            backend->scratch_pool.retain(entry.mapped().scratch, size.width, size.height);
+        }
+#endif
         return true;
     }) != nullptr;
+}
+
+static bool publish_target(const std::shared_ptr<Backend>& backend,
+    const std::shared_ptr<GlesRenderer>& renderer, GlesRenderTargetKey target,
+    const std::shared_ptr<HostSurface>& surface, DisplayFrame& frame,
+    std::optional<bool> submitted = {})
+{
+    auto entry = backend->take(target);
+    if (entry.empty() || entry.mapped().failed ||
+        !(submitted ? *submitted : backend->renderer->readback(frame, target))) {
+        backend->renderer->discard_target(target);
+        if (backend->camera_target == target)
+            backend->camera.reset();
+        return false;
+    }
+    auto camera = backend->camera_target == target ? std::move(backend->camera) : nullptr;
+    if (frame.host_surface) {
+        if (frame.host_surface != surface)
+            return false;
+        // Even an immediately submitted publication is not a completed
+        // FOREIGN release. Cache only the immutable acquisition returned by
+        // capture_program_samples(), never the producer's spent ready fd.
+        if (camera && backend->camera_target == target)
+            surface->set_camera_scanout(std::move(camera));
+        return true;
+    }
+    if (renderer)
+        renderer->invalidate(target);
+    return true;
 }
 
 std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_readback(
@@ -2546,33 +3294,108 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_readback(
             renderer = std::move(invalidate_renderer)](DisplayFrame& frame) {
             // Retain the core transport/native owner through GPU publication.
             static_cast<void>(target_lifetime);
-            auto entry = backend->resident_targets.extract(target);
-            if (entry.empty() || entry.mapped().failed || !backend->renderer->readback(frame, target)) {
-                backend->renderer->discard_target(target);
-                if (backend->camera_target == target)
-                    backend->camera.reset();
-                return false;
-            }
-            auto& published = entry.mapped().shared_target;
-            auto camera = backend->camera_target == target ? std::move(backend->camera) : nullptr;
-            if (frame.host_surface) {
-                if (frame.host_surface != surface)
-                    return false;
-                if (published &&
-                    published->api() == GlesProgramTarget::Api::AndroidHardwareBuffer &&
-                    published->surface() == surface) {
-                    const auto gens = surface->generations();
-                    backend->samples.put(std::move(published), gens.cpu, gens.gpu,
-                        entry.mapped().inverted_vertical);
-                }
-                if (camera && backend->camera_target == target)
-                    surface->set_camera_scanout(std::move(camera));
-                return true;
-            }
-            if (renderer)
-                renderer->invalidate(target);
-            return true;
+            return publish_target(backend, renderer, target, surface, frame);
         },
         0, shared ? surface : nullptr);
+}
+
+ProgramPublications& GlesProgramWorker::PreparedDraw::pending_commits(GlesProgramWorker& worker)
+{
+    return worker.state_->pending_commits;
+}
+
+ProgramPublications& pending_program_commits(GlesProgramWorker& worker)
+{
+    return GlesProgramWorker::PreparedDraw::pending_commits(worker);
+}
+
+std::shared_ptr<GlesWorkResult> GlesProgramWorker::PreparedDraw::publish(
+    GlesProgramWorker& worker, std::shared_ptr<GlesRenderer> renderer,
+    std::shared_ptr<ProgramPublications> batch, std::size_t bytes)
+{
+    return worker.state_->executor->submit_host(bytes,
+        [backend = worker.state_->backend, renderer = std::move(renderer), batch, bytes](DisplayFrame& output) {
+            bool success = true;
+            auto remaining = bytes / sizeof(std::uint32_t);
+            // Collect only live, matching AHBs. CPU and external-memory
+            // readbacks keep their existing per-target paths.
+            std::array<ProgramPublication*, 8> local;
+            std::vector<ProgramPublication*> multiple;
+            std::span<ProgramPublication*> imports;
+            bool defer = false;
+            backend->select_fixed(renderer);
+            if (auto* publisher = backend->batch_publisher) {
+                try {
+                    auto slots = std::span<ProgramPublication*> { local };
+                    if (batch->size() > local.size()) {
+                        multiple.resize(batch->size());
+                        slots = multiple;
+                    }
+                    std::size_t count = 0;
+                    for (auto& item : *batch) {
+                        const auto it = backend->resident_targets.find(item.key);
+                        if (it == backend->resident_targets.end() || it->second.failed)
+                            continue;
+                        const auto& image = it->second.shared_target;
+                        if (image && image->api() == GlesProgramTarget::Api::AndroidHardwareBuffer &&
+                            image->surface() == item.surface)
+                            slots[count++] = &item;
+                    }
+                    imports = slots.first(count);
+                    // Only pure IOSurface publications can join the next
+                    // compositor recording. Mixed/CPU results, private FBOs
+                    // and standalone readbacks keep the submission boundary.
+                    defer = !bytes && imports.size() == batch->size() &&
+                        std::ranges::all_of(imports, [](const auto* item) {
+                            return item->lifetime && item->surface &&
+                                item->surface->descriptor().kind == PerfSurfaceKind::CoreSurface;
+                        });
+                    if (!imports.empty() && (defer || imports.size() > 1))
+                        publisher->publish_targets(*backend->renderer, imports, defer);
+                    else
+                        imports = {};
+                } catch (...) {
+                    // An accepted fence cannot be exported again. Uncommitted
+                    // entries fail closed, while CPU siblings can still run.
+                }
+            }
+            auto next = imports.begin();
+            for (auto& item : *batch) {
+                std::optional<bool> submitted;
+                if (next != imports.end() && *next == &item) {
+                    submitted = item.succeeded;
+                    ++next;
+                }
+                try {
+                    item.succeeded = publish_target(backend, renderer, item.key, item.surface,
+                        item.frame, submitted);
+                } catch (...) {
+                    item.succeeded = false;
+                    // Every accepted entry must leave both residency tables,
+                    // even when a sibling fails publication.
+                    backend->take(item.key);
+                    if (backend->camera_target == item.key)
+                        backend->camera.reset();
+                    try { backend->renderer->discard_target(item.key); } catch (...) { }
+                }
+                // These frames live outside Work::run's single-frame budget check.
+                if (item.frame.pixels.size() > remaining) {
+                    std::vector<std::uint32_t>().swap(item.frame.pixels);
+                    item.succeeded = false;
+                }
+                remaining -= item.frame.pixels.size();
+                success &= item.succeeded;
+            }
+            if (batch->size() == 1)
+                output.host_surface = batch->front().frame.host_surface;
+            return success;
+        }, 0, {}, {}, {}, nullptr, ProgramExecutor::Emergency::None, nullptr, *batch);
+}
+
+std::shared_ptr<GlesWorkResult> enqueue_program_publications(
+    GlesProgramWorker& worker, std::shared_ptr<GlesRenderer> renderer,
+    std::shared_ptr<ProgramPublications> batch, std::size_t bytes)
+{
+    return GlesProgramWorker::PreparedDraw::publish(worker, std::move(renderer), std::move(batch), bytes);
 }
 } // namespace ilemu

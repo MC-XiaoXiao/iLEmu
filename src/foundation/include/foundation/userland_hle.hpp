@@ -86,6 +86,7 @@ public:
     [[nodiscard]] std::uint32_t allocate_data(
         std::size_t size, std::size_t alignment = alignof(std::max_align_t));
     [[nodiscard]] std::uint64_t symbol_generation() const;
+    [[nodiscard]] std::uint64_t loaded_image_generation() const;
     [[nodiscard]] std::optional<std::uint32_t> symbol_address(
         std::string_view symbol) const;
     [[nodiscard]] bool image_loaded(std::string_view image_suffix) const;
@@ -457,6 +458,8 @@ public:
     void cancel_pending_calls();
     void set_process_incarnation(std::uint64_t incarnation)
     {
+        if (process_incarnation_ != incarnation)
+            invalidate_image_queries();
         process_incarnation_ = incarnation;
     }
 
@@ -884,6 +887,8 @@ private:
             return std::hash<std::string_view> {}(suffix);
         }
     };
+    void invalidate_image_queries();
+    std::uint64_t loaded_image_generation_ {};
     MappingSnapshot<std::set<std::string, std::less<>>> loaded_images_;
     std::vector<std::shared_ptr<const Installation>> installations_;
     mutable std::unordered_map<std::string, bool, ImageSuffixHash, std::equal_to<>>

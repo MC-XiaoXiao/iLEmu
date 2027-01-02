@@ -1115,13 +1115,12 @@ UserlandHleRegistry::UserlandHleRegistry(AddressSpace& memory, Output& output,
     , routine_policy_ { routine_policy }
     , registration_names_ { RegistrationNames::acquire() }
 {
-    constexpr std::size_t initial_capacity = 768;
-    if (registration_names_->ready.load(std::memory_order_acquire)) {
-        registrations_.reserve(std::max(initial_capacity, registration_names_->sequence.size()));
-    } else {
-        registrations_.reserve(initial_capacity);
+    // The shared name sequence describes another image's bindings. Grow
+    // this image's registrations only as its own handlers are installed.
+    constexpr std::size_t initial_capacity = 64;
+    registrations_.reserve(initial_capacity);
+    if (!registration_names_->ready.load(std::memory_order_acquire))
         exact_names_.reserve(initial_capacity);
-    }
 }
 
 std::size_t UserlandHleRegistry::RegistrationHash::operator()(
@@ -2167,7 +2166,7 @@ UserlandHleRegistry::prepare_installation(const DyldSharedCache& cache,
     }
     if (std::ranges::find(installations_, result) == installations_.end()) {
         installations_.push_back(result);
-        image_loaded_cache_.clear();
+        invalidate_image_queries();
     }
     return result;
 }
@@ -2679,7 +2678,7 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
 {
     const auto path = logical_image_path;
     if (loaded_images_.write().emplace(path).second)
-        image_loaded_cache_.clear();
+        invalidate_image_queries();
     if (mapping_size == 0 ||
         file_offset >
             std::numeric_limits<std::uint64_t>::max() - mapping_size) {
@@ -3860,9 +3859,10 @@ bool UserlandHleRegistry::deliver_deferred_guest_function(
     const auto svc_entry = saved_registers[15] - svc_size;
     const auto return_gate =
         install_continuation(cpu, svc_entry | (interrupted_thumb ? 1U : 0U),
-            [saved_registers, saved_cpsr, saved_extension_registers, saved_fpscr,
+            [this, saved_registers, saved_cpsr, saved_extension_registers, saved_fpscr,
                 completion = std::move(deferred.completion)](
                 UserlandHleCall& completed) mutable {
+                const bool idle = deferred_guest_calls_.empty();
                 if (completion)
                     completion(completed);
                 completed.cpu().registers() = saved_registers;
@@ -3870,6 +3870,20 @@ bool UserlandHleRegistry::deliver_deferred_guest_function(
                 completed.cpu().extension_registers() =
                     saved_extension_registers;
                 completed.cpu().set_fpscr(saved_fpscr);
+
+                // A continuation belongs to this same interrupted receive.
+                // When there is exactly one new step, enter it with the saved
+                // state directly. Replaying the SVC between every pair of HID
+                // helpers would immediately trap back into this dispatcher.
+                if (idle && deferred_guest_calls_.size() == 1 &&
+                    !deferred_guest_calls_.front().wait_for_receive_boundary &&
+                    !completed.pending_ready_ && !completed.tail_call_address_ &&
+                    memory_.supports_native_anywhere_search() &&
+                    deliver_deferred_guest_function(completed.cpu(), completed.process_id(), 0x80U)) {
+                    const auto thumb = (completed.cpu().cpsr() & arm_thumb_state_bit) != 0;
+                    completed.tail_call_address_ = completed.cpu().registers()[15] |
+                        static_cast<std::uint32_t>(thumb);
+                }
             });
     if (!return_gate) {
         deferred_guest_calls_.push_front(std::move(deferred));
@@ -4183,6 +4197,17 @@ std::optional<std::uint32_t> UserlandHleRegistry::symbol_address(
     return std::nullopt;
 }
 
+std::uint64_t UserlandHleCall::loaded_image_generation() const
+{
+    return registry_.loaded_image_generation_;
+}
+
+void UserlandHleRegistry::invalidate_image_queries()
+{
+    ++loaded_image_generation_;
+    image_loaded_cache_.clear();
+}
+
 bool UserlandHleRegistry::image_loaded(std::string_view image_suffix) const
 {
     if (const auto cached = image_loaded_cache_.find(image_suffix);
@@ -4219,7 +4244,7 @@ bool UserlandHleRegistry::image_loaded_beneath(std::string_view directory) const
 void UserlandHleRegistry::record_loaded_image(std::string image_path)
 {
     if (loaded_images_.write().insert(std::move(image_path)).second)
-        image_loaded_cache_.clear();
+        invalidate_image_queries();
 }
 
 void UserlandHleRegistry::reset_mappings()
@@ -4234,7 +4259,7 @@ void UserlandHleRegistry::reset_mappings()
     installed_symbols_.reset();
     ++symbol_generation_;
     arm_call_images_.clear();
-    image_loaded_cache_.clear();
+    invalidate_image_queries();
     loaded_images_.reset();
     installations_.clear();
     parsed_image_cache_.reset();
@@ -4288,7 +4313,7 @@ void UserlandHleRegistry::inherit_mappings(const UserlandHleRegistry& parent)
     installed_symbols_ = parent.installed_symbols_;
     ++symbol_generation_;
     arm_call_images_ = parent.arm_call_images_;
-    image_loaded_cache_.clear();
+    invalidate_image_queries();
     loaded_images_.inherit(parent.loaded_images_);
     installations_ = parent.installations_;
     // Standalone symbol classification also depends on guest dependencies.

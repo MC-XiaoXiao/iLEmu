@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "foundation/host_file_pager.hpp"
 #include "kernel/kernel.hpp"
 #include "mach/xnu_scheduler.hpp"
 
@@ -12,7 +13,7 @@ namespace ilemu::runtime_detail {
 
 // The kernel timestamps each callback once, even when another registration
 // masks it. The scheduler retains only parks and resumptions for live frames.
-class JitFrameContinuation {
+class FrameContinuation {
     using Snapshot = CompatibilityKernel::DisplayVSyncSchedulingSnapshot;
     using Frame = Snapshot::Inflight;
     using Clock = std::chrono::steady_clock;
@@ -20,6 +21,7 @@ class JitFrameContinuation {
         Frame frame;
         HostCompletionTicket ticket;
         bool resumed { };
+        std::shared_ptr<FilePageRead> page {};
     };
     boost::container::small_vector<State, 1> states_;
 
@@ -54,13 +56,16 @@ public:
     }
 
     void park(const Snapshot& display, std::size_t processor,
-        const HostCompletionTicket& ticket, Clock::time_point now)
+        const HostCompletionTicket& ticket, Clock::time_point now,
+        const std::shared_ptr<FilePageRead>& page = {})
     {
         observe(display, now);
         retire(processor);
+        if (!ticket && !page)
+            return;
         for (const auto& frame : display.inflight)
             if (frame.processor == processor && active(frame, now))
-                states_.push_back({ frame, ticket });
+                states_.push_back({ frame, ticket, false, page });
     }
 
     [[nodiscard]] bool waiting(std::size_t processor) const
@@ -75,15 +80,18 @@ public:
     {
         remove_if([&](const State& state) {
             return state.frame.processor == processor && !state.resumed &&
-                (ticket != state.ticket || outcome == EventDelivery::TopologyChanged);
+                (ticket != state.ticket || outcome == EventDelivery::TopologyChanged ||
+                    (outcome == EventDelivery::AdvancedReparked && !next_ticket) ||
+                    (state.page && outcome == EventDelivery::CompletedRunnable && !state.page->ready()));
         });
         for (auto& state : states_) {
             if (state.frame.processor != processor || state.resumed)
                 continue;
-            if (outcome == EventDelivery::AdvancedReparked)
+            if (outcome == EventDelivery::AdvancedReparked || outcome == EventDelivery::CompletedRunnable) {
+                state.page.reset();
                 state.ticket = next_ticket;
-            else if (outcome == EventDelivery::CompletedRunnable)
-                state.resumed = true;
+                state.resumed = outcome == EventDelivery::CompletedRunnable;
+            }
         }
     }
 
@@ -102,6 +110,9 @@ public:
         return std::nullopt;
     }
 };
+
+// Retain the original name for existing JIT callers.
+using JitFrameContinuation = FrameContinuation;
 
 // A guest yield belongs to the exact frame, independently of the current
 // display owner. Neither a different submission nor a zero-tick dispatch

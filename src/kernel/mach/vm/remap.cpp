@@ -8,6 +8,7 @@
 
 #include "kernel/kernel.hpp"
 
+#include "foundation/surface_publication_gate.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "mach/mig_wire_abi.hpp"
 #include "mach/vm_map_mig_ids.hpp"
@@ -168,7 +169,8 @@ bool CompatibilityKernel::dispatch_mach_vm_remap_message(
 
     std::optional<SharedTaskMemoryRange> source;
     if (result == kern_success && *source_pid == process_.pid) {
-        source = memory_.share_mapping(source_address, *size);
+        source = *copy ? memory_.snapshot_mapping(source_address, *size)
+                       : memory_.share_mapping(source_address, *size);
     } else if (result == kern_success && task_memory_share_query_) {
         source = task_memory_share_query_(*source_pid, source_address, *size);
     }
@@ -193,6 +195,22 @@ bool CompatibilityKernel::dispatch_mach_vm_remap_message(
             memory_.native_host_load_end(target_address, *size))) {
         result = kern_no_space;
     }
+    if (result == kern_success && *copy && *source_pid != process_.pid) {
+        // The remote query exports writable aliases. Its owner cannot be
+        // write-protected through the receiving address space. Pin surfaces
+        // while copying and finish before overwriting the destination.
+        const auto originals = std::move(source->pages);
+        SurfaceCpuAccessSet surfaces;
+        source->pages.reserve(originals.size());
+        for (const auto& page : originals) {
+            if (!page || !surfaces.acquire(page->surface_publication_gate())) {
+                result = kern_invalid_address;
+                break;
+            }
+            const auto lock = page->lock_instruction_read();
+            source->pages.push_back(std::make_shared<GuestPageBacking>(*page));
+        }
+    }
     if (result == kern_success &&
         guest_region_overlaps(memory_, target_address, *size)) {
         if ((*flags & darwin::mach::vm_flags_overwrite) == 0U ||
@@ -203,12 +221,8 @@ bool CompatibilityKernel::dispatch_mach_vm_remap_message(
 
     bool mapped = false;
     if (result == kern_success) {
-        if (*copy != 0U) {
-            for (auto& page : source->pages)
-                page = std::make_shared<GuestPageBacking>(*page);
-        }
         mapped = memory_.map_shared_mapping(target_address, *source,
-            *copy != 0U ? AddressSpace::PageMappingMode::CopyOnWrite
+            *copy != 0U ? AddressSpace::PageMappingMode::Snapshot
                         : AddressSpace::PageMappingMode::Shared,
             static_cast<VmInheritance>(*inheritance));
         if (!mapped)

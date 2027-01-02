@@ -7,7 +7,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-1699.22.73/osfmk/mach/mach_vm.defs
 
 #include "kernel/kernel.hpp"
-#include "foundation/shared_page_group.hpp"
+#include "foundation/vm_purgable.hpp"
 
 #include "mach/mig_wire_abi.hpp"
 #include "mach/vm_map_mig_ids.hpp"
@@ -129,18 +129,12 @@ bool CompatibilityKernel::dispatch_mach_vm_memory_entry_message(
     entry.purgable = (*permission & map_memory_purgable) != 0;
 
     if ((*permission & map_memory_named_create) != 0) {
-        entry.object = std::make_shared<KernelSharedState::MachMemoryObject>();
         try {
-            // Child entries may expose disjoint slices before any full mapping.
-            SharedPageGroup group;
-            entry.object->pages.reserve(
-                *rounded_size / AddressSpace::page_size);
-            for (std::uint32_t offset = 0; offset < *rounded_size;
-                offset += AddressSpace::page_size) {
-                auto page = std::make_shared<GuestPageBacking>();
-                group.attach(*page);
-                entry.object->pages.push_back(std::move(page));
-            }
+            entry.object = std::make_shared<KernelSharedState::MachMemoryObject>();
+            if (entry.purgable)
+                entry.object->purgable = std::make_shared<VmPurgableObject>();
+            entry.object->pages = AddressSpace::named_memory_pages(
+                *rounded_size, entry.object->purgable);
         } catch (const std::bad_alloc&) {
             return fail_kernel(kern_resource_shortage);
         }
@@ -152,6 +146,7 @@ bool CompatibilityKernel::dispatch_mach_vm_memory_entry_message(
             return fail_kernel(kern_invalid_argument);
         }
         entry.object = parent->object;
+        entry.purgable = parent->purgable;
         entry.first_page =
             parent->first_page + *requested_offset / AddressSpace::page_size;
     } else {

@@ -157,7 +157,7 @@ void CompatibilityKernel::refresh_host_socket_watches(std::size_t processor)
         return;
     const auto kevent = pending_kevents_.find(processor);
     if (kevent != pending_kevents_.end()) {
-        const SocketWatchStamp stamp { host_poll_descriptor_generation_, host_sockets_generation_,
+        const SocketWatchStamp stamp { socket_watch_generation(), host_sockets_generation_,
             kevent->second.queue_fd };
         const auto cached = socket_watch_stamps_.find(processor);
         if (cached != socket_watch_stamps_.end() && cached->second == stamp)
@@ -206,7 +206,7 @@ void CompatibilityKernel::refresh_host_socket_watches(std::size_t processor)
     }
     update_host_socket_watches(processor, requests);
     if (kevent != pending_kevents_.end())
-        socket_watch_stamps_[processor] = { host_poll_descriptor_generation_, host_sockets_generation_,
+        socket_watch_stamps_[processor] = { socket_watch_generation(), host_sockets_generation_,
             kevent->second.queue_fd };
     else
         socket_watch_stamps_.erase(processor);

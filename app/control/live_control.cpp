@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <stdexcept>
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cmath>
@@ -27,7 +28,7 @@ namespace {
     constexpr std::size_t read_buffer_size = 4096;
     constexpr std::size_t maximum_buffered_input = 64 * 1024;
     constexpr std::int64_t default_drag_duration_ms = 300;
-    constexpr std::size_t default_drag_steps = 6;
+    constexpr std::size_t default_drag_steps = 18;
     constexpr std::int64_t maximum_drag_duration_ms = 5'000;
     constexpr std::size_t maximum_drag_steps = 64;
     constexpr std::int64_t default_tap_duration_ms = 80;
@@ -532,6 +533,9 @@ std::vector<LiveControlCommand> LiveControl::parse_line(std::string line)
                     return { error_command("drag steps must be an integer") };
                 }
                 parser >> std::ws;
+            } else if (duration_ms > 0) {
+                // Short, duration-only gestures still need a millisecond per move.
+                steps = std::min(steps, static_cast<std::size_t>(duration_ms));
             }
         }
         if (!parser.eof() ||

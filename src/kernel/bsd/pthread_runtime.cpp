@@ -9,6 +9,7 @@
 #include "kernel/darwin_pthread_runtime.hpp"
 
 #include "kernel/darwin_abi.hpp"
+#include "kernel/darwin_proc_info_abi.hpp"
 #include "device_state/pthread_contract.hpp"
 #include "kernel/kernel.hpp"
 #include "kernel/kevent_wire.hpp"
@@ -18,8 +19,10 @@
 #include "../mach/support.hpp"
 #include "support.hpp"
 
+#include <boost/container/small_vector.hpp>
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <limits>
 #include <string_view>
 #include <utility>
@@ -169,42 +172,54 @@ bool CompatibilityKernel::service_bsd_workqueue(Cpu* requesting_cpu)
         workqueue_active_workers(), std::nullopt, !idle_worker);
     if (!next_item)
         return true;
+    // Commit eligibility changes only after a successful assignment.
+    const auto finish_assignment = [&] {
+        if (next_item->delivery != DarwinWorkqueueDelivery::Kevent ||
+            std::exchange(workqueue_kevent_deferred_redrive_, false))
+            note_workqueue_kevent_transition();
+        // A higher-priority assignment can leave the kevent behind. Its
+        // queued flag suppresses another request, so retain a service pass.
+        if (workqueue_kevent_queued_ && poll_gate_.attached())
+            workqueue_reuse_pending_ = true;
+        else if (workqueue_reuse_pending_ && !pthread_runtime_.has_pending_workitems())
+            workqueue_reuse_pending_ = false;
+    };
     if (next_item->delivery == DarwinWorkqueueDelivery::Kevent) {
         workqueue_kevent_queued_ = false;
-        if (std::exchange(workqueue_kevent_deferred_redrive_, false))
-            note_workqueue_kevent_transition();
         workqueue_timer_snapshot_.reset();
-    } else {
-        note_workqueue_kevent_transition();
     }
     const auto requeue = [&] {
         static_cast<void>(pthread_runtime_.enqueue_workitem(*next_item, true));
         if (next_item->delivery == DarwinWorkqueueDelivery::Kevent)
             workqueue_kevent_queued_ = true;
+        if (poll_gate_.attached()) {
+            workqueue_reuse_pending_ = true;
+            invalidate_event_poll();
+        }
     };
 
-    if (idle_worker) {
-        auto state = workqueue_thread_state(
-            *registration, *idle_worker, *next_item, true);
+    const auto cpsr = pthread_start_cpsr(registration->workqueue_thread_start);
+    // Collection can consume one-shot knotes and Mach messages. Complete
+    // worker admission and policy setup before preparing the final state.
+    const auto install_state = [&](const DarwinWorkqueueWorker& worker, bool reuse) {
+        auto state = workqueue_thread_state(*registration, worker, *next_item, reuse);
         if (next_item->delivery == DarwinWorkqueueDelivery::Kevent &&
-            !prepare_workqueue_kevent_upcall(state, *idle_worker,
-                *next_item)) {
-            requeue();
+            !prepare_workqueue_kevent_upcall(state, worker, *next_item))
             return false;
-        }
-        const auto cpsr =
-            pthread_start_cpsr(registration->workqueue_thread_start);
         darwin::arm_thread::GeneralState guest_state { };
         std::copy(state.begin(), state.end(), guest_state.begin());
         guest_state[darwin::arm_thread::cpsr_index] = cpsr;
+        return thread_state_update_handler_(process_.pid, worker.processor,
+            darwin::arm_thread::general_state_flavor, guest_state);
+    };
+
+    if (idle_worker) {
         // A reused worker retains the TLS base installed by libpthread.
         // Only a new thread needs the provisional kernel-supplied base.
         const auto updated =
             thread_state_update_handler_ && thread_wake_handler_ &&
             apply_workqueue_qos_policy(idle_worker->processor, *next_item) &&
-            thread_state_update_handler_(
-                process_.pid, idle_worker->processor,
-                darwin::arm_thread::general_state_flavor, guest_state);
+            install_state(*idle_worker, true);
         const auto wake_result =
             updated ? thread_wake_handler_(process_.pid, idle_worker->processor)
                     : XnuThreadWakeResult { };
@@ -216,9 +231,9 @@ bool CompatibilityKernel::service_bsd_workqueue(Cpu* requesting_cpu)
         pthread_runtime_.mark_worker_running(
             idle_worker->processor, next_item->priority, next_item->overcommit,
             next_item->event_manager ? 0U : next_item->thread_class);
+        finish_assignment();
         if (next_item->delivery == DarwinWorkqueueDelivery::Kevent)
-            workqueue_kevent_processors_[next_item->kevent_qos_bucket].insert(
-                idle_worker->processor);
+            assign_workqueue_processor(next_item->kevent_qos_bucket, idle_worker->processor);
         if (output_.enabled("[pthread]")) {
             output_.write(
                 "[pthread] workqueue reuse pid=" + std::to_string(process_.pid) +
@@ -266,9 +281,8 @@ bool CompatibilityKernel::service_bsd_workqueue(Cpu* requesting_cpu)
         .overcommit = next_item->overcommit,
         .thread_class = next_item->event_manager ? 0U : next_item->thread_class,
     };
-    auto state =
+    const auto state =
         workqueue_thread_state(*registration, worker, *next_item, false);
-    const auto cpsr = pthread_start_cpsr(registration->workqueue_thread_start);
     std::uint32_t create_error { };
     const auto created = create_guest_thread(state, cpsr, false,
         DarwinSignalState::workqueue_mask, create_error);
@@ -279,29 +293,17 @@ bool CompatibilityKernel::service_bsd_workqueue(Cpu* requesting_cpu)
     }
     worker.processor = static_cast<std::uint32_t>(created->processor);
     worker.port_name = created->port_name;
-    state = workqueue_thread_state(*registration, worker, *next_item, false);
-    if (next_item->delivery == DarwinWorkqueueDelivery::Kevent &&
-        !prepare_workqueue_kevent_upcall(state, worker, *next_item)) {
-        if (thread_terminate_handler_)
-            static_cast<void>(thread_terminate_handler_(process_.pid, worker.processor));
-        static_cast<void>(memory_.unmap(*base, total_size));
-        requeue();
-        return false;
-    }
-    darwin::arm_thread::GeneralState guest_state { };
-    std::copy(state.begin(), state.end(), guest_state.begin());
-    guest_state[darwin::arm_thread::cpsr_index] = cpsr;
-    if (!thread_state_update_handler_ ||
-        !thread_state_update_handler_(
-            process_.pid, worker.processor,
-            darwin::arm_thread::general_state_flavor, guest_state) ||
-        (thread_pointer_update_handler_ &&
-            !thread_pointer_update_handler_(
+    const bool added = thread_state_update_handler_ &&
+        (!thread_pointer_update_handler_ ||
+            thread_pointer_update_handler_(
                 process_.pid, worker.processor,
                 thread_pointer_for_pthread(
-                    *registration, worker.pthread_address))) ||
-        !apply_workqueue_qos_policy(worker.processor, *next_item) ||
-        !pthread_runtime_.add_worker(worker)) {
+                    *registration, worker.pthread_address))) &&
+        apply_workqueue_qos_policy(worker.processor, *next_item) &&
+        pthread_runtime_.add_worker(worker);
+    if (!added || !install_state(worker, false)) {
+        if (added)
+            pthread_runtime_.remove_worker(worker.processor);
         if (thread_terminate_handler_)
             static_cast<void>(
                 thread_terminate_handler_(process_.pid, worker.processor));
@@ -310,9 +312,9 @@ bool CompatibilityKernel::service_bsd_workqueue(Cpu* requesting_cpu)
         return false;
     }
 
+    finish_assignment();
     if (next_item->delivery == DarwinWorkqueueDelivery::Kevent)
-        workqueue_kevent_processors_[next_item->kevent_qos_bucket].insert(
-            worker.processor);
+        assign_workqueue_processor(next_item->kevent_qos_bucket, worker.processor);
 
     output_.write(
         "[pthread] workqueue create pid=" + std::to_string(process_.pid) +
@@ -331,30 +333,86 @@ bool CompatibilityKernel::service_bsd_workqueue(Cpu* requesting_cpu)
     return true;
 }
 
-void CompatibilityKernel::clear_thread_pthread_state(std::size_t processor)
+void CompatibilityKernel::clear_workqueue_servicer_locked(std::size_t processor)
 {
-    note_workqueue_kevent_transition();
-    thread_working_directories_.erase(processor);
-    if (const auto queue = workqueue_entry_locked();
-        queue != kqueues_.end()) {
-        for (auto& registration : queue->second)
+    const auto queue = workqueue_entry_locked();
+    if (queue == kqueues_.end())
+        return;
+    auto& registrations = queue->second;
+    // Delivery invalidates the index before assigning a new servicer.
+    // Include disabled and deferred bindings even without live levels.
+    const auto& cache = workqueue_mach_poll_cache_;
+    if (cache && cache->matches(registrations, workqueue_observation_generation_)) {
+        auto& bindings = workqueue_servicer_indices_;
+        bool dropped_disabled = false;
+        const auto end = std::remove_if(bindings.begin(), bindings.end(), [&](std::size_t index) {
+            auto& note = registrations[index];
+            if (note.workqueue_servicer != processor)
+                return false;
+            dropped_disabled |= !note.enabled;
+            note.workqueue_servicer.reset();
+            return true;
+        });
+        bindings.erase(end, bindings.end());
+        // A disabled dispatch knote loses its last source dependency
+        // here. Other transitions need no second walk to count bindings.
+        if (dropped_disabled)
+            ++workqueue_observation_generation_;
+    } else {
+        for (auto& registration : registrations)
             if (registration.workqueue_servicer == processor)
                 registration.workqueue_servicer.reset();
     }
+}
+
+void CompatibilityKernel::assign_workqueue_processor(std::uint32_t bucket, std::uint32_t processor)
+{
+    workqueue_kevent_processors_[bucket].insert(processor);
+    workqueue_assigned_mask_ |= workqueue_bucket_bit(bucket);
+}
+
+bool CompatibilityKernel::release_workqueue_processor(std::uint32_t processor)
+{
+    bool removed = false;
     for (auto bucket = workqueue_kevent_processors_.begin();
         bucket != workqueue_kevent_processors_.end();) {
-        bucket->second.erase(static_cast<std::uint32_t>(processor));
-        if (bucket->second.empty())
+        removed |= bucket->second.erase(processor) != 0;
+        if (bucket->second.empty()) {
+            workqueue_assigned_mask_ &= ~workqueue_bucket_bit(bucket->first);
             bucket = workqueue_kevent_processors_.erase(bucket);
-        else
+        } else {
             ++bucket;
+        }
     }
-    if (processor <= std::numeric_limits<std::uint32_t>::max())
+    return removed;
+}
+
+void CompatibilityKernel::clear_thread_pthread_state(std::size_t processor)
+{
+    clear_workqueue_servicer_locked(processor);
+    note_workqueue_kevent_transition();
+    thread_working_directories_.erase(processor);
+    if (processor <= std::numeric_limits<std::uint32_t>::max()) {
+        release_workqueue_processor(static_cast<std::uint32_t>(processor));
+        pending_lane_qos_.erase(static_cast<std::uint32_t>(processor));
         pthread_runtime_.remove_worker(static_cast<std::uint32_t>(processor));
+    }
+}
+
+void CompatibilityKernel::publish_lane_qos_locked()
+{
+    // Multiple handoffs can precede a poll. Read the current override so
+    // an intervening serial change cannot be overwritten by a stale value.
+    if (thread_qos_override_handler_)
+        for (const auto processor : pending_lane_qos_)
+            static_cast<void>(thread_qos_override_handler_(processor,
+                pthread_runtime_.effective_qos_override_priority(processor)));
+    pending_lane_qos_.clear();
 }
 
 void CompatibilityKernel::reset_pthread_runtime()
 {
+    publish_lane_qos_locked();
     if (thread_qos_override_handler_) {
         for (const auto& [processor, port] : thread_ports_) {
             if (pthread_runtime_.effective_qos_override_priority(
@@ -365,9 +423,15 @@ void CompatibilityKernel::reset_pthread_runtime()
         }
     }
     pthread_runtime_.prepare_exec();
+    workqueue_reuse_pending_ = false;
     workqueue_kevent_queued_ = false;
     workqueue_kevent_deferred_redrive_ = false;
     workqueue_kevent_processors_.clear();
+    workqueue_assigned_mask_ = 0;
+    workqueue_blocked_buckets_.clear();
+    workqueue_blocked_mask_ = 0;
+    workqueue_boosted_processors_.clear();
+    workqueue_mach_poll_cache_.reset();
     note_workqueue_kevent_transition();
 }
 
@@ -377,6 +441,8 @@ void CompatibilityKernel::notify_thread_blocked(std::size_t processor)
         return;
 
     std::lock_guard lock { mutex_ };
+    if (!pending_lane_qos_.empty())
+        publish_lane_qos_locked();
     const auto worker_processor = static_cast<std::uint32_t>(processor);
     if (!pthread_runtime_.worker(worker_processor))
         return;
@@ -394,12 +460,15 @@ void CompatibilityKernel::notify_thread_blocked(std::size_t processor)
     bool kevents_serviced = true;
     if (std::ranges::any_of(workqueue_kevent_processors_, [&](const auto& bucket) {
             return bucket.second.contains(worker_processor);
-        })) {
+        }) && !workqueue_worker_transition_quiet_locked()) {
         note_workqueue_kevent_transition();
         kevents_serviced = request_workqueue_kevents(nullptr);
     }
     const auto workitems_serviced = service_bsd_workqueue(nullptr);
     if (!kevents_serviced || !workitems_serviced) {
+        if (native_thread_execution_ && poll_gate_.attached() &&
+            !kevents_serviced && !workqueue_kevent_queued_)
+            note_workqueue_kevent_transition();
         output_.write(
             "[pthread] workqueue blocked-worker redrive failed pid=" +
             std::to_string(process_.pid) +
@@ -417,6 +486,16 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
     if (!contract.supports_registration_v1() && !supports_thread_identity)
         return false;
 
+    // The task lock pins the target until the override is committed. The
+    // poll owner reads the latest value, including a reset before that poll.
+    const auto defer_override = [&](std::uint32_t processor) {
+        if (!native_thread_execution_ || !poll_gate_.attached())
+            return false;
+        pending_lane_qos_.insert(processor);
+        invalidate_event_poll();
+        cpu.request_host_checkpoint();
+        return true;
+    };
     const auto reset_dispatch_override = [&](std::uint32_t processor,
                                              bool workqueue_return) {
         auto resources = pthread_runtime_.resource_qos_overrides(processor);
@@ -424,15 +503,21 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
             (!workqueue_return || !resources.workqueue_active()))
             return true;
         auto anonymous = pthread_runtime_.qos_override(processor);
+        const auto previous = thread_only ? std::max(anonymous.priority(), resources.priority()) : std::nullopt;
         resources.reset_dispatch();
         if (workqueue_return)
             resources.reset_workqueue();
         if (!contract.resource_qos_overrides)
             anonymous.clear_peak_if_balanced();
         const auto priority = std::max(anonymous.priority(), resources.priority());
-        if (!thread_qos_override_handler_ ||
-            !thread_qos_override_handler_(processor, priority))
+        if (!thread_qos_override_handler_)
             return false;
+        if (thread_only) {
+            if (priority != previous && !defer_override(processor))
+                return false;
+        } else if (!thread_qos_override_handler_(processor, priority)) {
+            return false;
+        }
         pthread_runtime_.set_qos_override(processor, anonymous);
         pthread_runtime_.set_resource_qos_overrides(processor, std::move(resources));
         return true;
@@ -766,7 +851,15 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
             }
             DarwinPthreadRuntime::ActiveWorkers active;
             bool needs_worker = false;
-            if (thread_only) {
+            // Queue a single dispatch request for an existing idle worker.
+            // The poll owner re-evaluates actual concurrency and priority
+            // under mutex_. A return may consume the request before then.
+            const bool defer_reuse = thread_only && dispatch && count == 1U &&
+                native_thread_execution_ && poll_gate_.attached() &&
+                thread_state_update_handler_ && thread_wake_handler_ && thread_policy_handler_ &&
+                process_.execution_policy->type() != DarwinProcessType::LegacyAppleDaemon &&
+                !pthread_runtime_.has_pending_workitems() && pthread_runtime_.idle_worker();
+            if (thread_only && !defer_reuse) {
                 active = minimum_active();
                 needs_worker = !pthread_runtime_.idle_worker();
                 // At minimum activity the most requests are eligible. Check
@@ -786,13 +879,27 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
                         ? pthread_runtime_.should_create_worker(decoded->queue, decoded->overcommit, running)
                         : pthread_runtime_.can_schedule_workitem(decoded->overcommit)))
                     return false;
-                // At a hard pool limit a blocked peer can change whether a
-                // constrained request contributes to the reported limit bits.
-                if (thread_scheduling_state_query_ && needs_worker &&
-                    (pending || (eligible && !decoded->overcommit)) &&
-                    (!pthread_runtime_.can_schedule_workitem(false) ||
-                        pthread_runtime_.workqueue_worker_count() >= DarwinPthreadRuntime::maximum_workqueue_workers))
-                    return false;
+                // When no worker can run, take_workitem still publishes
+                // pool-limit bits. At a hard cap the bit is unambiguous if
+                // already set, or the new request qualifies even with every
+                // assigned peer running. Never query the scheduler here.
+                if (thread_scheduling_state_query_ && needs_worker && (pending || eligible)) {
+                    const bool total = pthread_runtime_.workqueue_worker_count() >=
+                        DarwinPthreadRuntime::maximum_workqueue_workers;
+                    const auto bit = total ? darwin::proc_info::workqueue_total_limit :
+                        darwin::proc_info::workqueue_constrained_limit;
+                    if ((total || !pthread_runtime_.can_schedule_workitem(false)) &&
+                        !(pthread_runtime_.workqueue_limit_flags() & bit) && !decoded->overcommit) {
+                        std::size_t maximum_running = 0;
+                        for (const auto peer : pthread_runtime_.active_worker_processors()) {
+                            const auto other = *pthread_runtime_.worker(peer);
+                            if (dispatch ? other.thread_class == decoded->thread_class : other.priority <= priority)
+                                ++maximum_running;
+                        }
+                        if (maximum_running >= pthread_runtime_.target_concurrency(decoded->queue))
+                            return false;
+                    }
+                }
             }
             const bool queued = dispatch
                 ? pthread_runtime_.request_dispatch_threads(count, decoded->queue,
@@ -804,7 +911,11 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
                 bsd_error(cpu, darwin::error::no_memory);
                 return true;
             }
-            if (thread_only) {
+            if (defer_reuse) {
+                workqueue_reuse_pending_ = true;
+                invalidate_event_poll();
+                cpu.request_host_checkpoint();
+            } else if (thread_only) {
                 // No item can run. Commit the same pool-limit observations
                 // as service_bsd_workqueue, once for the identical batch.
                 static_cast<void>(pthread_runtime_.take_workitem(active, std::nullopt, needs_worker));
@@ -826,6 +937,8 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
                            item_address, priority)) {
                 bsd_error(cpu, darwin::error::no_such_process);
             } else {
+                if (workqueue_reuse_pending_ && !pthread_runtime_.has_pending_workitems())
+                    workqueue_reuse_pending_ = false;
                 bsd_success(cpu, 0);
             }
             return true;
@@ -833,17 +946,22 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
         if (operation == thread_set_concurrency) {
             if (thread_only && pthread_runtime_.has_pending_workitems() &&
                 priority <= pthread_runtime_.workqueue_priority_count()) {
-                // A lower target cannot unblock queued work. Probe without
-                // pool limits so that no eligibility or limit bit is uncertain.
-                const auto queues = pthread_runtime_.workqueue_priority_count();
-                for (auto i = 0U; i < queues; ++i)
-                    if ((priority == queues || priority == i) && affinity > pthread_runtime_.target_concurrency(i))
-                        return false;
-                const auto active = minimum_active();
-                if (!pthread_runtime_.can_schedule_workitem(false) ||
-                    pthread_runtime_.take_workitem(active, std::nullopt, false, true))
+                // Probe the requested targets with minimum activity. Even
+                // an increase can leave every queued bucket ineligible.
+                // Only these task-local counters change before the peek.
+                if (!pthread_runtime_.can_schedule_workitem(false))
                     return false;
+                const auto queues = pthread_runtime_.workqueue_priority_count();
+                std::array<std::uint32_t, DarwinPthreadRuntime::maximum_workqueue_priority_count> saved;
+                for (auto i = 0U; i < queues; ++i)
+                    saved[i] = pthread_runtime_.target_concurrency(i);
+                const auto active = minimum_active();
                 static_cast<void>(pthread_runtime_.set_target_concurrency(priority, affinity));
+                if (pthread_runtime_.take_workitem(active, std::nullopt, false, true)) {
+                    for (auto i = 0U; i < queues; ++i)
+                        static_cast<void>(pthread_runtime_.set_target_concurrency(i, saved[i]));
+                    return false;
+                }
                 static_cast<void>(pthread_runtime_.take_workitem(active, std::nullopt, !pthread_runtime_.idle_worker()));
                 bsd_success(cpu, 0);
                 return true;
@@ -852,9 +970,21 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return true;
             }
-            if (!thread_only && !service_bsd_workqueue(&cpu)) {
-                bsd_error(cpu, darwin::error::no_memory);
-                return true;
+            if (!thread_only && pthread_runtime_.has_pending_workitems()) {
+                // Service returns true even if every remaining item is
+                // blocked. Under the task lock each assignment adds exactly
+                // one non-idle worker, whether reused or newly created.
+                auto assigned = pthread_runtime_.active_worker_processors().size();
+                do {
+                    if (!service_bsd_workqueue(&cpu)) {
+                        bsd_error(cpu, darwin::error::no_memory);
+                        return true;
+                    }
+                    const auto current = pthread_runtime_.active_worker_processors().size();
+                    if (current <= assigned)
+                        break;
+                    assigned = current;
+                } while (pthread_runtime_.has_pending_workitems());
             }
             bsd_success(cpu, 0);
             return true;
@@ -867,52 +997,88 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return true;
             }
-            std::optional<DarwinWorkqueueItem> lane_item;
+            DarwinPthreadRuntime::ActiveWorkers lane_active;
+            boost::container::small_vector<KeventValue, 2> lane_changes;
             if (thread_only) {
-                if (worker->idle || !pthread_runtime_.has_pending_workitems())
+                // Only recycle the calling frame. A different idle worker
+                // requires a thread-state update and scheduler wake.
+                const bool can_park = native_thread_execution_ && poll_gate_.attached();
+                if (worker->idle || has_pending_event_locked(processor) ||
+                    pending_thread_aborts_.contains(processor) ||
+                    (signal_state_.pending(processor) & ~DarwinSignalState::workqueue_mask))
                     return false;
-                const auto resources = pthread_runtime_.resource_qos_overrides(processor);
-                if ((signal_state_.pending(processor) & ~DarwinSignalState::workqueue_mask) ||
-                    resources.dispatch_active() || resources.workqueue_active() ||
-                    (operation == thread_kevent_return && affinity) ||
-                    std::ranges::any_of(workqueue_kevent_processors_,
-                        [processor](const auto& bucket) { return bucket.second.contains(processor); }))
-                    return false;
-                DarwinPthreadRuntime::ActiveWorkers active;
-                for (const auto peer : pthread_runtime_.active_worker_processors()) {
-                    if (peer == processor)
-                        continue;
-                    const auto other = *pthread_runtime_.worker(peer);
-                    ++active.priorities[other.priority];
-                    ++active.classes[other.thread_class];
+                if (operation == thread_kevent_return && affinity) {
+                    const KeventWireFormat wire { darwin::kqueue::WireFormat::QualityOfService };
+                    if (affinity > 4096U || !item_address ||
+                        !memory_.writable_private_data_range(item_address, affinity * wire.size()))
+                        return false;
+                    for (std::uint32_t i = 0; i < affinity; ++i) {
+                        const auto change = wire.read(memory_, item_address + i * wire.size());
+                        if (!change || (can_park ? !indexed_kevent_change_safe(*change) :
+                                (change->filter != darwin::kqueue::filter_user &&
+                                change->filter != darwin::kqueue::filter_timer &&
+                                change->filter != darwin::kqueue::filter_mach_port &&
+                                change->filter != darwin::kqueue::filter_signal)))
+                            return false;
+                        lane_changes.push_back(*change);
+                    }
                 }
-                const auto next = pthread_runtime_.take_workitem(active, processor, false, true);
-                if (!next || next->delivery == DarwinWorkqueueDelivery::Kevent || next->kevent_qos_override)
+                if (std::ranges::any_of(workqueue_kevent_processors_,
+                        [processor](const auto& bucket) { return bucket.second.contains(processor); })) {
+                    // A queued upcall without another servicer collects live
+                    // levels itself. Otherwise rule out both wakes and boosts.
+                    const bool last = workqueue_kevent_processors_.size() == 1U &&
+                        workqueue_kevent_processors_.begin()->second.size() == 1U;
+                    if (!can_park && (!last || !workqueue_kevent_queued_) &&
+                        !lane_workqueue_quiet_locked({ lane_changes.data(), lane_changes.size() }))
+                        return false;
+                    if (!can_park && (!host_sockets_.empty() || !host_socket_watches_.empty()) &&
+                        workqueue_socket_watch_stamp_ != std::pair { socket_watch_generation(), host_sockets_generation_ })
+                        return false;
+                }
+                const bool pending = pthread_runtime_.has_pending_workitems();
+                if (pending) {
+                    for (const auto peer : pthread_runtime_.active_worker_processors()) {
+                        if (peer == processor)
+                            continue;
+                        const auto other = *pthread_runtime_.worker(peer);
+                        ++lane_active.priorities[other.priority];
+                        ++lane_active.classes[other.thread_class];
+                    }
+                }
+                const auto next = pending
+                    ? pthread_runtime_.take_workitem(lane_active, processor, false, true)
+                    : std::nullopt;
+                if (!next && !can_park)
+                    return false;
+                if (next && (next->delivery == DarwinWorkqueueDelivery::Kevent || next->kevent_qos_override))
                     return false;
                 // Match apply_workqueue_qos_policy. Older queue-index ABIs
                 // can switch buckets without touching scheduler policy.
                 const bool legacy_policy = shared_state_->darwin_version == DarwinGeneration::Ios7 ||
                     process_.execution_policy->type() == DarwinProcessType::LegacyAppleDaemon;
-                if (legacy_policy) {
-                    if (worker->priority != next->priority)
+                if (next && legacy_policy) {
+                    if (next->priority >= 4U || worker->priority != next->priority)
                         return false;
-                } else if (contract.supports_bsdthread_ctl && !next->event_manager &&
+                } else if (next && contract.supports_bsdthread_ctl && !next->event_manager &&
                     next->delivery == DarwinWorkqueueDelivery::DispatchThread &&
-                    requested_qos != XnuThreadQosPolicy {
-                        PthreadPriority::qos_tier_for_class(next->thread_class), 0 }) {
+                    (!thread_policy_handler_ || requested_qos != XnuThreadQosPolicy {
+                        PthreadPriority::qos_tier_for_class(next->thread_class), 0 })) {
                     return false;
                 }
                 // A blocked peer can change eligibility. Both extremes must
                 // select the same FIFO bucket without querying the scheduler.
-                if (thread_scheduling_state_query_) {
+                if (pending && thread_scheduling_state_query_) {
                     const auto first = pthread_runtime_.take_workitem({}, processor, false, true);
-                    if (!first || first->priority != next->priority || first->thread_class != next->thread_class ||
+                    if (first.has_value() != next.has_value() ||
+                        (first && (first->priority != next->priority || first->thread_class != next->thread_class ||
                         first->delivery != next->delivery || first->overcommit != next->overcommit ||
-                        first->event_manager != next->event_manager)
+                        first->event_manager != next->event_manager)))
                         return false;
                 }
-                lane_item = pthread_runtime_.take_workitem(active, processor);
-                if (!lane_item)
+                // No fallback after resetting donations. Leave the item
+                // queued until all change receipts have been handled.
+                if (!reset_dispatch_override(processor, true))
                     return false;
             }
             // Workqueue return also retires dispatch donations when userspace
@@ -920,11 +1086,6 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
             if (!thread_only && !reset_dispatch_override(processor, true)) {
                 bsd_error(cpu, darwin::error::no_such_process);
                 return true;
-            }
-            if (const auto queue = workqueue_entry_locked(); queue != kqueues_.end()) {
-                for (auto& registration : queue->second)
-                    if (registration.workqueue_servicer == processor)
-                        registration.workqueue_servicer.reset();
             }
             if (operation == thread_kevent_return && affinity != 0U) {
                 const KeventWireFormat wire {
@@ -941,10 +1102,15 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
                     return true;
                 }
                 ensure_workqueue_entry();
+                if (thread_only) {
+                    note_workqueue_kevent_transition();
+                    if (native_thread_execution_)
+                        cpu.request_host_checkpoint();
+                }
                 std::uint32_t errors = 0U;
                 for (std::uint32_t index = 0U; index < affinity; ++index) {
-                    const auto value = wire.read(memory_, item_address +
-                        index * wire.size());
+                    const auto value = thread_only ? std::optional { lane_changes[index] } :
+                        wire.read(memory_, item_address + index * wire.size());
                     if (!value) {
                         bsd_error(cpu, bsd_support::bad_address);
                         return true;
@@ -970,26 +1136,23 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
                     return true;
                 }
             }
-            bool returned_kevent = false;
-            for (auto bucket = workqueue_kevent_processors_.begin();
-                bucket != workqueue_kevent_processors_.end();) {
-                if (bucket->second.erase(processor) != 0U) {
-                    returned_kevent = true;
-                }
-                if (bucket->second.empty())
-                    bucket = workqueue_kevent_processors_.erase(bucket);
-                else
-                    ++bucket;
-            }
-            if (!thread_only && returned_kevent) {
+            // A receipt returns to the same servicer. Drop its knote
+            // bindings only when we also relinquish the bucket below.
+            clear_workqueue_servicer_locked(processor);
+            if (release_workqueue_processor(processor) && !workqueue_worker_transition_quiet_locked()) {
                 note_workqueue_kevent_transition();
-                static_cast<void>(request_workqueue_kevents(&cpu));
+                if (!thread_only)
+                    static_cast<void>(request_workqueue_kevents(&cpu));
+                else if (workqueue_kevent_queued_)
+                    workqueue_kevent_deferred_redrive_ = true;
             }
             // XNU workq_kernreturn resets masks before recycling a worker.
             static_cast<void>(signal_state_.update(processor, 3,
                 DarwinSignalState::workqueue_mask, DarwinSignalState::Scope::Thread));
-            const auto next_item = thread_only ? lane_item :
-                pthread_runtime_.take_workitem(workqueue_active_workers(processor), processor);
+            const auto next_item = pthread_runtime_.take_workitem(
+                thread_only ? lane_active : workqueue_active_workers(processor), processor);
+            // The task lock pins the peeked item through the receipt loop.
+            assert(!thread_only || !next_item || next_item->delivery != DarwinWorkqueueDelivery::Kevent);
             if (next_item) {
                 if (next_item->delivery == DarwinWorkqueueDelivery::Kevent)
                     workqueue_timer_snapshot_.reset();
@@ -1022,9 +1185,10 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
                 pthread_runtime_.mark_worker_running(
                     processor, next_item->priority, next_item->overcommit,
                     next_item->event_manager ? 0U : next_item->thread_class);
+                if (workqueue_reuse_pending_ && !pthread_runtime_.has_pending_workitems())
+                    workqueue_reuse_pending_ = false;
                 if (next_item->delivery == DarwinWorkqueueDelivery::Kevent)
-                    workqueue_kevent_processors_[
-                        next_item->kevent_qos_bucket].insert(processor);
+                    assign_workqueue_processor(next_item->kevent_qos_bucket, processor);
                 if (output_.enabled("[pthread]")) {
                     output_.write(
                         "[pthread] workqueue continue pid=" +
@@ -1039,6 +1203,8 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
                 }
                 return true;
             }
+            // The native executor retires this SVC and propagates the halt
+            // to complete_slice. No scheduler callback runs on this lane.
             pthread_runtime_.park_worker(processor);
             process_.waiting_for_events = true;
             if (output_.enabled("[pthread]")) {
@@ -1067,8 +1233,49 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
         if (!contract.supports_bsdthread_ctl)
             return false;
         constexpr std::uint32_t set_qos = 0x10U;
-        if (registers[0] == set_qos)
-            return (!thread_only || registers[3] != 0U) && set_bsd_pthread_qos(cpu);
+        if (registers[0] == set_qos) {
+            if (!thread_only || registers[3])
+                return set_bsd_pthread_qos(cpu);
+            // Use one resident snapshot for both scheduler and pool policy.
+            // A matching request can still change the worker's overcommit bit.
+            const auto encoded = memory_.read_resident_u32(registers[2]);
+            if (!encoded)
+                return false;
+            const auto processor = static_cast<std::uint32_t>(cpu.processor_id());
+            const std::lock_guard lock { shared_state_->mach_mutex };
+            const auto object = mach_support::resolve_name_with_right(
+                *shared_state_, process_.pid, registers[1], xnu::ipc::Right::Send);
+            const auto target = object ? mach_support::find_thread_owner(*shared_state_, *object) : std::nullopt;
+            if (!target) {
+                bsd_error(cpu, darwin::error::no_such_process);
+                return true;
+            }
+            if (*target != std::pair { process_.pid, processor } ||
+                (thread_statistics_query_ && requested_qos && requested_qos->tier == XnuQosTier::Unspecified)) {
+                bsd_error(cpu, darwin::error::operation_not_permitted);
+                return true;
+            }
+            if (!shared_state_->mach_port_objects.contains(*object) || (!requested_qos && thread_statistics_query_))
+                return false;
+            const auto qos = PthreadPriority::decode_requested_qos(contract, *encoded);
+            if (!qos.valid() || qos.tier == XnuQosTier::Unspecified || !thread_policy_handler_) {
+                bsd_error(cpu, bsd_support::invalid_argument);
+                return true;
+            }
+            // Compare the requested policy, including relative priority.
+            // A task clamp or donation can mask a change until a later reset.
+            if (requested_qos != qos)
+                return false;
+            if (const auto worker = pthread_runtime_.worker(processor)) {
+                const auto decoded = PthreadPriority::decode_dispatch_workqueue_priority(contract, *encoded);
+                if (!decoded || worker->idle)
+                    return false;
+                pthread_runtime_.mark_worker_running(
+                    processor, decoded->queue, decoded->overcommit, decoded->thread_class);
+            }
+            bsd_success(cpu, 0);
+            return true;
+        }
         constexpr std::uint32_t qos_override_start = 0x40U;
         constexpr std::uint32_t qos_override_end = 0x80U;
         constexpr std::uint32_t qos_override_reset = 0x200U;
@@ -1090,14 +1297,22 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
             return true;
         }
         std::optional<std::pair<std::uint32_t, std::uint32_t>> target;
+        // Pin a peer's live Mach identity through the donation commit.
+        // Serial scheduler callbacks always run outside the IPC lock.
+        std::unique_lock mach_lock { shared_state_->mach_mutex, std::defer_lock };
         if (reset) {
             target = { process_.pid, static_cast<std::uint32_t>(cpu.processor_id()) };
         } else {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
+            mach_lock.lock();
             const auto object = mach_support::resolve_name_with_right(
                 *shared_state_, process_.pid, registers[1], xnu::ipc::Right::Send);
             if (object)
                 target = mach_support::find_thread_owner(*shared_state_, *object);
+            if (!thread_only)
+                mach_lock.unlock();
+            else if (target && target->first == process_.pid &&
+                (!shared_state_->mach_port_objects.contains(*object) || !thread_ports_.contains(target->second)))
+                return false;
         }
         if (!target || target->first != process_.pid) {
             bsd_error(cpu, darwin::error::no_such_process);
@@ -1110,7 +1325,7 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
         }
         if (reset) {
             if (thread_only) {
-                if (pthread_runtime_.resource_qos_overrides(processor).dispatch_active())
+                if (!reset_dispatch_override(processor, false))
                     return false;
                 bsd_success(cpu, 0);
                 return true;
@@ -1125,14 +1340,12 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
             bsd_success(cpu, 0);
             return true;
         }
-        // Owner checks access guest memory. Live donations call the scheduler.
-        if (thread_only && dispatch && registers[3] &&
-            (!memory_.private_anonymous_range(registers[3], 4) ||
-                !memory_.accessible(registers[3], 4, MemoryPermission::Read)))
-            return false;
         if (dispatch && registers[3] != 0U) {
-            const auto owner = memory_.read32(registers[3]);
+            const auto owner = thread_only ? memory_.read_resident_u32(registers[3])
+                                           : memory_.read32(registers[3]);
             if (!owner) {
+                if (thread_only)
+                    return false;
                 bsd_error(cpu, bsd_support::bad_address);
                 return true;
             }
@@ -1145,6 +1358,7 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
         }
         auto anonymous = pthread_runtime_.qos_override(processor);
         auto resources = pthread_runtime_.resource_qos_overrides(processor);
+        const auto previous = thread_only ? std::max(anonymous.priority(), resources.priority()) : std::nullopt;
         if (dispatch) {
             const auto priority = PthreadPriority::qos_override_priority(contract, registers[2]);
             resources.boost_dispatch(priority);
@@ -1166,11 +1380,9 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number,
             bsd_error(cpu, bsd_support::bad_address);
             return true;
         }
-        if (thread_only && (thread_qos_override_handler_ || (dispatch && registers[3]))) {
-            const auto previous = std::max(pthread_runtime_.qos_override(processor).priority(),
-                pthread_runtime_.resource_qos_overrides(processor).priority());
-            if (processor != cpu.processor_id() ||
-                std::max(anonymous.priority(), resources.priority()) != previous)
+        if (thread_only && thread_qos_override_handler_) {
+            if (std::max(anonymous.priority(), resources.priority()) != previous &&
+                !defer_override(processor))
                 return false;
             // Even a balanced peak can change the number of live donations.
             pthread_runtime_.set_qos_override(processor, anonymous);

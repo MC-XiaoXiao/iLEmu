@@ -170,11 +170,14 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
 }
 
 std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
-    const XnuScheduler& scheduler, const GuestDispatchObservation& supplied)
+    const XnuScheduler& scheduler, const GuestDispatchObservation& supplied, bool* mandatory_fairness)
 {
+    if (mandatory_fairness)
+        *mandatory_fairness = false;
     observe_interaction(supplied);
     const auto count = scheduler.runnable_count();
     if (count == 0U) {
+        age_grant_.reset();
         native_fifo_bypasses_ = 0U;
         native_bypasses_ = 0U;
         input_target_burst_ = 0U;
@@ -186,7 +189,9 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
     const bool has_input_hint = !guest_control &&
         ((supplied.input_target_thread && supplied.input_target_thread != supplied.realtime_yielded_thread) ||
             (input_process_ && supplied.now < interaction_deadline_));
+    // A single queued owner has no peer to bypass it.
     if (count == 1U && !has_input_hint) {
+        age_grant_.reset();
         native_fifo_bypasses_ = 0U;
         native_bypasses_ = 0U;
         input_target_burst_ = 0U;
@@ -194,25 +199,64 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
     }
 
     const auto yielded = supplied.realtime_yielded_thread;
-    auto oldest = scheduler.oldest_runnable_thread_except(yielded);
-    if (!oldest && yielded)
-        oldest = scheduler.oldest_runnable_thread_except();
+    // A peer lane may already have served the bypassed FIFO head. Track
+    // the actual head across native decisions, independently of which UI
+    // owner is preferred or temporarily yielding on this turn.
+    const auto fifo_head = scheduler.oldest_runnable_thread_except();
+    if (age_grant_ != fifo_head) {
+        age_grant_ = fifo_head;
+        native_fifo_bypasses_ = 0U;
+        native_bypasses_ = 0U;
+    }
+    // Keep the exact frame owner on control. Admission reports service
+    // on every lane, so a pending FIFO grant survives a sequence of
+    // different frame owners and is repaid between frames.
+    if (supplied.protect_native && !guest_control && supplied.frame_preference_thread &&
+        supplied.frame_preference_thread != yielded && scheduler.is_runnable(*supplied.frame_preference_thread))
+        return supplied.frame_preference_thread;
+    auto oldest = fifo_head;
+    if (count > 1U && yielded && yielded == fifo_head)
+        oldest = scheduler.oldest_runnable_thread_except(yielded);
     const auto grant = [&](std::optional<XnuThreadId> thread) {
+        if (mandatory_fairness)
+            return thread;
         // Priority and interactive grants can already serve the FIFO head.
-        native_fifo_bypasses_ = thread == oldest ? 0U : native_fifo_bypasses_ + 1U;
+        if (thread == oldest) {
+            native_fifo_bypasses_ = 0U;
+            native_bypasses_ = 0U;
+        } else {
+            ++native_fifo_bypasses_;
+        }
         return thread;
     };
 
-    // FIFO debt survives changes of owner. At the longest burst limit even
-    // a ready frame cannot extend the burst, so skip its runnable lookup.
+    // Live frame and IPC work share one bounded allowance. Changing the
+    // receiver or provider cannot renew it while the same head waits.
     constexpr std::size_t frame_burst_limit = 24U;
-    const bool frame = supplied.boost_ui && supplied.frame_preference_thread &&
-        !guest_control && supplied.frame_preference_thread != yielded &&
-        native_fifo_bypasses_ < frame_burst_limit &&
-        scheduler.is_runnable(*supplied.frame_preference_thread);
-    const auto burst_limit = frame ? frame_burst_limit : supplied.boost_ui
+    const auto live_hint = [&](const auto& thread) {
+        return supplied.boost_ui && !guest_control && thread && thread != yielded &&
+            native_fifo_bypasses_ < frame_burst_limit && scheduler.is_runnable(*thread);
+    };
+    const bool frame = live_hint(supplied.frame_preference_thread);
+    const bool frame_work = frame || live_hint(supplied.ipc_dependency_thread);
+    // Native deferred work names the oldest ready boot task or RPC server.
+    // Share the UI allowance across changes of server and keep FIFO debt.
+    const bool boot_work = !frame_work && !supplied.boost_ui &&
+        supplied.deferred_thread && supplied.deferred_thread != yielded &&
+        scheduler.is_runnable(*supplied.deferred_thread);
+    const auto burst_limit = frame_work ? frame_burst_limit : (supplied.boost_ui || boot_work)
         ? 2U * preferred_process_burst_limit + 1U : preferred_process_burst_limit;
-    const auto fifo_turn = native_fifo_bypasses_ >= burst_limit;
+    const bool fifo_turn = native_fifo_bypasses_ >= burst_limit;
+    if (mandatory_fairness && fifo_turn && !guest_control && !supplied.protect_native) {
+        // An occupied VM or a resumed, uncommitted carrier can stay at the
+        // FIFO head for many refills. Spend this opportunity once. Placement
+        // will look for the oldest eligible owner without stopping a worker.
+        native_fifo_bypasses_ = 0;
+        native_bypasses_ = 0;
+        age_grant_.reset();
+        *mandatory_fairness = true;
+        return oldest;
+    }
     if (fifo_turn && !guest_control && !has_input_hint) {
         native_bypasses_ = 0U;
         return grant(oldest);
@@ -242,12 +286,16 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
         return grant(ordinary);
     }
 
-    // Only a yield can require a private, filtered copy of the hints.
+    // Most yields concern an unrelated carrier. Copy the observation only
+    // when the yielded thread actually occurs in a filtered hint.
     std::optional<GuestDispatchObservation> filtered;
-    if (yielded) {
+    if (yielded && (supplied.input_target_thread == yielded || supplied.queued_input_thread == yielded ||
+            supplied.frame_dependency_thread == yielded || supplied.frame_continuation_thread == yielded ||
+            supplied.ipc_dependency_thread == yielded || supplied.deferred_thread == yielded)) {
         auto& hints = filtered.emplace(supplied);
         for (auto* target : { &hints.input_target_thread, &hints.queued_input_thread,
-                 &hints.frame_dependency_thread, &hints.ipc_dependency_thread })
+                 &hints.frame_dependency_thread, &hints.frame_continuation_thread,
+                 &hints.ipc_dependency_thread, &hints.deferred_thread })
             if (*target == yielded)
                 target->reset();
     }
@@ -258,7 +306,8 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
     if ((native_bypasses_ == burst_limit - 1U ||
             (use_guest_priority &&
                 native_fifo_bypasses_ == burst_limit - 1U)) &&
-        observation.foreground_transition_process) {
+        observation.foreground_transition_process &&
+        !(frame_work && decision.reason == GuestDispatchReason::IpcDependency)) {
         if (const auto launching = scheduler.highest_priority_runnable_thread(
                 *observation.foreground_transition_process, yielded)) {
             decision.preferred_thread = launching;
@@ -269,7 +318,10 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
     // IPC hints identify a provider task by its oldest runnable member.
     // Honor the task's run queue so a low-QoS sibling cannot take the
     // donated turn ahead of a boosted receiver.
-    if (decision.reason == GuestDispatchReason::IpcDependency && preferred)
+    // A deferred boot grant also names a task by age. Keep the same FIFO
+    // burst limit as other native hints and honor the task's own priorities.
+    if ((decision.reason == GuestDispatchReason::IpcDependency ||
+            decision.reason == GuestDispatchReason::DeferredThread) && preferred)
         preferred = scheduler.highest_priority_runnable_thread(preferred->process, yielded);
     const auto ordinary_dependency = preferred &&
         ((decision.reason == GuestDispatchReason::RealtimeDependency &&
@@ -297,6 +349,20 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
         last_foreground_preference_ = preferred->process;
     ++native_bypasses_;
     return grant(preferred);
+}
+
+void GuestDispatchPolicy::observe_native_admission(std::span<const XnuScheduledSlice> admitted)
+{
+    if (!age_grant_ || admitted.empty())
+        return;
+    // A peer can discharge the debt even if the first reservation was a
+    // different VM. A mandatory opportunity already reset the counter.
+    if (std::ranges::find(admitted, *age_grant_, &XnuScheduledSlice::thread) != admitted.end()) {
+        native_fifo_bypasses_ = 0;
+        native_bypasses_ = 0;
+    } else {
+        ++native_fifo_bypasses_;
+    }
 }
 
 void GuestDispatchPolicy::observe_execution(std::size_t /*processor*/,

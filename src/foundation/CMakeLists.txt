@@ -17,17 +17,15 @@ target_link_libraries(ilemu_foundation_memory PRIVATE OpenSSL::Crypto)
 
 # Android has no public system LZ4 ABI. Pin the small upstream block codec and
 # build only that C source, using the same FetchContent workflow as host tools.
-if(ANDROID)
-    include(FetchContent)
-    FetchContent_Declare(ilemu_native_lz4_source
-        URL https://codeload.github.com/lz4/lz4/tar.gz/refs/tags/v1.10.0
-        URL_HASH SHA256=537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b
-        SOURCE_SUBDIR no-cmake-subdirectory)
-    FetchContent_MakeAvailable(ilemu_native_lz4_source)
-    add_library(ilemu_native_lz4 STATIC "${ilemu_native_lz4_source_SOURCE_DIR}/lib/lz4.c")
-    set_target_properties(ilemu_native_lz4 PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    target_include_directories(ilemu_native_lz4 PUBLIC "${ilemu_native_lz4_source_SOURCE_DIR}/lib")
-endif()
+include(FetchContent)
+FetchContent_Declare(ilemu_native_lz4_source
+    URL https://codeload.github.com/lz4/lz4/tar.gz/refs/tags/v1.10.0
+    URL_HASH SHA256=537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b
+    SOURCE_SUBDIR no-cmake-subdirectory)
+FetchContent_MakeAvailable(ilemu_native_lz4_source)
+add_library(ilemu_native_lz4 STATIC "${ilemu_native_lz4_source_SOURCE_DIR}/lib/lz4.c")
+set_target_properties(ilemu_native_lz4 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(ilemu_native_lz4 PUBLIC "${ilemu_native_lz4_source_SOURCE_DIR}/lib")
 
 add_library(ilemu_foundation STATIC
     "${ILEMU_BUILD_INFO_SOURCE}"
@@ -37,6 +35,7 @@ add_library(ilemu_foundation STATIC
     address_space_instructions.cpp
     address_space_instruction_view.cpp
     address_space_native.cpp
+    native_cold_pages.cpp
     execution_memory.cpp
     execution_memory_exclusive.cpp
     execution_memory_exchange.cpp
@@ -115,8 +114,9 @@ target_link_libraries(ilemu_foundation PUBLIC
     dynarmic Threads::Threads iLEmu::xnu_adapter
     iLEmu::foundation_memory iLEmu::execution
     PRIVATE OpenSSL::Crypto iLEmu::arm_interpreter)
+target_link_libraries(ilemu_foundation PRIVATE ilemu_native_lz4)
 if(ANDROID)
-    target_link_libraries(ilemu_foundation PRIVATE ilemu_native_lz4)
+    target_link_libraries(ilemu_foundation PRIVATE log)
 endif()
 if(TARGET iLEmu::plist)
     target_link_libraries(ilemu_foundation PRIVATE iLEmu::plist)

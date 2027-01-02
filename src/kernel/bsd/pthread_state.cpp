@@ -130,7 +130,8 @@ bool DarwinPthreadRuntime::remove_workitem(
     auto& queue = workitems_[priority];
     const auto item = std::find_if(
         queue.begin(), queue.end(), [address](const auto& candidate) {
-            return candidate.address == address;
+            return candidate.delivery == DarwinWorkqueueDelivery::WorkItem &&
+                   candidate.address == address;
         });
     if (item == queue.end())
         return false;
@@ -188,11 +189,10 @@ std::optional<DarwinWorkqueueWorker> DarwinPthreadRuntime::idle_worker() const
                                    : std::optional { found->second };
 }
 
-std::vector<std::uint32_t>
+DarwinPthreadRuntime::WorkerProcessors
 DarwinPthreadRuntime::active_worker_processors() const
 {
-    std::vector<std::uint32_t> processors;
-    processors.reserve(workers_.size());
+    WorkerProcessors processors;
     for (const auto& [processor, worker] : workers_) {
         if (!worker.idle)
             processors.push_back(processor);

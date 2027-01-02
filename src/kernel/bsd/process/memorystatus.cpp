@@ -78,13 +78,61 @@ bool CompatibilityKernel::dispatch_bsd_memorystatus(
                 bsd_error(cpu, darwin::error::no_such_process);
                 return true;
             }
-            target->second.memory_status = { priority, *user_data };
+            target->second.memory_status.priority = priority;
+            target->second.memory_status.user_data = *user_data;
             output_.write("[memorystatus] priority caller=" +
                           std::to_string(process_.pid) +
                           " target=" + std::to_string(pid) +
                           " priority=" + std::to_string(priority) +
                           " user-data=" + std::to_string(*user_data) + "\n");
         }
+        bsd_success(cpu, 0);
+        return true;
+    }
+
+    if ((command == set_jetsam_high_water_mark && priority_abi >= DarwinGeneration::Ios7) ||
+        (command == set_jetsam_task_limit && priority_abi >= DarwinGeneration::Ios8) ||
+        (command == set_memlimit_properties && priority_abi >= DarwinGeneration::Ios9)) {
+        const bool properties = command == set_memlimit_properties;
+        if (!pid || (properties && (!buffer || size != memlimit_properties_size))) {
+            bsd_error(cpu, darwin::error::invalid_argument);
+            return true;
+        }
+        // The legacy setters use flags as a signed MB count for both states.
+        const auto attributes = command == set_jetsam_task_limit ? memlimit_attr_fatal : 0U;
+        std::array<std::uint32_t, 4> words { registers[2], attributes, registers[2], attributes };
+        if (properties) {
+            if (!memory_.accessible(buffer, size, MemoryPermission::Read)) {
+                bsd_error(cpu, darwin::error::bad_address);
+                return true;
+            }
+            for (std::uint32_t i = 0; i < words.size(); ++i) {
+                const auto word = memory_.read32(buffer + i * 4U);
+                if (!word) {
+                    bsd_error(cpu, darwin::error::bad_address);
+                    return true;
+                }
+                words[i] = *word;
+            }
+        }
+        std::lock_guard lock { shared_state_->mach_mutex };
+        const auto target = shared_state_->processes.find(pid);
+        if (target == shared_state_->processes.end() || target->second.exited) {
+            bsd_error(cpu, darwin::error::no_such_process);
+            return true;
+        }
+        if ((words[1] | words[3]) & ~memlimit_attr_fatal) {
+            bsd_error(cpu, darwin::error::invalid_argument);
+            return true;
+        }
+        // Nonpositive values restore XNU's fatal system default. The guest
+        // process table records this policy without changing host limits.
+        const auto limit = [](std::uint32_t value, std::uint32_t attr) {
+            const auto mb = static_cast<std::int32_t>(value);
+            return mb > 0 ? MemoryLimit { mb, (attr & memlimit_attr_fatal) != 0 }
+                          : MemoryLimit {};
+        };
+        target->second.memory_status.limits = { limit(words[0], words[1]), limit(words[2], words[3]) };
         bsd_success(cpu, 0);
         return true;
     }
@@ -101,7 +149,8 @@ bool CompatibilityKernel::dispatch_bsd_memorystatus(
                     { entry_pid, static_cast<std::uint32_t>(state.priority),
                         static_cast<std::uint32_t>(state.user_data),
                         static_cast<std::uint32_t>(state.user_data >> 32U),
-                        0xffffffffU, record.pid_suspended ? 1U : 0U });
+                        static_cast<std::uint32_t>(record.current_memory_limit().megabytes),
+                        record.pid_suspended ? state_suspended : 0U });
             }
         }
         std::stable_sort(entries.begin(), entries.end(),

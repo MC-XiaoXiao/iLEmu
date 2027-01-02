@@ -30,6 +30,11 @@
 #include <system_error>
 #include <unistd.h>
 
+namespace ilemu {
+void request_native_memory_trim() noexcept;
+void reclaim_published_surface_frames();
+}
+
 namespace {
 std::atomic<bool> stop_requested { false };
 std::atomic<bool> running { false };
@@ -194,12 +199,16 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_xxiao_ilemu_NativeBridge_prepare(
 extern "C" JNIEXPORT void JNICALL
 Java_com_xxiao_ilemu_NativeBridge_suspendNativeSessionRetention(JNIEnv*, jobject)
 {
+    // The Activity calls this on its UI thread. Leave VM work to the
+    // control owner and frame destruction to the reclamation executor.
+    ilemu::request_native_memory_trim();
     ilemu::JitArtifactStore::suspend_native_session_retention();
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_xxiao_ilemu_NativeBridge_reclaimNativeSessionRetention(JNIEnv*, jobject)
 {
+    ilemu::reclaim_published_surface_frames();
     ilemu::JitArtifactStore::reclaim_native_session_retention();
 }
 

@@ -65,4 +65,34 @@ bool AddressSpace::copy_in_immutable_page(std::uint32_t address,
     return true;
 }
 
+bool AddressSpace::try_copy_in_private_snapshot(std::uint32_t address,
+    std::span<const std::byte> data)
+{
+    // Small or partial copies cost less as plain stores. Bulk copies of
+    // the same database into different tasks can share every equal page.
+    if (data.size() < 16 * page_size || address % page_size || data.size() % page_size)
+        return false;
+    auto lock = write_lock();
+    if (!range_accessible_locked(address, data.size(), MemoryPermission::Write))
+        return false;
+    const auto end = std::uint64_t { address } + data.size();
+    const auto file = file_mapping_at_or_after_locked(address);
+    if ((file != file_mappings_.end() && file->first < end) || has_pages_locked(address, end))
+        return false;
+
+    ensure_unique_page_map_locked();
+    for (std::size_t offset = 0; offset < data.size(); offset += page_size) {
+        const auto base = address + static_cast<std::uint32_t>(offset);
+        auto& page = *insert_page_locked(base);
+        page.backing = file_page_cache_->intern_immutable_page(data.subspan(offset, page_size));
+        page.copy_on_write_possible = true;
+        page.file_cached = true;
+        record_resident_page_locked();
+        refresh_jit_page_locked(base, JitPageRefresh::All, &page);
+    }
+    note_canonical_range_change_locked(address, end);
+    mark_written_locked(address, data.size());
+    return true;
+}
+
 } // namespace ilemu

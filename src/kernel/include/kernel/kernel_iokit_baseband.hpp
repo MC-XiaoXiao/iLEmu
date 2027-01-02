@@ -24,7 +24,7 @@ namespace kernel_iokit::baseband {
         "AppleBasebandUserClient"
     };
     inline constexpr std::uint32_t arm64_connection_type = 0;
-    inline constexpr std::size_t arm64_client_label_size = 64;
+    inline constexpr std::size_t client_label_size = 64;
     inline constexpr std::string_view serial_multiplexer_class {
         "AppleSerialMultiplexer"
     };
@@ -46,7 +46,9 @@ namespace kernel_iokit::baseband {
 
     enum class BasebandSelector : std::uint32_t {
         SetPower = 1,
+        GetReset = 4,
         PowerCycle = 7,
+        IdentifyClient = 20,
     };
 
     struct MethodResult {

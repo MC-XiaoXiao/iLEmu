@@ -10,6 +10,7 @@
 #include <array>
 #include <bitset>
 #include <atomic>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -108,6 +109,39 @@ public:
         MemoryPermission access = MemoryPermission::None) const;
     [[nodiscard]] std::optional<MappingRegion> region_at_or_after(
         Address address) const;
+    // For serialized lookups, retain full metadata without taking another
+    // purgable-object reference. A hint includes the known gap before the
+    // entry. At its exclusive end a linear VM walk can advance in place.
+    [[nodiscard]] std::optional<MappingRegion> cached_region_at_or_after(Address address) const
+    {
+        const auto describe = [](const auto& it) {
+            const auto& [start, region] = *it;
+            return MappingRegion { start, region.end, region.permissions,
+                region.inheritance, region.maximum_permissions, region.purgable };
+        };
+        const RegionHint* preceding = nullptr;
+        for (std::size_t i = 1; i <= region_hint_count_; ++i) {
+            const auto& hint = region_hints_[(next_region_hint_ - i) % region_hints_.size()];
+            if (address >= hint.begin && address < hint.end)
+                return describe(hint.entry);
+            if (address == hint.end)
+                preceding = &hint;
+        }
+        const auto& entries = regions();
+        auto it = preceding ? std::next(preceding->entry) : entries.upper_bound(address);
+        if (!preceding && it != entries.begin()) {
+            const auto previous = std::prev(it);
+            if (previous->second.end > address)
+                it = previous;
+        }
+        if (it == entries.end())
+            return {};
+        region_hints_[next_region_hint_++ % region_hints_.size()] = {
+            address < it->first ? address : it->first, it->second.end, it };
+        if (region_hint_count_ < region_hints_.size())
+            ++region_hint_count_;
+        return describe(it);
+    }
     [[nodiscard]] std::optional<RegionSummary> region_summary_at(Address address) const
     {
         if (const auto* summary = cached_summary(address))
@@ -157,6 +191,9 @@ private:
     void coalesce(Address start, std::uint64_t end);
     void invalidate_cache() const noexcept
     {
+        // All tree edits, including COW detach, split and coalesce, start
+        // a new generation. Never inspect iterators from a prior generation.
+        region_hint_count_ = next_region_hint_ = 0;
         valid_summaries_.reset();
         recent_regions_ = {};
         recent_next_ = 0;
@@ -177,6 +214,13 @@ private:
 
     std::uint64_t mapped_bytes_ {};
     using Regions = std::map<Address, Region>;
+    struct RegionHint {
+        Address begin;
+        std::uint64_t end;
+        typename Regions::const_iterator entry;
+    };
+    mutable std::array<RegionHint, 4> region_hints_ {};
+    mutable std::size_t region_hint_count_ {}, next_region_hint_ {};
     struct RegionStorage {
         Regions entries;
         // Publication is sticky. A departing reader never grants another

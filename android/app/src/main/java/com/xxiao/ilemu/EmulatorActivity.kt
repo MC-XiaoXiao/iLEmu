@@ -15,6 +15,7 @@ import android.hardware.display.DisplayManager
 import android.net.ConnectivityManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.Display
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -92,8 +93,19 @@ class EmulatorActivity : SDLActivity() {
 
     override fun getArguments(): Array<String> {
         val arguments = intent.getStringArrayExtra("arguments") ?: arrayOf("help")
-        if (SessionExecutor.fromArguments(arguments) == SessionExecutor.NATIVE_A32)
+        if (SessionExecutor.fromArguments(arguments) == SessionExecutor.NATIVE_A32) {
             nativeSetenv("ILEMU_NATIVE_A32_RUNNER", SessionExecutor.nativeRunner(this).path)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
+                // Android checks Settings.Global before the developer-option
+                // property. An empty value lets the native side check the latter.
+                val monitor = try {
+                    Settings.Global.getString(contentResolver, "settings_enable_monitor_phantom_procs")
+                } catch (_: SecurityException) {
+                    "true"
+                }
+                nativeSetenv("ILEMU_ANDROID_MONITOR_PHANTOM_PROCS", monitor.orEmpty())
+            }
+        }
         val delimiter = if (arguments.firstOrNull() == "boot") arguments.indexOf("--") else -1
         val hostEnd = if (delimiter >= 0) delimiter else arguments.size
         if (arguments.firstOrNull() == "boot") {

@@ -8,6 +8,7 @@
 
 #include "foundation/macho.hpp"
 #include "foundation/dyld_shared_cache.hpp"
+#include "foundation/host_process_image.hpp"
 #include "dyld_cache_local_symbols.hpp"
 
 #include <algorithm>
@@ -17,7 +18,6 @@
 #include <limits>
 #include <list>
 #include <mutex>
-#include <set>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -527,16 +527,60 @@ namespace {
         struct Entry {
             std::uint64_t architecture;
             std::shared_ptr<const MachOImage> image;
+            std::uint64_t heap;
+            std::uint64_t mapped;
         };
+        struct Segment {
+            std::size_t capacity;
+            std::uint64_t mapped_budget;
+            std::list<Entry> recent {};
+            std::uint64_t heap {};
+            std::uint64_t mapped {};
+
+            void retire(std::list<Entry>::iterator it, std::list<Entry>& retired)
+            {
+                heap -= it->heap;
+                mapped -= it->mapped;
+                retired.splice(retired.end(), recent, it);
+            }
+        };
+        static constexpr std::uint64_t mib = 1024U * 1024U;
+        static constexpr std::uint64_t heap_budget = 16 * mib; // Per segment.
         std::mutex mutex;
-        std::list<Entry> recent;
-        std::uint64_t bytes {};
+        Segment regular { 64, 64 * mib };
+        Segment large { 6, 128 * mib };
+        // Daemons commonly exec once per boot. Remember their identities
+        // without retaining a second copy of every symbol and section. Dyld
+        // and libraries stay eligible on the first parse.
+        std::array<ContentIdentity, 256> recent_executables {};
+        std::size_t next_executable {};
+
+        bool admit(const MachOImage& image)
+        {
+            constexpr std::uint32_t mh_execute = 2;
+            if (image.file_type() != mh_execute)
+                return true;
+            std::lock_guard lock { mutex };
+            if (std::ranges::find(recent_executables, image.content_identity()) !=
+                recent_executables.end())
+                return true;
+            recent_executables[next_executable] = image.content_identity();
+            next_executable = (next_executable + 1) % recent_executables.size();
+            return false;
+        }
+
+        // Route by the opened container, including for selected FAT slices.
+        Segment& segment(const GuestFileGeneration& generation)
+        {
+            return generation.file_size <= 4 * mib ? regular : large;
+        }
 
         std::shared_ptr<const MachOImage> find(const std::filesystem::path& path,
             const GuestFileGeneration& generation, std::uint64_t architecture,
             const ContentIdentity& identity)
         {
             std::lock_guard lock { mutex };
+            auto& recent = segment(generation).recent;
             for (auto it = recent.begin(); it != recent.end(); ++it) {
                 const auto& image = *it->image;
                 if (it->architecture == architecture && image.file_generation() == generation &&
@@ -549,28 +593,33 @@ namespace {
             return {};
         }
 
-        void insert(const MachOImage& image, std::uint64_t architecture)
+        void insert(const MachOImage& image, std::uint64_t architecture,
+            std::uint64_t heap, std::uint64_t mapped)
         {
-            constexpr auto budget = 32U * 1024U * 1024U;
-            if (image.file_size() > budget)
+            if (!image.file_generation())
+                return;
+            auto& target = segment(*image.file_generation());
+            if (heap > heap_budget || mapped > target.mapped_budget)
                 return;
             auto copy = std::make_shared<const MachOImage>(image);
             std::list<Entry> retired;
             std::lock_guard lock { mutex };
-            for (auto it = recent.begin(); it != recent.end(); ++it) {
-                if (it->architecture == architecture &&
-                    it->image->path().native() == image.path().native()) {
-                    bytes -= it->image->file_size();
-                    retired.splice(retired.end(), recent, it);
-                    break;
+            // A replacement may have crossed the size threshold.
+            for (auto* tier : { &regular, &large }) {
+                for (auto it = tier->recent.begin(); it != tier->recent.end(); ++it) {
+                    if (it->architecture == architecture &&
+                        it->image->path().native() == image.path().native()) {
+                        tier->retire(it, retired);
+                        break;
+                    }
                 }
             }
-            recent.push_front({ architecture, std::move(copy) });
-            bytes += image.file_size();
-            while (recent.size() > 32 || bytes > budget) {
-                bytes -= recent.back().image->file_size();
-                retired.splice(retired.end(), recent, std::prev(recent.end()));
-            }
+            target.recent.push_front({ architecture, std::move(copy), heap, mapped });
+            target.heap += heap;
+            target.mapped += mapped;
+            while (target.recent.size() > target.capacity || target.heap > heap_budget ||
+                   target.mapped > target.mapped_budget)
+                target.retire(std::prev(target.recent.end()), retired);
         }
     };
 
@@ -686,17 +735,36 @@ namespace {
                 return {};
             }
         }
+        // Probe the same pinned descriptor before allocating a whole snapshot.
+        // A script may be arbitrarily large, even when its directive is short.
+        std::array<std::byte, InterpreterScript::maximum_line> prefix {};
+        std::size_t received = 0;
+        if (parsed) {
+            const auto length = std::min(prefix.size(), static_cast<std::size_t>(file_stat.st_size));
+            while (received < length) {
+                const auto count = ::pread(input.value, prefix.data() + received,
+                    length - received, static_cast<off_t>(received));
+                if (count < 0 && errno == EINTR)
+                    continue;
+                if (count <= 0)
+                    throw std::runtime_error { "failed to read Mach-O: " + path.string() };
+                received += static_cast<std::size_t>(count);
+            }
+            if (received >= 2 && prefix[0] == std::byte { '#' } && prefix[1] == std::byte { '!' }) {
+                if (file_descriptor_generation(input.value) != generation)
+                    throw std::runtime_error { "script changed while reading: " + path.string() };
+                throw InterpreterScript { std::string {
+                    reinterpret_cast<const char*>(prefix.data()), received } };
+            }
+        }
         if (known_identity && mapped_view && generation->file_size >= mapped_snapshot_threshold) {
             // A FAT identity covers the container, never the selected slice.
-            std::array<std::byte, 4> header {};
-            if (::pread(input.value, header.data(), header.size(), 0) == 4) {
-                const auto magic = read_be_u32(header, 0U);
-                if (magic != fat_magic && magic != fat_magic_64) {
-                    *mapped_view = ImmutableFileView::open(path, *generation,
-                        *known_identity, generation->file_size);
-                    if (!*mapped_view)
-                        *mapped_view = ImmutableFileView::snapshot(*generation, *known_identity);
-                }
+            const auto magic = read_be_u32(prefix, 0U);
+            if (magic != fat_magic && magic != fat_magic_64) {
+                *mapped_view = ImmutableFileView::open(path, *generation,
+                    *known_identity, generation->file_size);
+                if (!*mapped_view)
+                    *mapped_view = ImmutableFileView::snapshot(*generation, *known_identity);
             }
         }
         if (known_identity && !(mapped_view && *mapped_view)) {
@@ -707,7 +775,7 @@ namespace {
         if (!image_bytes && !(mapped_view && *mapped_view)) {
             auto loaded_bytes = std::make_shared<std::vector<std::byte>>(
                 static_cast<std::size_t>(file_stat.st_size));
-            std::size_t received = 0;
+            std::copy_n(prefix.begin(), received, loaded_bytes->begin());
             while (received < loaded_bytes->size()) {
                 const auto remaining = loaded_bytes->size() - received;
                 const auto requested =
@@ -927,6 +995,26 @@ namespace {
     }
 
 } // namespace
+
+// Loader-only fast path. Probe the LRU before opening so cold misses still
+// use the parser's single descriptor for script detection and snapshotting.
+// A catalog generation is a hint until checked against the opened vnode.
+std::shared_ptr<const MachOImage> cached_process_image(const std::filesystem::path& path,
+    ArmArchitectureVersion architecture, const GuestFileGeneration& generation,
+    const ContentIdentity& identity)
+{
+    auto image = parsed_images.find(path, generation,
+        static_cast<std::uint64_t>(architecture), identity);
+    if (!image)
+        return {};
+    ScopedFileDescriptor input;
+    do {
+        input.value = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    } while (input.value < 0 && errno == EINTR);
+    if (input.value < 0 || file_descriptor_generation(input.value) != generation)
+        return {};
+    return image;
+}
 
 bool MachOImage64::supports(const std::filesystem::path& path)
 {
@@ -1239,6 +1327,39 @@ struct MachOImage::SignatureCache {
     std::once_flag once;
     std::optional<CodeSignature> result;
 };
+
+// Charge the retained copy's metadata, including nested allocations. Vector
+// copies retain the live elements, while a shared byte snapshot keeps capacity.
+std::uint64_t MachOImage::cache_heap_bytes() const
+{
+    const auto storage = [](const auto& items) -> std::uint64_t {
+        return std::uint64_t { items.size() } * sizeof(items.front());
+    };
+    std::uint64_t total = sizeof(*this) + path_.native().size() +
+        storage(segments_) + storage(encryption_info_) + storage(dylibs_) +
+        storage(symbols_) + storage(symbol_file_locations_) + storage(stubs_) +
+        storage(function_starts_) + storage(code_signature_entitlements_) +
+        storage(unknown_commands_);
+    if (bytes_)
+        total += bytes_->capacity();
+    if (signature_cache_)
+        total += sizeof(SignatureCache);
+    if (dynamic_linker_)
+        total += dynamic_linker_->size();
+    for (const auto& segment : segments_) {
+        total += segment.name.size() + storage(segment.sections);
+        for (const auto& section : segment.sections)
+            total += section.name.size() + section.segment.size();
+    }
+    for (const auto& dylib : dylibs_)
+        total += dylib.path.size();
+    for (const auto& symbol : symbols_)
+        total += symbol.name.size();
+    for (const auto& stub : stubs_)
+        total += stub.symbol.size();
+    return total;
+}
+
 MachOImage MachOImage::parse(const std::filesystem::path& path,
     ArmArchitectureVersion architecture,
     std::optional<ContentIdentity> known_identity,
@@ -1385,8 +1506,11 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
     if (image.file_generation_ && image.bytes_) {
         if (!image.fat_container_ && map_snapshot &&
             image.bytes_->size() >= mapped_snapshot_threshold) {
-            image.immutable_file_view_ = ImmutableFileView::open(path,
-                *image.file_generation_, image.content_identity_, image.bytes_->size());
+            // read_file_snapshot already tried this view for a validated
+            // identity. Only a newly computed identity needs the first open.
+            if (!known_identity)
+                image.immutable_file_view_ = ImmutableFileView::open(path,
+                    *image.file_generation_, image.content_identity_, image.bytes_->size());
             if (!image.immutable_file_view_)
                 image.immutable_file_view_ = ImmutableFileView::snapshot(
                     *image.file_generation_, image.content_identity_, *image.bytes_);
@@ -1434,45 +1558,14 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
     std::optional<std::pair<std::uint32_t, std::uint32_t>> code_signature;
     std::optional<std::pair<std::uint32_t, std::uint32_t>> function_starts;
     std::optional<std::uint64_t> main_entry_offset;
-    std::set<std::uint32_t> known_generic {
-        0x2,
-        0x3,
-        0x6,
-        0x7,
-        0x8,
-        0x9,
-        0xa,
-        0xb,
-        0x11,
-        0x12,
-        0x13,
-        0x14,
-        0x15,
-        0x16,
-        0x17,
-        0x19,
-        0x1a,
-        0x1b,
-        0x1d,
-        0x1e,
-        0x80000022U,
-        0x24,
-        0x25,
-        0x26,
-        0x29,
-        0x2a,
-        0x2b,
-        0x2c,
-        0x2d,
-        0x2e,
-        0x2f,
-        0x30,
-        0x31,
-        0x32,
-        0x80000033U,
-        0x34,
-        0x35,
+    std::size_t addressed_symbols = 0;
+    static constexpr std::uint32_t known_generic[] {
+        0x2, 0x3, 0x6, 0x7, 0x8, 0x9, 0xa, 0xb, 0x11, 0x12, 0x13, 0x14,
+        0x15, 0x16, 0x17, 0x19, 0x1a, 0x1b, 0x1d, 0x1e, 0x24, 0x25, 0x26,
+        0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x34,
+        0x35, 0x80000022U, 0x80000033U,
     };
+    static_assert(std::ranges::is_sorted(known_generic));
 
     for (std::uint32_t index = 0; index < image.command_count_; ++index) {
         if (offset > commands_end || commands_end - offset < 8) {
@@ -1566,6 +1659,7 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
                                     symbol_index * 12U;
                 image.symbols_.push_back(read_symbol(bytes.subspan(symbol, 12U),
                     bytes.subspan(string_offset, string_size)));
+                addressed_symbols += image.symbols_.back().value != 0;
             }
         } else if (command == lc_dysymtab) {
             if (command_size < 80) {
@@ -1647,7 +1741,7 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
                 bytes.begin() + static_cast<std::ptrdiff_t>(offset + 8U),
                 uuid.size(), uuid.begin());
             image.uuid_ = uuid;
-        } else if (!known_generic.contains(command)) {
+        } else if (!std::ranges::binary_search(known_generic, command)) {
             image.unknown_commands_.push_back(command);
         }
         offset += command_size;
@@ -1726,11 +1820,14 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
                 auto symbol = read_symbol(
                     locals->entries.subspan(entry, 12U), locals->strings);
                 symbol.cache_local = true;
+                addressed_symbols += symbol.value != 0;
                 image.symbols_.push_back(std::move(symbol));
             }
         }
     }
-    image.symbol_file_locations_.reserve(image.symbols_.size());
+    // Undefined imports have no address. Avoid retaining a full location
+    // array for stripped executables whose symbol table is mostly imports.
+    image.symbol_file_locations_.reserve(addressed_symbols);
     for (std::size_t index = 0; index < image.symbols_.size(); ++index) {
         const auto& symbol = image.symbols_[index];
         if (symbol.value == 0U)
@@ -1767,7 +1864,9 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
         if (image.segment_ranges_validated_) {
             if (code_signature)
                 image.signature_cache_ = std::make_shared<SignatureCache>();
-            parsed_images.insert(image, static_cast<std::uint64_t>(architecture));
+            if (parsed_images.admit(image))
+                parsed_images.insert(image, static_cast<std::uint64_t>(architecture),
+                    image.cache_heap_bytes(), image.immutable_file_view_ ? image.file_size() : 0U);
         }
     }
     return image;

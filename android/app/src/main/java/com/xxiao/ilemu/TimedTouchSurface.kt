@@ -4,6 +4,7 @@ package com.xxiao.ilemu
 import android.content.Context
 import android.hardware.Sensor
 import android.os.Build
+import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -51,8 +52,9 @@ internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface
     private var count = 0
 
     // After the initial pan samples, keep the newest point of a straight
-    // single-finger run. A timer delivers the endpoint even if motion stops
-    // without an Up. xs/ys always hold the most recent physical position.
+    // single-finger run across consecutive MotionEvents. Unbuffered
+    // dispatch often delivers just one point per batch. If motion stops,
+    // publish the endpoint on the next scan even without an Up.
     private val sampleFinger = device == "iPhone5,1" || device == "iPhone5,2"
     private var nextScanNs = 0L
     private var initialMoves = 0
@@ -62,14 +64,33 @@ internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface
     private var heldNs = 0L
     private var heldPressure = 0f
     private var pathError = 0f
-    private val finishMove = Runnable {
-        drainMove()
-        flush()
+    private var scanPending = false
+    private val scan = Runnable {
+        scanPending = false
+        if (heldNs != 0L) {
+            // New samples may have advanced the scan clock while posted.
+            if (SystemClock.uptimeMillis() * MILLIS_NS >= nextScanNs) drainMove()
+            else scheduleScan()
+            flush()
+        }
+    }
+
+    private fun scheduleScan() {
+        if (scanPending) return
+        val due = (nextScanNs + MILLIS_NS - 1) / MILLIS_NS
+        scanPending = postDelayed(scan, (due - SystemClock.uptimeMillis()).coerceAtLeast(0))
+        if (!scanPending) drainMove()
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(scan)
+        scanPending = false
+        heldNs = 0L
+        super.onDetachedFromWindow()
     }
 
     private fun drainMove() {
         if (heldNs == 0L) return
-        removeCallbacks(finishMove)
         sendMove(heldNs, heldPressure)
         nextScanNs = sentNs + SCAN_NS
     }
@@ -87,7 +108,7 @@ internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface
     // Keep the intermediate sample if linear interpolation at its original
     // timestamp misses it by more than one pixel on the guest panel.
     private fun extendMove(x: Float, y: Float, timeNs: Long): Boolean {
-        if (timeNs <= heldNs || timeNs - sentNs >= 2 * SCAN_NS) return false
+        if (timeNs < heldNs || timeNs - sentNs >= 2 * SCAN_NS) return false
         val dx = (xs[0] - sentX) * PANEL_WIDTH
         val dy = (ys[0] - sentY) * PANEL_HEIGHT
         val stepX = (x - xs[0]) * PANEL_WIDTH
@@ -106,6 +127,7 @@ internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface
     }
 
     private fun singleMove(x: Float, y: Float, timeNs: Long, pressure: Float) {
+        if (x == xs[0] && y == ys[0] && timeNs == maxOf(sentNs, heldNs)) return
         if (heldNs != 0L && !extendMove(x, y, timeNs)) drainMove()
         xs[0] = x
         ys[0] = y
@@ -118,19 +140,11 @@ internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface
         } else if (timeNs + MILLIS_NS >= nextScanNs) {
             nextScanNs += SCAN_NS
         } else {
-            if (heldNs == 0L) postDelayed(finishMove, (SCAN_NS + MILLIS_NS - 1) / MILLIS_NS)
             heldNs = timeNs
             heldPressure = pressure
             return
         }
-        if (heldNs != 0L) removeCallbacks(finishMove)
         sendMove(timeNs, pressure)
-    }
-
-    override fun onDetachedFromWindow() {
-        drainMove()
-        flush()
-        super.onDetachedFromWindow()
     }
 
     private fun find(device: Int, finger: Int): Int {
@@ -163,9 +177,11 @@ internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface
         count = 0
         val sample = sampleFinger && action == MotionEvent.ACTION_MOVE &&
             active == 1 && event.pointerCount == 1 && devices[0] == device &&
-            fingers[0] == event.getPointerId(0) && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
+            fingers[0] == event.getPointerId(0) &&
+            (event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER ||
+                event.getToolType(0) == MotionEvent.TOOL_TYPE_UNKNOWN)
         if (!sample) {
-            drainMove()
+            if (action == MotionEvent.ACTION_CANCEL) heldNs = 0L else drainMove()
             initialMoves = 0
         }
         when (action) {
@@ -176,6 +192,7 @@ internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface
                     movePointers(device, event, ns, history = h, sample = sample)
                 }
                 movePointers(device, event, timeNs, sample = sample)
+                if (heldNs != 0L) scheduleScan()
             }
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 if (action == MotionEvent.ACTION_DOWN) cancel(device, timeNs)
@@ -225,6 +242,10 @@ internal class TimedTouchSurface(context: Context, device: String?) : SDLSurface
                     }
                 }
             }
+        }
+        if (heldNs == 0L && scanPending) {
+            removeCallbacks(scan)
+            scanPending = false
         }
         flush()
         return true

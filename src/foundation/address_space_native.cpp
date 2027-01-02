@@ -4,27 +4,107 @@
 #include "execution/native_dispatch.hpp"
 #include "foundation/address_space.hpp"
 #include "foundation/file_page_transform.hpp"
+#include "foundation/host_resource_controller.hpp"
 #include "foundation/native_host_load_guard.hpp"
 #include "foundation/native_canonical_storage.hpp"
+#include "foundation/native_cold_pages.hpp"
 #include "jit_backend_capabilities.hpp"
 #include "native_file_visibility.hpp"
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <iterator>
 #include <limits>
 #include <new>
 #include <shared_mutex>
+#include <stdexcept>
+#include <sstream>
+#include <string>
 #include <utility>
 
 #if defined(__ANDROID__)
+#include <android/log.h>
 #include <pthread.h>
 #include <system_error>
 #endif
 
 namespace ilemu {
 namespace {
+// Guest teardown can free every page before process shutdown. Keep the most
+// recent post-trim sample alongside the live gauges for cold-page planning.
+struct NativeCensusSummary {
+    std::atomic_size_t owned {}, slots {}, borrowed {}, mirrors {};
+
+    std::atomic_size_t protection {}, file {}, shared {}, observed {}, leased {}, pinned {};
+    std::atomic_size_t incompressible {}, changed {}, cold_slots_released {};
+    std::array<std::atomic_size_t, 10> statuses {};
+    std::atomic<std::int64_t> next_log {};
+    std::atomic_bool logged_compression {};
+
+    bool sample(const NativeTrimOutcome& outcome) noexcept
+    {
+        constexpr auto order = std::memory_order_relaxed;
+        owned.store(GuestPageBacking::owned_backing_pages.load(order), order);
+        slots.store(GuestPageBacking::canonical_slot_pages.load(order), order);
+        borrowed.store(GuestPageBacking::borrowed_backing_pages.load(order), order);
+        mirrors.store(execution::native_memory_census.mirror_owned_baseline_pages.load(order), order);
+        const auto& excluded = outcome.exclusion_reason;
+        protection.fetch_add(excluded.protection, order);
+        file.fetch_add(excluded.file, order);
+        shared.fetch_add(excluded.shared, order);
+        observed.fetch_add(excluded.observed, order);
+        leased.fetch_add(excluded.leased, order);
+        pinned.fetch_add(excluded.pinned, order);
+        incompressible.fetch_add(excluded.incompressible, order);
+        changed.fetch_add(excluded.changed, order);
+        cold_slots_released.fetch_add(outcome.slots_released, order);
+        statuses[static_cast<unsigned>(outcome.status)].fetch_add(1, order);
+        const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        auto next = next_log.load(order);
+        return (outcome.compressed_bytes_saved && !logged_compression.exchange(true, order)) ||
+            (now >= next && next_log.compare_exchange_strong(next, now + 5, order));
+    }
+
+    void log() const noexcept
+    {
+        try {
+            const auto line = native_memory_census_summary();
+#if defined(__ANDROID__)
+            __android_log_print(ANDROID_LOG_INFO, "ilemu-mem", "%s", line.c_str());
+#else
+            std::fprintf(stderr, "%s\n", line.c_str());
+#endif
+        } catch (...) {
+            // Diagnostics must remain optional under memory pressure.
+        }
+    }
+
+    ~NativeCensusSummary() { log(); }
+};
+
+NativeCensusSummary& native_census_summary()
+{
+    static NativeCensusSummary summary;
+    return summary;
+}
+
+// The runner reaper drops this object after waitpid and its final slot
+// pins. Weak arena references do not delay VM or memfd destruction.
+struct NativeRetirementFence {
+    std::array<std::weak_ptr<NativeCanonicalArena>, execution::native_canonical_arena_count> arenas;
+    ~NativeRetirementFence()
+    {
+        for (const auto& weak : arenas)
+            if (auto arena = weak.lock())
+                arena->reclaim(1);
+    }
+};
+
 // A pthread rwlock must be released on its acquiring thread. The first
 // and last lane can differ, so reserve all stripes as one mask transaction.
 struct NativeStripes {
@@ -88,6 +168,198 @@ static_assert(native_permission(execution::NativeAccess::Execute) ==
     MemoryPermission::Execute);
 }
 
+std::string native_memory_census_summary()
+{
+    constexpr auto order = std::memory_order_relaxed;
+    const auto& summary = native_census_summary();
+    const auto& runners = execution::native_memory_census;
+    const auto& cold = NativeColdPageStore::census;
+    const auto zero = cold.zero.load(order), word = cold.words.load(order), lz4 = cold.lz4.load(order);
+    std::ostringstream out;
+    out << "native-a32 memory census"
+        << " attached_runners=" << runners.active_runners.load(order)
+        << " hibernated_runners=" << runners.live_hibernated.load(order)
+        << " detachments=" << runners.hibernated_runners.load(order)
+        << " reattached_runners=" << runners.reattached_runners.load(order)
+        << " hibernate_reattach_collisions=" << runners.hibernate_reattach_collisions.load(order)
+        << " peak_active_runners=" << runners.peak_active_runners.load(order)
+        << " fault_repair_entries=" << runners.fault_repair_entries.load(order)
+        << " owned_backing_pages=" << GuestPageBacking::owned_backing_pages.load(order)
+        << " canonical_slot_pages=" << GuestPageBacking::canonical_slot_pages.load(order)
+        << " borrowed_backing_pages=" << GuestPageBacking::borrowed_backing_pages.load(order)
+        << " mirror_owned_baseline_pages=" << runners.mirror_owned_baseline_pages.load(order)
+        << " cold_zero_pages=" << zero << " cold_word_pages=" << word << " cold_lz4_pages=" << lz4
+        << " cold_uncompressed_bytes=" << (zero + word + lz4) * guest_memory_page_size
+        << " cold_compressed_bytes=" << cold.payload.load(order)
+        << " cold_slab_bytes=" << cold.slabs.load(order) * NativeColdPageStore::slab_bytes
+        << " cold_slots_released=" << summary.cold_slots_released.load(order)
+        << " canonical_slots_released=" << NativeCanonicalArena::released_slots.load(order)
+        << " canonical_punched_bytes=" << NativeCanonicalArena::punched_bytes.load(order)
+        << " incompressible_skipped=" << summary.incompressible.load(order)
+        << " excluded_protection=" << summary.protection.load(order)
+        << " excluded_file=" << summary.file.load(order)
+        << " excluded_shared=" << summary.shared.load(order)
+        << " excluded_observed=" << summary.observed.load(order)
+        << " excluded_leased=" << summary.leased.load(order)
+        << " excluded_pinned=" << summary.pinned.load(order)
+        << " excluded_changed=" << summary.changed.load(order)
+        << " last_trim_owned=" << summary.owned.load(order)
+        << " last_trim_canonical=" << summary.slots.load(order)
+        << " last_trim_borrowed=" << summary.borrowed.load(order)
+        << " last_trim_baselines=" << summary.mirrors.load(order);
+    constexpr std::array names { "detached", "mirrors", "compressed", "busy", "cooldown",
+        "protected", "exclusive", "dirty_failed", "floor", "already_detached" };
+    for (std::size_t i = 0; i < names.size(); ++i)
+        out << " trim_" << names[i] << '=' << summary.statuses[i].load(order);
+    return out.str();
+}
+
+void AddressSpace::set_runner_state_locked(NativeRunnerState state) noexcept
+{
+    const auto previous = native_runner_state_atomic();
+    if (state == previous)
+        return;
+    ++native_residency_epoch_;
+    auto& live = execution::native_memory_census.live_hibernated;
+    if (previous == NativeRunnerState::Hibernated)
+        live.fetch_sub(1, std::memory_order_relaxed);
+    if (state == NativeRunnerState::Hibernated)
+        live.fetch_add(1, std::memory_order_relaxed);
+    native_runner_state_.store(state, std::memory_order_release);
+}
+
+void AddressSpace::attach_native_session_locked(
+    std::unique_ptr<execution::NativeMemorySession> candidate) noexcept
+{
+    native_memory_session_ = std::move(candidate);
+    native_memory_session_->attached();
+    native_census_summary();
+    if (native_runner_state_atomic() == NativeRunnerState::Waking) {
+        native_hibernate_after_ = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        execution::native_memory_census.reattached_runners.fetch_add(1, std::memory_order_relaxed);
+    }
+    set_runner_state_locked(NativeRunnerState::Attached);
+}
+
+class AddressSpace::WakePlan final : public execution::NativeWakePlan {
+public:
+    explicit WakePlan(AddressSpace& memory)
+        : memory_(memory), layout_(memory.vm_map_), image_(memory.native_image_probe_address_),
+          image_epoch_(memory.native_image_epoch_), generation_(memory.native_layout_generation_),
+          ticket_(memory.native_residency_epoch_ + 1) {}
+
+    ~WakePlan() override
+    {
+        if (attached_)
+            return;
+        auto lock = memory_.write_lock();
+        if (current())
+            memory_.set_runner_state_locked(NativeRunnerState::Hibernated);
+    }
+
+    std::optional<std::uint32_t> image_probe_address() const noexcept override { return image_; }
+
+    std::optional<std::uint32_t> overlap(execution::NativeMemorySession& candidate) override
+    {
+        verified_ = nullptr;
+        loads_.clear();
+        if (candidate.reused)
+            throw std::logic_error("wake requires a pristine helper");
+        if (auto conflict = probe(candidate))
+            return conflict;
+        verified_ = &candidate;
+        return {};
+    }
+
+    bool attach(std::unique_ptr<execution::NativeMemorySession>& candidate) override
+    {
+        auto lock = memory_.write_lock();
+        // The generation also certifies the ranges probed on procfs-denied
+        // devices. Never repeat a procfs read or send a probe under this gate.
+        if (!current() || !candidate || candidate.get() != verified_ || candidate->reused ||
+            memory_.native_active_lanes_ || memory_.native_memory_session_ ||
+            memory_.native_image_epoch_ != image_epoch_ || memory_.native_image_probe_address_ != image_ ||
+            memory_.native_layout_generation_ != generation_ ||
+            native_load_conflict(memory_.vm_map_, candidate->host_image_loads()) ||
+            native_load_conflict(memory_.vm_map_, loads_))
+            return false;
+        memory_.attach_native_session_locked(std::move(candidate));
+        attached_ = true;
+        return true;
+    }
+
+private:
+    bool current() const noexcept
+    {
+        return memory_.native_runner_state_atomic() == NativeRunnerState::Waking &&
+            memory_.native_residency_epoch_ == ticket_;
+    }
+
+    std::optional<std::uint32_t> probe(
+        execution::NativeMemorySession& candidate)
+    {
+        if (const auto hit = native_load_conflict(layout_, candidate.host_image_loads()))
+            return hit;
+#if defined(__linux__)
+        // The protocol reports PT_LOAD, exchange, staging and trampolines.
+        // Also cover the loader, runtime libraries, stacks and guard VMAs.
+        // Only pristine helpers are eligible for this check.
+        const auto pid = candidate.host_process_id();
+        if (!pid)
+            throw std::runtime_error("native-a32 wake has no live helper");
+        std::ifstream maps("/proc/" + std::to_string(*pid) + "/maps");
+        std::string line;
+        bool found = false;
+        while (std::getline(maps, line)) {
+            const auto* end = line.data() + line.size();
+            std::uint64_t first, after;
+            const auto lo = std::from_chars(line.data(), end, first, 16);
+            if (lo.ec != std::errc {} || lo.ptr == end || *lo.ptr != '-')
+                break;
+            const auto hi = std::from_chars(lo.ptr + 1, end, after, 16);
+            if (hi.ec != std::errc {} || first >= after)
+                break;
+            found = true;
+            if (first <= UINT32_MAX) {
+                const execution::NativeHostLoad load { static_cast<std::uint32_t>(first), after };
+                loads_.push_back(load);
+                if (const auto hit = native_load_conflict(layout_, { &load, 1 }))
+                    return hit;
+            }
+        }
+        if (found && maps.eof() && !maps.bad())
+            return {};
+
+        // Some Android builds restrict procfs. Probe coalesced guest runs
+        // without changing guest residency or installing any translations.
+        if (!candidate.supports_anywhere_probe())
+            throw std::runtime_error("native-a32 cannot verify wake layout");
+        auto region = layout_.cached_region_at_or_after(0);
+        while (region) {
+            const auto first = region->address;
+            std::uint64_t after;
+            do {
+                after = region->end;
+                if (after > UINT32_MAX)
+                    return first; // Probe wire format cannot certify a wrapping end.
+                region = layout_.cached_region_at_or_after(static_cast<std::uint32_t>(after));
+            } while (region && region->address == after);
+            if (!candidate.permits_anywhere_range(first, static_cast<std::uint32_t>(after - first)))
+                return first;
+        }
+#endif
+        return {};
+    }
+
+    AddressSpace& memory_;
+    VmMap layout_;
+    std::optional<std::uint32_t> image_;
+    std::uint64_t image_epoch_, generation_, ticket_;
+    std::vector<execution::NativeHostLoad> loads_;
+    execution::NativeMemorySession* verified_ {};
+    bool attached_ {};
+};
+
 class AddressSpace::NativeLease final : public execution::NativeMemoryLease {
 public:
     NativeLease(AddressSpace& memory, std::optional<MemoryFault>& fault, bool carrier = false)
@@ -144,6 +416,34 @@ public:
         return memory_.native_memory_session_;
     }
 
+    bool hibernated() const noexcept override
+    {
+        const auto state = memory_.native_runner_state_atomic();
+        return state == NativeRunnerState::Hibernated || state == NativeRunnerState::Waking;
+    }
+
+    std::unique_ptr<execution::NativeWakePlan> begin_wake() override
+    {
+        // Serialized by the VM gate. A losing sibling yields its turn.
+        if (!memory_.native_runner_hibernated_atomic() || session() || has_running_peer())
+            return {};
+        auto plan = std::make_unique<WakePlan>(memory_);
+        memory_.set_runner_state_locked(NativeRunnerState::Waking);
+        return plan;
+    }
+
+    void reset_session() noexcept override
+    {
+        session().reset();
+        memory_.set_runner_state_locked(NativeRunnerState::Unattached);
+    }
+
+    void attach_session(std::unique_ptr<execution::NativeMemorySession> candidate) noexcept override
+    {
+        if (!session() && memory_.native_runner_state_atomic() == NativeRunnerState::Unattached)
+            memory_.attach_native_session_locked(std::move(candidate));
+    }
+
     std::optional<std::uint32_t> image_probe_address() const noexcept override
     {
         return memory_.native_image_probe_address_;
@@ -171,7 +471,7 @@ public:
         const auto permission = native_permission(access);
         const auto base = native_page_base(address);
         const auto index = base / page_size;
-        const auto* page = memory_.find_page_locked(base);
+        const auto* page = memory_.resolve_page_locked(base);
         const bool resident = page && page->backing;
         TaskVmEvents::Scope actor { memory_.task_vm_events() };
         // A resident scalar access cannot suspend for a file read. The lease
@@ -237,6 +537,19 @@ public:
         return memory_.native_fast_traps_;
     }
 
+    // Equal adjacent bytes prove the whole nonempty interval has the
+    // demand page's flags. Cross-chunk or mixed flags need the exact walk.
+    bool uniform_page_flags(std::uint32_t first, std::uint32_t end) const
+    {
+        const auto lo = first / page_size;
+        const auto hi = end / page_size;
+        const auto& chunk = memory_.page_permissions_[lo / page_permission_chunk_size];
+        if (!chunk || lo / page_permission_chunk_size != (hi - 1U) / page_permission_chunk_size)
+            return false;
+        const auto* flags = chunk->data() + lo % page_permission_chunk_size;
+        return std::memcmp(flags, flags + 1, hi - lo - 1U) == 0;
+    }
+
     bool match_preserved_immutable(std::uint32_t base, std::uint32_t size,
         std::uint8_t permissions, const std::byte* bytes) override
     {
@@ -249,16 +562,29 @@ public:
             return false;
         const auto& [start, file] = *it;
         if (end > file.end || file.mode != PageMappingMode::CopyOnWrite || file.needs_copy ||
-            file.transform || !file.backing || file.backing->immutable_snapshot)
+            !file.backing || file.backing->immutable_snapshot)
             return false;
         const auto& view = file.backing->immutable_file_view;
         if (!view || file.file_offset > view->size() ||
             end - start > view->size() - file.file_offset)
             return false;
         const auto offset = file.file_offset + (base - start);
-        if (offset + size > file.backing->end_offset ||
-            view->bytes().data() + offset != bytes)
+        if (offset + size > file.backing->end_offset)
             return false;
+        if (file.transform) {
+            // Slide v2 checks the exact source view and interns each window
+            // per transform (including slide and metadata). The old extent
+            // pins its mapping, so a different window cannot reuse its VA.
+            if (permissions != unsigned(MemoryPermission::Read))
+                return false;
+            const auto window = file.transform->read_window(*view, offset);
+            if (!window.bytes || window.descriptor < 0 || window.offset > offset ||
+                size > window.size || offset - window.offset > window.size - size ||
+                window.bytes.get() + (offset - window.offset) != bytes)
+                return false;
+        } else if (view->bytes().data() + offset != bytes) {
+            return false;
+        }
         if (memory_.native_release_store_) {
             const auto release = native_page_base(memory_.native_release_store_->entry);
             if (release >= base && release < end)
@@ -273,13 +599,17 @@ public:
         const auto guest = memory_.page_permission_locked(base / page_size) & 7U;
         if (guest != permissions && !(guest == 3U && permissions == 1U))
             return false;
-        for (auto va = base + page_size; va < end; va += page_size)
-            if ((memory_.page_permission_locked(va / page_size) & 7U) != guest)
-                return false;
+        if (!uniform_page_flags(base, static_cast<std::uint32_t>(end))) {
+            for (auto va = base + page_size; va < end; va += page_size)
+                if ((memory_.page_permission_locked(va / page_size) & 7U) != guest)
+                    return false;
+        }
         if (!memory_.all_resident_pages_locked(base, end, [&](std::uint32_t va, const Page& page) {
                 return page.file_cached && page.backing && !page.instructions &&
                     !has_writable_aliases(page) && !page.write_generation &&
-                    page.backing->bytes().data() == bytes + (va - base);
+                    (page.backing->bytes().data() == bytes + (va - base) ||
+                        (file.transform && !std::memcmp(page.backing->bytes().data(),
+                            bytes + (va - base), page_size)));
             }))
             return false;
         memory_.native_write_tracked_pages_.insert_range(base, end);
@@ -299,6 +629,16 @@ public:
         if (demand && (!demand->file_cached || !demand->backing ||
                 demand->instructions || has_writable_aliases(*demand)))
             return {};
+        const auto flags = memory_.page_permission_locked(base / page_size);
+        const auto guest = flags & 7U;
+        if (!(guest & unsigned(access)) ||
+            (guest != 1U && guest != 3U && guest != 5U))
+            return {};
+        // Expand only clean R/RX file mappings. Writable COW data retains
+        // the original window and still faults on every first store.
+        constexpr std::uint32_t cow_window = 1U << 20;
+        if (guest & unsigned(MemoryPermission::Write))
+            limit = std::min(limit, cow_window);
         // Only full pages inside the aligned offer window can participate.
         // Keep the exclusive end representable even in the last AArch32 window.
         const auto window = std::has_single_bit(limit) ? base & ~(limit - 1U) : base - base % limit;
@@ -323,11 +663,6 @@ public:
 
         auto first = base;
         auto end = base + page_size;
-        const auto flags = memory_.page_permission_locked(base / page_size);
-        const auto guest = flags & 7U;
-        if (!(guest & unsigned(access)) ||
-            (guest != 1U && guest != 3U && guest != 5U))
-            return {};
         // Both raw and transformed COW data must fault on the first store.
         // Keep the original flags for clipping the run at guest protection changes.
         const auto permissions = guest & ~unsigned(MemoryPermission::Write);
@@ -426,14 +761,7 @@ public:
             { max_va, file.end, start + (offset_end - file.file_offset) })));
         if (base >= max_va)
             return {};
-        // A normal 1 MiB offer fits in one permission chunk. Equal adjacent
-        // bytes prove the whole clipped range has the base page's flags.
-        const auto lo = min_va / page_size;
-        const auto hi = max_va / page_size;
-        const auto& chunk = memory_.page_permissions_[lo / page_permission_chunk_size];
-        if (lo / page_permission_chunk_size == (hi - 1U) / page_permission_chunk_size &&
-            chunk && std::memcmp(chunk->data() + lo % page_permission_chunk_size,
-                chunk->data() + lo % page_permission_chunk_size + 1, hi - lo - 1U) == 0) {
+        if (uniform_page_flags(min_va, max_va)) {
             first = min_va;
             end = max_va;
         } else {
@@ -486,7 +814,10 @@ public:
 
     std::optional<execution::NativePage> refresh_page(std::uint32_t base) override
     {
-        return mirror_page(base, memory_.find_page_locked(base), false);
+        const auto* page = memory_.find_page_locked(base);
+        if (page && page->cold)
+            return {};
+        return mirror_page(base, page, false);
     }
 
     std::optional<execution::NativePageState> refresh_page_state(std::uint32_t base) override
@@ -760,7 +1091,7 @@ public:
         if (!memory_.native_write_tracked_pages_.contains(base))
             return false;
         const auto* page = memory_.find_page_locked(base);
-        if (translated_permissions(base, page) != snapshot.permissions)
+        if ((page && page->cold) || translated_permissions(base, page) != snapshot.permissions)
             return false;
         if (!page || !page->backing)
             return snapshot.storage == 0;
@@ -806,6 +1137,16 @@ public:
         return native_tracked_writes(from, to, storage);
     }
 
+    static void initialize_slot(const GuestPageBacking& backing, NativeCanonicalSlot& slot)
+    {
+        // Fresh and recycled slots both read as zero. Preserve sparse zero
+        // pages even when the VM has already materialized a guest backing.
+        static constexpr GuestPageBytes zero {};
+        const auto bytes = backing.bytes();
+        if (std::memcmp(bytes.data(), zero.data(), page_size))
+            std::memcpy(slot.bytes().data(), bytes.data(), page_size);
+    }
+
     std::optional<CanonicalPage> offer_unobserved_canonical_page(std::uint32_t base) override
     {
         auto* page = memory_.find_page_locked(base);
@@ -819,7 +1160,7 @@ public:
             std::shared_ptr<NativeCanonicalSlot> slot;
             if (!allocate_slots({ &slot, 1 }))
                 return {};
-            std::ranges::copy(page->backing->bytes(), slot->bytes().begin());
+            initialize_slot(*page->backing, *slot);
             auto backing = std::make_shared<GuestPageBacking>(std::move(slot));
             memory_.native_write_tracked_pages_.insert(base);
             page->backing = std::move(backing);
@@ -846,7 +1187,7 @@ public:
             base != native_page_base(base) || !canonical_eligible_page(base, first) ||
             first->backing->native_slot() || memory_.find_file_mapping_locked(base))
             return 0;
-        const auto region = memory_.vm_map_.region_at_or_after(base);
+        const auto region = memory_.vm_map_.cached_region_at_or_after(base);
         if (!region || region->address > base || region->permissions != rw ||
             region->inheritance != VmInheritance::Copy)
             return 0;
@@ -890,7 +1231,7 @@ public:
             const auto address = static_cast<std::uint32_t>(base + i * page_size);
             auto* page = i ? memory_.find_page_locked(address) : first;
             if (page) {
-                std::ranges::copy(page->backing->bytes(), slots[i]->bytes().begin());
+                initialize_slot(*page->backing, *slots[i]);
             } else {
                 page = memory_.insert_page_locked(address);
                 memory_.record_resident_page_locked();
@@ -1243,6 +1584,7 @@ private:
 void AddressSpace::set_native_image_probe_address(std::uint32_t address)
 {
     auto lock = write_lock();
+    ++native_image_epoch_;
     native_image_probe_address_ = address;
     native_layout_staging_exec_ = false;
 }
@@ -1250,25 +1592,19 @@ void AddressSpace::set_native_image_probe_address(std::uint32_t address)
 void AddressSpace::set_native_fast_traps(std::vector<execution::NativeFastTrapSite> sites)
 {
     auto lock = write_lock();
-    const auto invalidate = [&](std::uint32_t base) {
-        note_native_page_change_locked(base);
-        native_write_tracked_pages_.erase_range(base, std::uint64_t { base } + page_size);
-    };
+    // RunnerSession diffs these sites under quiescence before RUN. This
+    // changes only its RX overlay. A normal write notification would
+    // unnecessarily revoke the entire containing immutable extent.
     for (const auto& site : sites) {
+        if (site.kind >= std::size(execution::native_fast_trap_signatures) ||
+            (site.address & 3U) || site.address % page_size > page_size - 8U)
+            continue;
         const auto old = std::ranges::find(native_fast_traps_, site.kind,
             &execution::NativeFastTrapSite::kind);
-        const auto base = native_page_base(site.address);
-        if (old == native_fast_traps_.end()) {
+        if (old == native_fast_traps_.end())
             native_fast_traps_.push_back(site);
-        } else {
-            if (*old == site)
-                continue;
-            const auto previous = native_page_base(old->address);
-            if (previous != base)
-                invalidate(previous);
+        else
             *old = site;
-        }
-        invalidate(base);
     }
 }
 
@@ -1296,10 +1632,12 @@ void AddressSpace::reclaim_canonical_storage(std::size_t min_run)
     for (auto& arena : native_canonical_arenas_) {
         if (!arena)
             continue;
+        // Idle sweeps punch even the final live run. A retired child can
+        // still have an fd for this arena until the async wait completes.
+        if (min_run == 1 || arena.use_count() > 1)
+            arena->reclaim(min_run);
         if (arena.use_count() == 1)
             arena.reset();
-        else
-            arena->reclaim(min_run);
     }
 }
 
@@ -1320,23 +1658,439 @@ bool AddressSpace::release_idle_native_runner()
         // Only the helper's mirrors go away. The VM still owns its pages,
         // including the canonical storage mapped directly into the helper.
         session = std::move(native_memory_session_);
+        // Capacity recycling uses the regular pool and attach path. Only a
+        // hibernated VM needs to wake through a pristine, probed helper.
+        set_runner_state_locked(NativeRunnerState::Unattached);
         native_write_tracked_pages_.clear();
+        invalidate_canonical_validation_locked();
         native_canonical_tracked_pages_.clear();
-        native_canonical_dirty_all_.store(true, std::memory_order_relaxed);
     }
     retire_native_session(std::move(session));
     return true;
 }
 
+namespace {
+// Only the control owner's scheduled trim carries a wall-clock limit.
+// Keep the synchronous AddressSpace API for other callers. Never hand a
+// live VM, a mapping lock or a scheduler reference to the disposal worker.
+struct NativeTrimSlice {
+    using Clock = std::chrono::steady_clock;
+    static inline thread_local NativeTrimSlice* current {};
+    Clock::time_point deadline;
+    std::unique_ptr<execution::NativeMemorySession> retired;
+    std::shared_ptr<execution::NativeMemorySession::Pool> pool;
+    std::shared_ptr<NativeRetirementFence> released_slots;
+    bool log_census {};
+    NativeTrimSlice* previous;
+
+    explicit NativeTrimSlice(Clock::time_point end)
+        : deadline(end), previous(std::exchange(current, this)) {}
+    ~NativeTrimSlice() { current = previous; }
+
+    static bool expired()
+    {
+        return current && Clock::now() >= current->deadline;
+    }
+
+    // Leave time for one indivisible page operation, slot retirement and
+    // census accounting. Unsliced callers retain the full synchronous pass.
+    static bool stop_compression(bool pending_batch = false)
+    {
+        return current && Clock::now() + std::chrono::microseconds { pending_batch ? 200 : 100 } >=
+            current->deadline;
+    }
+};
+}
+
+NativeTrimOutcome trim_native_memory_slice(AddressSpace& memory, HostResourceController& resources,
+    std::chrono::steady_clock::time_point deadline, std::size_t page_budget)
+{
+    NativeTrimSlice slice(deadline);
+    // A sweep must never detach a runner that woke after selection.
+    auto outcome = memory.trim_idle_native_memory_detailed(!page_budget, page_budget != 0, page_budget,
+        /*clear_idle_exclusive_tracking=*/true);
+    if (slice.retired || slice.released_slots || slice.log_census) {
+        // The stopped runner owns the retirement fence until its final
+        // canonical pins are gone. Dispose of mirrors and punch released
+        // slots off the control thread. Rejection destroys the captures here.
+        static_cast<void>(resources.submit(HostWorkKind::Maintenance, std::nullopt,
+            [retired = std::shared_ptr { std::move(slice.retired) }, pool = std::move(slice.pool),
+                released = std::move(slice.released_slots), log_census = slice.log_census]() mutable {
+                retired.reset();
+                released.reset();
+                if (pool)
+                    pool->trim_idle();
+                if (log_census)
+                    native_census_summary().log();
+            }));
+    }
+    return outcome;
+}
+
 std::size_t AddressSpace::trim_idle_native_memory()
 {
-    ExclusiveAccess access { *this };
-    reclaim_canonical_storage(4);
-    if (native_memory_session_) {
-        native_memory_session_->trim_idle();
-        if (auto pool = native_memory_session_->pool.lock())
+    // Existing callers have no post-boot calm/foreground information.
+    return trim_idle_native_memory_detailed(true, false).reclaimed_bytes;
+}
+
+NativeTrimOutcome AddressSpace::trim_idle_native_memory_detailed(bool allow_detach,
+    bool allow_compress, std::size_t compress_page_budget, bool clear_idle_exclusive_tracking)
+{
+    NativeTrimOutcome outcome;
+    using Status = NativeTrimStatus;
+    using Block = execution::NativeMemorySession::TrimBlock;
+    std::shared_ptr<execution::NativeMemorySession::Pool> pool;
+    const auto trim = [&] {
+        ExclusiveAccess access { *this };
+        const auto state = native_runner_state_atomic();
+        if (NativeTrimSlice::expired() || native_active_lanes_ || state == NativeRunnerState::Waking ||
+            state == NativeRunnerState::Detaching) {
+            outcome.status = Status::Busy;
+            return;
+        }
+        // Only the scheduler can certify that every thread is waiting or suspended.
+        // Leave shared backing identities intact, including reservations in other VMs.
+        if (clear_idle_exclusive_tracking && !exclusive_write_observer_ &&
+            ((allow_detach && native_memory_session_) ||
+                (allow_compress && state == NativeRunnerState::Hibernated)) &&
+            (has_exclusive_access_tracking() || !exclusive_guard_stamps_.empty())) {
+            for (const auto& [address, stamp] : exclusive_guard_stamps_) {
+                if (NativeTrimSlice::expired()) {
+                    outcome.status = Status::Busy;
+                    return;
+                }
+                const auto* page = find_page_locked(address);
+                if (page && page->backing && !page->shared_writable &&
+                    !page->backing->shared_write_tracking_enabled() && page->backing.use_count() == 1)
+                    page->backing->invalidate_reservation_identity(address & (page_size - 1U), 1);
+            }
+            clear_exclusive_access_tracking();
+            exclusive_guard_stamps_.clear();
+        }
+        if (native_memory_session_) {
+            pool = native_memory_session_->pool.lock();
+            outcome.status = Status::MirrorsTrimmed;
+            if (allow_detach) {
+                std::size_t scanned = 0;
+                if (std::chrono::steady_clock::now() < native_hibernate_after_)
+                    outcome.status = Status::Cooldown;
+                else if (exclusive_write_observer_ || has_exclusive_access_tracking() ||
+                    !exclusive_guard_stamps_.empty())
+                    outcome.status = Status::ExclusiveTracking;
+                else if (std::ranges::any_of(mapping_leases_, [](const auto& item) {
+                             return !item.second.observation_only;
+                         }) || !all_resident_pages_locked(0, std::uint64_t { 1 } << 32U,
+                             [&](std::uint32_t, const Page& page) {
+                                 if (++scanned % 64 == 0 && NativeTrimSlice::expired())
+                                     return false;
+                                 return !page.backing || (!page.backing->surface_tracker() &&
+                                     !(page.backing->shared_write_tracking_enabled() &&
+                                         page.backing->reservation_granules_.load(std::memory_order_acquire)));
+                             }))
+                    outcome.status = NativeTrimSlice::expired() ? Status::Busy : Status::ProtectedMapping;
+            }
+            const bool eligible = allow_detach && outcome.status == Status::MirrorsTrimmed;
+            // A rejected detach must not fall through to the synchronous
+            // clean-mirror UNMAP protocol on a latency-sensitive tick.
+            if (NativeTrimSlice::current && !eligible)
+                return;
+            if (NativeTrimSlice::expired()) {
+                outcome.status = Status::Busy;
+                return;
+            }
+            std::optional<MemoryFault> fault;
+            NativeLease lease(*this, fault);
+            std::shared_ptr<NativeRetirementFence> fence;
+            if (eligible) {
+                fence = std::make_shared<NativeRetirementFence>();
+                native_memory_session_->retirement_fence = fence;
+                set_runner_state_locked(NativeRunnerState::Detaching);
+            }
+            execution::NativeMemorySession::IdleTrim result;
+            try {
+                result = native_memory_session_->trim_for_idle(lease, eligible);
+            } catch (...) {
+                native_memory_session_->retirement_fence.reset();
+                set_runner_state_locked(NativeRunnerState::Attached);
+                throw;
+            }
+            outcome.reclaimed_bytes = result.bytes;
+            if (result.detach && eligible) {
+                std::ranges::copy(native_canonical_arenas_, fence->arenas.begin());
+                native_retirement_fence_ = fence;
+                if (auto* slice = NativeTrimSlice::current) {
+                    slice->retired = std::move(native_memory_session_);
+                    slice->pool = std::move(pool);
+                } else {
+                    native_memory_session_.reset();
+                }
+                native_write_tracked_pages_.clear();
+                invalidate_canonical_validation_locked();
+                native_canonical_tracked_pages_.clear();
+                native_compress_cursor_ = 0;
+                set_runner_state_locked(NativeRunnerState::Hibernated);
+                execution::native_memory_census.hibernated_runners.fetch_add(1, std::memory_order_relaxed);
+                outcome.detached = true;
+                outcome.status = Status::Detached;
+            } else {
+                native_memory_session_->retirement_fence.reset();
+                set_runner_state_locked(NativeRunnerState::Attached);
+                switch (result.blocked) {
+                case Block::Busy: outcome.status = Status::Busy; break;
+                case Block::DirtyPublication: outcome.status = Status::DirtyPublicationFailed; break;
+                case Block::ExclusiveTracking: outcome.status = Status::ExclusiveTracking; break;
+                case Block::RunnerFloor: outcome.status = Status::RunnerFloor; break;
+                case Block::None: break;
+                }
+            }
+        }
+        // Retirement reclaims freed canonical slots through its fence.
+        // Scheduled sweeps punch freshly freed runs after each commit.
+        if (NativeTrimSlice::current)
+            return;
+        reclaim_canonical_storage(1);
+        // Avoid rescanning immutable file mirrors on every compression tick.
+        if (state != NativeRunnerState::Hibernated || !allow_compress)
+            outcome.reclaimed_bytes += trim_file_mirrors_locked();
+    };
+    if (owns_exclusive_access() || native_runner_state_atomic() == NativeRunnerState::Waking ||
+        native_runner_state_atomic() == NativeRunnerState::Detaching) {
+        outcome.status = Status::Busy;
+    } else {
+        trim();
+        if (pool && !NativeTrimSlice::current)
             pool->trim_idle();
+        if (allow_compress && compress_page_budget && native_runner_hibernated_atomic() &&
+            outcome.status != Status::Busy && !(NativeTrimSlice::current && outcome.detached))
+            compress_native_pages(outcome, compress_page_budget);
     }
+    if (native_census_summary().sample(outcome)) {
+        if (auto* slice = NativeTrimSlice::current)
+            slice->log_census = true;
+        else
+            native_census_summary().log();
+    }
+    return outcome;
+}
+
+void AddressSpace::compress_native_pages(NativeTrimOutcome& outcome, std::size_t budget)
+{
+    if (NativeTrimSlice::stop_compression()) {
+        outcome.more_pages = true;
+        return;
+    }
+    using Store = NativeColdPageStore;
+    struct Snapshot {
+        GuestPageBytes bytes;
+        std::uint64_t identity, generation;
+        std::uint32_t base;
+        bool repacked;
+        Store::Encoded encoded;
+    };
+    // Bound both lock hold time and temporary memory, even for large budgets.
+    const auto limit = std::min<std::size_t>(budget, 8);
+    auto batch = std::make_unique_for_overwrite<Snapshot[]>(limit);
+    // After a wake, scattered restores can strand partially empty slabs.
+    // Repack surviving records into the current tail during the next forward
+    // sweep. Allow one partial tail per hibernated VM before doing extra work.
+    const auto slabs = Store::census.slabs.load(std::memory_order_relaxed);
+    const auto tails = execution::native_memory_census.live_hibernated.load(std::memory_order_relaxed);
+    const bool sparse = slabs > tails &&
+        Store::census.payload.load(std::memory_order_relaxed) < (slabs - tails) * (Store::slab_bytes / 2);
+    auto& exclusions = outcome.exclusion_reason;
+    const auto eligible = [&](std::uint32_t base, const Page& page) {
+        const auto& b = page.backing;
+        if (!b && !(sparse && page.cold))
+            return false;
+        const auto flags = page_permission_locked(base / page_size);
+        if (!writable_page_locked(base) || (flags & unsigned(MemoryPermission::Execute)) || page.instructions) {
+            ++exclusions.protection;
+            return false;
+        }
+        const auto region = vm_map_.cached_region_at_or_after(base);
+        if (!region || region->address > base || region->purgable ||
+            region->inheritance != VmInheritance::Copy) {
+            ++exclusions.protection;
+            return false;
+        }
+        if (page.file_cached || page.file_writeback_capable || page.file_writeback ||
+            (b && (b->file_backed() || b->has_file_source_ || b->has_immutable_bytes())) ||
+            atlas_pages_.contains(base) || find_file_mapping_locked(base)) {
+            ++exclusions.file;
+            return false;
+        }
+        if (page.writable_alias() || page.copy_on_write_possible ||
+            (b && (b.use_count() != 1 || b->copy_on_write_shared() ||
+                b->shared_group_id.load(std::memory_order_relaxed)))) {
+            ++exclusions.shared;
+            return false;
+        }
+        if ((b && (b->surface_tracker() || b->shared_write_tracking_enabled() ||
+                b->shared_execution_tracking_.load(std::memory_order_acquire) ||
+                b->shared_write_token_ptr_.load(std::memory_order_acquire) ||
+                b->shared_identity_published_.load(std::memory_order_relaxed) ||
+                b->reservation_granules_.load(std::memory_order_acquire))) ||
+            write_tracked_pages_.contains(base) || exclusive_write_tracked_pages_.contains(base) ||
+            native_write_tracked_pages_.contains(base) || native_canonical_tracked_pages_.contains(base)) {
+            ++exclusions.observed;
+            return false;
+        }
+        if (std::ranges::any_of(mapping_leases_, [base](const auto& entry) {
+                const auto& lease = entry.second;
+                return lease.begin < std::uint64_t { base } + page_size && lease.end > base &&
+                    (!lease.observation_only || !lease.observation.expired());
+            })) {
+            ++exclusions.leased;
+            return false;
+        }
+        if (b && b->native_slot() && b->native_slot().use_count() != 1) {
+            ++exclusions.pinned;
+            return false;
+        }
+        return true;
+    };
+    const auto idle = [&] {
+        if (!native_runner_hibernated_atomic() || native_active_lanes_ || native_memory_session_ ||
+            !native_retirement_fence_.expired()) {
+            if (!outcome.detached)
+                outcome.status = NativeTrimStatus::Busy;
+            return false;
+        }
+        if (pages_->shared.load(std::memory_order_acquire)) {
+            ++exclusions.shared;
+            return false;
+        }
+        if (exclusive_write_observer_ || has_exclusive_access_tracking() ||
+            !exclusive_guard_stamps_.empty()) {
+            ++exclusions.observed;
+            if (!outcome.detached)
+                outcome.status = NativeTrimStatus::ExclusiveTracking;
+            return false;
+        }
+        return true;
+    };
+    // Advance past rejected pages as well. Each hibernation gets one
+    // forward pass, including incompressible pages and existing cold records.
+    constexpr auto address_limit = std::uint64_t { 1 } << 32U;
+    bool finished = false;
+    while (budget && !finished && !NativeTrimSlice::stop_compression()) {
+        std::size_t count = 0;
+        std::uint64_t epoch, layout;
+        {
+            auto lock = write_lock();
+            if (!idle())
+                break;
+            epoch = native_residency_epoch_;
+            layout = native_layout_generation_;
+            const auto target = std::min(limit, budget);
+            const auto capture = [&](std::uint32_t base, Page& page) {
+                // A sparse tail of excluded pages must not consume the time
+                // needed to encode a partially filled batch on every retry.
+                if (NativeTrimSlice::stop_compression(count != 0)) {
+                    native_compress_cursor_ = base;
+                    return false;
+                }
+                native_compress_cursor_ = base + page_size;
+                if (!eligible(base, page))
+                    return true;
+                auto& snapshot = batch[count++];
+                snapshot.repacked = page.cold;
+                // The normal restore path allocates before consuming a record.
+                // Even if revalidation fails the page retains its full bytes.
+                if (page.cold)
+                    restore_cold_page_locked(base, page);
+                snapshot.base = base;
+                snapshot.identity = page.backing->storage_identity();
+                snapshot.generation = page.write_generation;
+                std::memcpy(snapshot.bytes.data(), page.backing->bytes().data(), page_size);
+                return count < target;
+            };
+            finished = all_resident_pages_locked(native_compress_cursor_, address_limit, capture) ||
+                (!native_compress_cursor_ && count == target);
+            if (finished)
+                native_compress_cursor_ = 0;
+        }
+        if (!count)
+            break;
+        budget -= count;
+        std::size_t encoded_count = 0;
+        while (encoded_count < count && !NativeTrimSlice::stop_compression()) {
+            Store::encode(batch[encoded_count].bytes, batch[encoded_count].encoded);
+            ++encoded_count;
+        }
+
+        auto lock = write_lock();
+        if (!idle() || epoch != native_residency_epoch_ || layout != native_layout_generation_) {
+            exclusions.changed += count;
+            break;
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& snapshot = batch[i];
+            if (i == encoded_count || NativeTrimSlice::stop_compression()) {
+                // Capture advanced the cursor, possibly past the final page.
+                // Rewind only after checking the same hibernation and layout.
+                native_compress_cursor_ = snapshot.base;
+                finished = false;
+                break;
+            }
+            const auto& encoded = snapshot.encoded;
+            if (encoded.kind == Store::Kind::Resident) {
+                ++exclusions.incompressible;
+                continue;
+            }
+            const auto base = snapshot.base;
+            auto* page = find_page_locked(base);
+            // Unobserved scalar stores and JIT writes need not increment any
+            // generation. Compare the full original bytes before replacing.
+            if (!page || !page->backing || !eligible(base, *page) || snapshot.generation != page->write_generation ||
+                page->backing->storage_identity() != snapshot.identity ||
+                std::memcmp(page->backing->bytes().data(), snapshot.bytes.data(), page_size)) {
+                ++exclusions.changed;
+                continue;
+            }
+            if (!native_cold_pages_)
+                native_cold_pages_ = std::make_unique<Store>();
+            native_cold_pages_->insert(base, encoded);
+            auto old = std::move(page->backing);
+            page->cold = true;
+            const auto end = std::uint64_t { base } + page_size;
+            native_write_tracked_pages_.erase_range(base, end);
+            native_canonical_tracked_pages_.erase_range(base, end);
+            note_native_page_change_locked(base);
+            refresh_jit_page_locked(base, JitPageRefresh::All, page);
+            resident_current_.fetch_sub(1, std::memory_order_relaxed);
+            if (old->native_slot())
+                ++outcome.slots_released;
+            old.reset();
+            if (snapshot.repacked)
+                continue; // Repacking did not release a resident guest page.
+            if (encoded.kind == Store::Kind::Zero)
+                ++outcome.zero_pages;
+            else
+                ++outcome.compressed_pages;
+            outcome.compressed_bytes_saved += page_size - encoded.size;
+        }
+    }
+    outcome.more_pages = !finished && (outcome.status == NativeTrimStatus::Busy || !budget ||
+        NativeTrimSlice::stop_compression());
+    if (outcome.slots_released) {
+        auto lock = write_lock();
+        if (auto* slice = NativeTrimSlice::current) {
+            // The arena lock rechecks released bits against any intervening
+            // reuse before MADV_REMOVE. Weak references never pin the VM.
+            slice->released_slots = std::make_shared<NativeRetirementFence>();
+            std::ranges::copy(native_canonical_arenas_, slice->released_slots->arenas.begin());
+        } else {
+            reclaim_canonical_storage(1);
+        }
+    }
+    outcome.reclaimed_bytes += outcome.compressed_bytes_saved;
+    if (outcome.compressed_bytes_saved && !outcome.detached)
+        outcome.status = NativeTrimStatus::Compressed;
+}
+
+std::size_t AddressSpace::trim_file_mirrors_locked()
+{
     file_page_cache_->trim_idle();
     if (pages_->shared.load(std::memory_order_acquire))
         return 0;

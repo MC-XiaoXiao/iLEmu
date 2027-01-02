@@ -51,7 +51,13 @@ public:
         std::uint32_t process, std::size_t processor, std::uint64_t now) const;
     void visit_interactive_processors(std::uint32_t process,
         const std::function<void(std::size_t)>& visitor) const;
-    [[nodiscard]] std::optional<std::uint64_t> next_sample_deadline() const;
+    [[nodiscard]] std::optional<std::uint64_t> next_sample_deadline() const
+    {
+        if (!consumer_process_ || (!delivering_processors_.empty() &&
+                delivering_processors_.contains(consumer_processor_)))
+            return std::nullopt;
+        return sensor_deadline();
+    }
     [[nodiscard]] static bool can_retry_receive(const Cpu& cpu);
     [[nodiscard]] bool prepare_pending_event(
         AddressSpace& memory, Cpu& cpu, std::uint32_t process,
@@ -81,6 +87,12 @@ private:
     std::shared_ptr<std::atomic_size_t> interactive_counter_;
     std::unordered_set<std::size_t> interactive_processors_;
     std::vector<HidEventQueue::Contact> previous_contacts_;
+    [[nodiscard]] std::optional<std::uint64_t> sensor_deadline() const;
+    // Task-locked, like the consumer and accelerometer. Other tasks can
+    // reconfigure the shared ambient sensor through its atomic schedule.
+    mutable std::optional<std::uint64_t> ambient_schedule_;
+    mutable std::uint64_t ambient_events_ {};
+    mutable std::optional<std::uint64_t> ambient_deadline_;
     HidAccelerometer accelerometer_;
     std::optional<std::uint32_t> verified_ambient_lux_;
 };

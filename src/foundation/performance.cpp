@@ -463,6 +463,8 @@ namespace {
         case PerfLatencyKind::QueuePresent:
         case PerfLatencyKind::PresentReturn:
         case PerfLatencyKind::PresentInterval:
+        case PerfLatencyKind::VsyncEdgeToEnqueue:
+        case PerfLatencyKind::WorkerCompletionToRefill:
         case PerfLatencyKind::VsyncDueToCallback:
         case PerfLatencyKind::VsyncCallbackToSwapEnd:
         case PerfLatencyKind::VsyncSwapEndToGuestSubmit:
@@ -609,6 +611,7 @@ void PerformanceCounters::reset(bool enabled)
     cpu_ticks_.store(0, std::memory_order_relaxed);
     svc_calls_.store(0, std::memory_order_relaxed);
     parallel_fast_svcs_.store(0, std::memory_order_relaxed);
+    deferred_serial_svcs_.store(0, std::memory_order_relaxed);
     async_dispatches_.store(0, std::memory_order_relaxed);
     async_refills_.store(0, std::memory_order_relaxed);
     async_peak_lanes_.store(0, std::memory_order_relaxed);
@@ -898,6 +901,7 @@ bool PerformanceCounters::begin_display_window()
         scheduler_preemption_deferred_consumes_.load(std::memory_order_relaxed);
     diagnostic_work_baseline.scheduler_quantum_expirations =
         scheduler_quantum_expirations_.load(std::memory_order_relaxed);
+    diagnostic_work_baseline.deferred_serial_svcs = deferred_serial_svcs_.load(std::memory_order_relaxed);
     diagnostic_work_baseline.cpu_map_reads =
         cpu_map_reads_.load(std::memory_order_relaxed);
     diagnostic_work_baseline.cpu_map_writes =
@@ -945,6 +949,8 @@ std::optional<PerformanceSnapshot> PerformanceCounters::end_display_window()
     display_window_active_.store(false, std::memory_order_release);
 
     auto result = display_window_snapshot_;
+    result.deferred_serial_svcs = diagnostic_delta(deferred_serial_svcs_.load(std::memory_order_relaxed),
+        diagnostic_work_baseline.deferred_serial_svcs);
     for (std::size_t index = 0; index < display_window_latencies_.size();
         ++index) {
         const auto& histogram = display_window_latencies_[index];
@@ -1703,6 +1709,11 @@ void PerformanceCounters::record_parallel_fast_svc()
     add_if_enabled(parallel_fast_svcs_, enabled_);
 }
 
+void PerformanceCounters::record_deferred_serial_svc()
+{
+    add_if_enabled(deferred_serial_svcs_, enabled_);
+}
+
 void PerformanceCounters::record_async_dispatch(std::size_t lanes, bool refill)
 {
     if (!enabled())
@@ -2239,21 +2250,22 @@ void PerformanceCounters::record_vsync_due(
 
 void PerformanceCounters::record_vsync_receiver(
     std::uint32_t process_id, std::uint32_t processor_id,
-    std::uint64_t sequence)
+    std::uint64_t sequence, std::uint32_t framebuffer_id)
 {
     if (!enabled() || process_id == 0)
         return;
     std::lock_guard lock { vsync_timeline_mutex_ };
     VsyncTimeline* best = nullptr;
     for (auto& [key, timelines] : vsync_timelines_) {
-        if (key.first != process_id)
+        if (key.first != process_id ||
+            (framebuffer_id != 0 && key.second != framebuffer_id))
             continue;
         for (auto iterator = timelines.rbegin(); iterator != timelines.rend();
             ++iterator) {
             if ((sequence != 0 && iterator->sequence != sequence) ||
                 iterator->callback !=
                     std::chrono::steady_clock::time_point { } ||
-                iterator->receiver_processor != 0) {
+                iterator->received != std::chrono::steady_clock::time_point { }) {
                 continue;
             }
             if (best == nullptr || iterator->due > best->due)
@@ -2302,7 +2314,10 @@ void PerformanceCounters::record_vsync_callback(std::uint32_t process_id,
                 --timeline;
             }
         }
-        if (timeline == found->second.end())
+        // NotifyFunc and its count query can observe the same notification.
+        // Keep the first boundary and charge its latency only once.
+        if (timeline == found->second.end() ||
+            timeline->callback != std::chrono::steady_clock::time_point { })
             return;
         // A newer firmware callback supersedes an older callback that did not
         // submit a frame. Discard those unconsumed prefixes so a later
@@ -2996,6 +3011,7 @@ PerformanceSnapshot PerformanceCounters::snapshot() const
     result.cpu_ticks = cpu_ticks_.load(std::memory_order_relaxed);
     result.svc_calls = svc_calls_.load(std::memory_order_relaxed);
     result.parallel_fast_svcs = parallel_fast_svcs_.load(std::memory_order_relaxed);
+    result.deferred_serial_svcs = deferred_serial_svcs_.load(std::memory_order_relaxed);
     result.async_dispatches = async_dispatches_.load(std::memory_order_relaxed);
     result.async_refills = async_refills_.load(std::memory_order_relaxed);
     result.async_peak_lanes = async_peak_lanes_.load(std::memory_order_relaxed);
@@ -3276,6 +3292,10 @@ std::string_view perf_latency_kind_name(PerfLatencyKind kind)
         return "present-return";
     case PerfLatencyKind::PresentInterval:
         return "present-interval";
+    case PerfLatencyKind::VsyncEdgeToEnqueue:
+        return "vsync-edge-to-enqueue";
+    case PerfLatencyKind::WorkerCompletionToRefill:
+        return "worker-completion-to-refill";
     case PerfLatencyKind::VsyncDueToCallback:
         return "vsync-due-callback";
     case PerfLatencyKind::VsyncCallbackToSwapEnd:
@@ -3546,6 +3566,7 @@ std::string format_performance_summary(const PerformanceSnapshot& snapshot)
          << " host-copy=" << snapshot.host_copies
          << " display-submit=" << snapshot.display_submissions
          << " display-coalesced=" << snapshot.display_mailbox_coalesced
+         << " deferred-serial-svcs=" << snapshot.deferred_serial_svcs
          << " display-vsync=" << snapshot.display_vsync_queued << '/'
          << snapshot.display_vsync_coalesced
          << " display-vsync-budget=" << snapshot.display_vsync_budget_cuts
@@ -3753,6 +3774,7 @@ std::string format_display_performance_summary(
          << frames_per_second(present_returns,
                 snapshot.present_first_nanoseconds,
                 snapshot.present_last_nanoseconds)
+         << " deferred-serial-svcs=" << snapshot.deferred_serial_svcs
          << " display-vsync=" << snapshot.display_vsync_queued << '/'
          << snapshot.display_vsync_coalesced
          << " latency-format=samples/p50/p95/p99/max/>16.7/>20/>33.3/>50"
@@ -3764,6 +3786,8 @@ std::string format_display_performance_summary(
         PerfLatencyKind::QueuePresent,
         PerfLatencyKind::PresentReturn,
         PerfLatencyKind::PresentInterval,
+        PerfLatencyKind::VsyncEdgeToEnqueue,
+        PerfLatencyKind::WorkerCompletionToRefill,
         PerfLatencyKind::VsyncDueToCallback,
         PerfLatencyKind::VsyncCallbackToSwapEnd,
         PerfLatencyKind::VsyncSwapEndToGuestSubmit,

@@ -19,6 +19,8 @@ class NativeCanonicalArena final :
 public:
     static constexpr std::size_t slot_count = 512;
     static std::shared_ptr<NativeCanonicalArena> create();
+    static void sweep_released();
+    inline static std::atomic_size_t released_slots {}, punched_bytes {};
     ~NativeCanonicalArena();
     NativeCanonicalArena(const NativeCanonicalArena&) = delete;
     NativeCanonicalArena& operator=(const NativeCanonicalArena&) = delete;

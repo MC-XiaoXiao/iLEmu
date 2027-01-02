@@ -2923,7 +2923,6 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         case Kind::CoreSurface:
         case Kind::AmbientLightHid:
         case Kind::PowerRoot:
-        case Kind::Baseband:
         case Kind::NetworkStack:
         case Kind::AesAccelerator:
             // These client kinds have no method handler on the 32-bit path.
@@ -2932,6 +2931,7 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
             dispatch(kernel_iokit::display::dispatch_connect_method,
                 shared_state, process);
             break;
+        case Kind::Baseband:
         case Kind::Generic:
         case Kind::IpAppender:
         case Kind::SerialMultiplexer:

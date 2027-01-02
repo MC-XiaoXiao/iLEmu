@@ -207,6 +207,7 @@ private:
     [[nodiscard]] WakeOutcome drop_mutex_locked(std::uint32_t process_id,
         DarwinPsynchObject object, std::uint32_t lock_generation,
         std::uint32_t unlock_generation, std::uint32_t flags);
+    [[nodiscard]] static bool consume_condition_prepost(QueueState& queue, std::uint32_t sequence);
     [[nodiscard]] static bool consume_mutex_prepost(QueueState& queue,
         std::uint32_t sequence, std::uint32_t flags);
     [[nodiscard]] static std::optional<std::uint32_t> try_rw_overlap(RwState& rw,

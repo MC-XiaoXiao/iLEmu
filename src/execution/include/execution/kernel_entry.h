@@ -9,6 +9,16 @@ enum IlemuTimeofdayMode {
     ILEMU_TIMEOFDAY_COPYOUT = 2,
 };
 
+/* The per-thread has_signal_mask wire word was originally a boolean.
+ * Advertise extensions only with bit zero set, so old runners still see
+ * exactly the same permission. Older hosts send only zero or one. */
+enum IlemuThreadEntryFlags {
+    ILEMU_THREAD_SIGNAL_MASK = 1U,
+    ILEMU_THREAD_CANCEL_QUERY = 2U,
+    ILEMU_THREAD_RW_DOWNGRADE_STUB = 4U,
+    ILEMU_THREAD_RW_UPGRADE_STUB = 8U,
+};
+
 /* Immutable for one execution window. No pointers, handles or authority to
  * mutate a task. A worker can use this entry without acquiring a VM lock or
  * calling out to a device. Every other trap returns to the owning kernel. */

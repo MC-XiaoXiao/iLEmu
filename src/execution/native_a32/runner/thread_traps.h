@@ -78,6 +78,17 @@ static inline bool ilemu_thread_entry_ordered(const IlemuKernelView *view,
         view->register_timeofday != ILEMU_TIMEOFDAY_COPYOUT;
 }
 
+// All three admitted routes use bsd_success(0), including the second
+// return word. Older shared-region and real rwlock implementations stay out.
+static inline bool ilemu_thread_zero_result(const IlemuA32ThreadView *thread,
+    uint32_t number, uint32_t action)
+{
+    const uint32_t flags = thread->has_signal_mask;
+    return (number == 333U && !action && (flags & ILEMU_THREAD_CANCEL_QUERY)) ||
+        (number == 299U && (flags & ILEMU_THREAD_RW_DOWNGRADE_STUB)) ||
+        (number == 300U && (flags & ILEMU_THREAD_RW_UPGRADE_STUB));
+}
+
 /* Every carrier uses its own request, including single-thread runs.
  * Copyout must never fault, promote a page or start a new write journal. */
 static inline bool ilemu_thread_trap(const IlemuKernelView *view,
@@ -97,7 +108,7 @@ static inline bool ilemu_thread_trap(const IlemuKernelView *view,
         *value = thread->thread_self_id;
         return true;
     }
-    if ((number != 48U && number != 329U) || !thread->has_signal_mask || input ||
+    if ((number != 48U && number != 329U) || !(thread->has_signal_mask & ILEMU_THREAD_SIGNAL_MASK) || input ||
         (output && !writable(output)))
         return false;
     if (output)

@@ -374,16 +374,18 @@ public:
     // A shared vnode may grow after mmap. Its reserved range is independent
     // of the bytes available to the pager at the time of the call.
     enum class Extent { Fixed, LiveVnode };
+    enum class Identity { Generation, Content };
     [[nodiscard]] static std::shared_ptr<FileMappingPreparation> begin(
         std::shared_ptr<FilePageCache> cache, const std::filesystem::path& path,
         std::uint64_t file_offset, std::uint64_t size, int source_descriptor = -1,
         bool defer_completion = false,
         std::uint64_t eof_alignment = guest_memory_page_size,
-        Extent extent = Extent::Fixed);
+        Extent extent = Extent::Fixed, Identity identity = Identity::Content);
     [[nodiscard]] bool ready() const noexcept;
+    // Worker-selection hint for HostFileMappingPreparer. Both lanes run complete().
     [[nodiscard]] bool requires_identity() const noexcept
     {
-        return requires_identity_;
+        return use_identity_lane_;
     }
     [[nodiscard]] std::optional<std::shared_ptr<GuestFileBacking>> result() const;
     void complete();
@@ -400,7 +402,7 @@ private:
     std::function<std::shared_ptr<GuestFileBacking>()> completion_;
     std::shared_ptr<GuestFileBacking> result_;
     std::shared_ptr<void> admission_;
-    bool requires_identity_ { };
+    bool use_identity_lane_ { };
     std::atomic_flag started_ { };
     std::atomic<bool> ready_ { false };
 };
@@ -485,6 +487,9 @@ public:
     // Includes unmapped cache entries and other sessions, so this is an
     // upper bound on the resident backing count of any single session.
     [[nodiscard]] static std::size_t live_count() noexcept;
+    // Count physical slots until the last pin goes away, including pins
+    // held by a stopped helper awaiting reap.
+    inline static std::atomic_size_t owned_backing_pages {}, borrowed_backing_pages {}, canonical_slot_pages {};
     // ARM64's direct page tables use one pointer type for read and write
     // entries. File-cached pages are installed read-only and detached before
     // a store. Other consumers use bytes() for a const view.
@@ -891,9 +896,11 @@ public:
     load_pages(const std::filesystem::path& path, std::uint64_t file_offset,
         std::uint32_t size);
 
+    // For read-side admission while the shared writer is busy elsewhere.
+    [[nodiscard]] bool pending_writeback(int descriptor) const;
+    [[nodiscard]] std::shared_ptr<const GuestFileIoState> retain_file_object(int descriptor);
     // Host descriptor writes bypass GuestPageBacking. Reflect their completed
     // byte range into every live MAP_SHARED page for the same file object.
-    [[nodiscard]] std::shared_ptr<const GuestFileIoState> retain_file_object(int descriptor);
     [[nodiscard]] std::size_t reflect_descriptor_write(int file_descriptor,
         std::uint64_t file_offset, std::span<const std::byte> bytes);
     [[nodiscard]] std::shared_ptr<SharedFileWriteback> capture_shared_vnode(int descriptor);
@@ -930,8 +937,8 @@ private:
         std::shared_ptr<const GuestFileBacking> reusable_mapping,
         int source_descriptor = -1, bool defer_completion = false,
         std::uint64_t eof_alignment = guest_memory_page_size,
-        FileMappingPreparation::Extent extent =
-            FileMappingPreparation::Extent::Fixed);
+        FileMappingPreparation::Extent extent = FileMappingPreparation::Extent::Fixed,
+        FileMappingPreparation::Identity identity = FileMappingPreparation::Identity::Content);
 
     struct Identity {
         GuestFileGeneration generation;
@@ -1040,6 +1047,10 @@ private:
     std::size_t mutable_page_prune_interval_ { 1024U };
     std::map<std::pair<std::uint64_t, std::uint64_t>,
         std::weak_ptr<const GuestFileIoState>> file_objects_;
+    // Unlike file_objects_, these descriptors were opened for pager I/O
+    // (never an arbitrary O_APPEND or write-only guest descriptor).
+    std::map<std::pair<std::uint64_t, std::uint64_t>,
+        std::weak_ptr<GuestFileIoState>> data_pagers_;
     std::size_t file_object_insertions_since_prune_ { };
     FilePageCacheStats stats_;
 };

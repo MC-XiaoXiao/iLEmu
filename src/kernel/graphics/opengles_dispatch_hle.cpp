@@ -797,10 +797,13 @@ std::uint32_t OpenGlesDispatchHle::set_surface_parameter(UserlandHleCall& call,
     } else {
         // A mutable lookup detaches textures held by queued draws.
         const auto* resource = std::as_const(owner_.resources_).texture(texture);
-        if (!resource || !resource->levels.contains(0U))
+        if (!resource)
+            return bad_value;
+        const auto level = resource->levels.find(0U);
+        if (level == resource->levels.end())
             return bad_value;
         const bool inverted = words[1] == 0U;
-        if (resource->levels.at(0U).render_target_inverted_vertical != inverted)
+        if (level->second.render_target_inverted_vertical != inverted)
             owner_.resources_.texture(texture)->levels.at(0U).render_target_inverted_vertical = inverted;
     }
     return 0U;

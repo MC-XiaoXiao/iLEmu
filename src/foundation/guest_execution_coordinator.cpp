@@ -6,6 +6,7 @@
 #include "foundation/guest_execution_coordinator.hpp"
 #include "foundation/android_thread_affinity.hpp"
 #include "foundation/cpu_run_result.hpp"
+#include "foundation/performance.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -263,23 +264,27 @@ struct GuestExecutionCoordinator::Impl {
         std::thread worker;
         // Indexed by scheduled processor, independent of the worker carrying it.
         std::uint64_t last_owner { };
-#if defined(__ANDROID__)
-        bool affinity_initialized {};
-#endif
     };
-    Impl(std::size_t worker_count, CpuTimeSource source)
+    Impl(std::size_t worker_count, CpuTimeSource source, [[maybe_unused]] WorkerAffinity placement)
         : channels(worker_count), cpu_time_source(std::move(source))
     {
 #if defined(__ANDROID__)
-        // Capture the session mask before the control owner selects a prime CPU.
-        have_affinity = sched_getaffinity(0, sizeof(affinity), &affinity) == 0;
+        // Start with all fast CPUs. The control scope publishes the actual
+        // worker split once it has tried to reserve Prime.
+        split = placement == WorkerAffinity::Split;
+        cpu_set_t allowed {};
+        if (placement == WorkerAffinity::Inherit || sched_getaffinity(0, sizeof(allowed), &allowed))
+            return;
+        const auto clusters = android_cpu_clusters(allowed);
+        worker_masks.fast = clusters.worker_mask(allowed, allowed);
+        if (split)
+            worker_masks.little = clusters.little;
 #endif
     }
 
 #if defined(__ANDROID__)
-    cpu_set_t affinity {};
-    bool peer_affinity_selected {};
-    bool have_affinity {};
+    AndroidWorkerMasks worker_masks;
+    bool split {};
 #endif
     std::mutex mutex;
     std::condition_variable completion_available;
@@ -349,8 +354,8 @@ struct GuestExecutionCoordinator::Impl {
 };
 
 GuestExecutionCoordinator::GuestExecutionCoordinator(std::size_t worker_count,
-    CpuTimeSource cpu_time_source)
-    : impl_ { std::make_unique<Impl>(worker_count, std::move(cpu_time_source)) }
+    CpuTimeSource cpu_time_source, WorkerAffinity affinity)
+    : impl_ { std::make_unique<Impl>(worker_count, std::move(cpu_time_source), affinity) }
 {
     if (worker_count == 0U)
         throw std::invalid_argument { "guest execution requires a channel" };
@@ -424,6 +429,17 @@ void GuestExecutionCoordinator::submit_async(std::size_t channel, GuestExecution
     submit_request(channel, request, true);
 }
 
+std::size_t GuestExecutionCoordinator::fast_worker_count() const noexcept
+{
+#if defined(__ANDROID__)
+    if (impl_->split) {
+        const auto published = AndroidWorkerAffinity::fast_count();
+        return std::min(published ? published : impl_->worker_masks.fast_count(), impl_->channels.size());
+    }
+#endif
+    return impl_->channels.size();
+}
+
 void GuestExecutionCoordinator::submit_request(std::size_t channel_index,
     GuestExecutionRequest& request, bool async)
 {
@@ -456,20 +472,6 @@ void GuestExecutionCoordinator::submit_request(std::size_t channel_index,
     if (!async && duplicate())
         throw std::logic_error { "guest CPU already has an outstanding request" };
     if (async) {
-#if defined(__ANDROID__)
-        // Discover capacity against the pre-split session mask. Newly created
-        // workers may themselves have inherited just the owner's Prime CPU.
-        if (!impl_->peer_affinity_selected) {
-            impl_->peer_affinity_selected = true;
-            if (impl_->have_affinity && CPU_COUNT(&impl_->affinity) > 1) {
-                cpu_set_t owner {};
-                if (sched_getaffinity(0, sizeof(owner), &owner) != 0)
-                    CPU_ZERO(&owner);
-                const auto clusters = android_cpu_clusters(impl_->affinity);
-                impl_->affinity = clusters.worker_mask(impl_->affinity, owner);
-            }
-        }
-#endif
         request.host_channel = channel_index;
         request.continuation = nullptr;
     }
@@ -502,6 +504,22 @@ void GuestExecutionCoordinator::publish(GuestExecutionRequest& request,
         lock.unlock();
         channel.work_available.notify_one();
     }
+}
+
+bool GuestExecutionCoordinator::has_completed_async_in_mask(std::uint64_t channel_mask) const noexcept
+{
+    if (completed_mask_.load(std::memory_order_acquire) & channel_mask)
+        return true;
+    if (!completed_count_.load(std::memory_order_acquire))
+        return false;
+    // Only pools wider than 64 publish the count. It can precede Completed.
+    for (; channel_mask; channel_mask &= channel_mask - 1) {
+        const auto index = static_cast<std::size_t>(std::countr_zero(channel_mask));
+        const auto& channel = impl_->channels[index];
+        if (channel.async && channel.state.load(std::memory_order_acquire) == Impl::State::Completed)
+            return true;
+    }
+    return false;
 }
 
 bool GuestExecutionCoordinator::any_completed() const noexcept
@@ -935,7 +953,7 @@ void GuestExecutionCoordinator::execute_bound(GuestExecutionRequest& request,
         if (request.new_host_turn)
             request.host_deadline = deadline;
         if (deadline <= entered) {
-            request.skipped_before_entry = !request.native_dispatch;
+            request.skipped_before_entry = true;
             request.result.host_yielded = true;
             return;
         }
@@ -994,6 +1012,15 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
     std::snprintf(name, sizeof(name), "ilemu-lane-%zu", index + 1);
     pthread_setname_np(pthread_self(), name);
 #endif
+#if defined(__ANDROID__)
+    std::optional<AndroidWorkerAffinity> placement;
+    unsigned placement_checks = 0, placement_generation = 0;
+    if (impl_->split) {
+        reset_android_child_nice();
+        placement.emplace(impl_->worker_masks, index, AndroidWorkerAffinity::Kind::Lane);
+    } else if (const auto& mask = impl_->worker_masks.fast; CPU_COUNT(&mask))
+        sched_setaffinity(0, sizeof(mask), &mask);
+#endif
     // Deque growth is serialized with this initial lookup. The reference
     // remains valid when the owner adds channels between windows.
     std::unique_lock lock { impl_->mutex };
@@ -1022,9 +1049,6 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
         return { hit, hit };
     };
     auto refill_spin = 12us;
-#if defined(__ANDROID__)
-    unsigned affinity_retry = 0;
-#endif
     for (;;) {
         if (!ready()) {
             work_lock.lock();
@@ -1040,19 +1064,20 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
         }
         if (channel.state.load(std::memory_order_acquire) != Impl::State::Submitted)
             return;
+        channel.state.store(Impl::State::Running, std::memory_order_relaxed);
 #if defined(__ANDROID__)
-        if (channel.async && !channel.affinity_initialized && impl_->have_affinity) {
-            if (affinity_retry)
-                --affinity_retry;
-            else if (sched_setaffinity(0, sizeof(impl_->affinity), &impl_->affinity) == 0)
-                channel.affinity_initialized = true;
-            else
-                affinity_retry = 63;
+        if (placement) {
+            const auto generation = AndroidWorkerAffinity::generation();
+            if (generation != placement_generation || ++placement_checks % 1024U == 0) {
+                placement->check_lane();
+                placement_generation = generation;
+            }
         }
 #endif
-        channel.state.store(Impl::State::Running, std::memory_order_relaxed);
         const bool async = channel.async;
         execute_on_channel(*channel.request);
+        if (async && channel.request->native_dispatch && performance_counters().enabled())
+            channel.request->completed_at = Clock::now();
         // Masked async waiters test only the bit. Its SC publication orders
         // Completed before collection and precedes wake_control's SC probe.
         // State-scanning waiters need the same SC edge on Completed itself.

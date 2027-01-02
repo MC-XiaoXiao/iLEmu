@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <mutex>
 #include <utility>
@@ -1570,6 +1571,12 @@ void record_bootstrap_lookup_locked(KernelSharedState& state,
     if (reply_object != 0 && !service_name.empty()) {
         const auto origin_touch_sequence =
             springboard_launch_origin_touch_sequence_locked(state);
+        // The lookup observer receives a PID. Only a sole live thread
+        // identifies the caller unambiguously. Never guess from reply-port
+        // ownership, which is task-wide.
+        const auto task = state.task_thread_port_objects.find(requester_process_id);
+        const auto origin = task != state.task_thread_port_objects.end() && task->second.size() == 1
+            ? task->second.begin()->second : 0U;
         state.pending_bootstrap_service_requests[reply_object].push_back(
             KernelSharedState::PendingBootstrapServiceRequest {
                 KernelSharedState::PendingBootstrapServiceRequest::Kind::Lookup,
@@ -1578,7 +1585,7 @@ void record_bootstrap_lookup_locked(KernelSharedState& state,
                 process_is_springboard_locked(state, requester_process_id) &&
                     !state.springboard_unlock_touch_pending &&
                     !state.springboard_unlock_touch_active &&
-                    origin_touch_sequence != 0U });
+                    origin_touch_sequence != 0U, origin });
     }
 }
 
@@ -1639,11 +1646,12 @@ ServiceResolution record_bootstrap_reply_locked(KernelSharedState& state,
                               ? reply_port->receive_owner
                               : receiver_process_id;
     if (service == transfers.end()) {
-        if (!check_in && receiver != 0U) {
+        if (!check_in && receiver != 0U && receiver == request.requester_process_id &&
+            request.requester_thread_object) {
             const auto generation =
                 state.bootstrap_service_generations[service_name];
             state.pending_bootstrap_retries[receiver] =
-                PendingTimer::BootstrapRetry { service_name, generation };
+                PendingTimer::BootstrapRetry { service_name, generation, request.requester_thread_object };
         }
         return ServiceResolution { 0, 0, false, service_name };
     }
@@ -2033,32 +2041,15 @@ void record_application_spawn(KernelSharedState& state,
     SceneCoordinator* scenes, bool force_foreground)
 {
     std::lock_guard lock { state.mach_mutex };
-    // Older SpringBoard launches fork through launchd and then SETEXEC in the
-    // child, so that successful child has parent PID 1 rather than the
-    // SpringBoard PID. Keep this exception causal: a SETEXEC application is
-    // foreground-observable only while a physical touch or exact handoff is
-    // still pending. A child created before the touch cannot claim it merely
-    // because its background initialization delayed SETEXEC. Diagnostic input
-    // completion is not foreground intent.
-    // Ordinary/background launches retain the sender guard.
-    const auto exact_foreground_handoff =
-        state.foreground_application_attempt_process_id == process_id ||
-        state.pending_application_handoff_process_id == process_id;
-    const auto process = state.processes.find(process_id);
-    const auto physical_launch_candidate =
-        state.pending_application_launch_touch_sequence &&
-        process != state.processes.end() &&
-        process->second.incarnation >=
-            state.pending_application_launch_incarnation_boundary;
-    const auto causal_setexec_foreground =
-        force_foreground &&
-        (physical_launch_candidate || exact_foreground_handoff);
-    if ((!process_is_springboard_locked(state, sender_process_id) &&
-            !causal_setexec_foreground) ||
-        process_id == 0U || !is_application_executable_path(executable_path) ||
-        std::find(arguments.begin(), arguments.end(), "--suspended") !=
-            arguments.end()) {
+    // launchd may install an image directly or fork a helper that later
+    // performs SETEXEC. Both paths need the same gesture or exact handoff.
+    if (!process_id || !is_application_executable_path(executable_path) ||
+        std::ranges::find(arguments, "--suspended") != arguments.end())
         return;
+    if (!process_is_springboard_locked(state, sender_process_id)) {
+        if ((sender_process_id != 1U && !force_foreground) ||
+            !state.matches_launch_gesture_locked(process_id))
+            return;
     }
     const auto physical_touch_sequence =
         state.pending_application_launch_touch_sequence;

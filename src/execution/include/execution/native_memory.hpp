@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 
 namespace ilemu::execution {
 
@@ -20,6 +21,16 @@ constexpr std::size_t native_page_size = 4096;
 // This is a per-VM ceiling. Storage is allocated one arena at a time.
 constexpr std::size_t native_canonical_arena_count = 64;
 constexpr std::size_t native_max_canonical_range = 32;
+
+// Process-wide, sampled only at idle/shutdown. Warm pool entries and
+// unpublished layout candidates do not count as active guest runners.
+struct NativeMemoryCensus {
+    std::atomic_size_t active_runners {}, peak_active_runners {};
+    std::atomic_size_t live_hibernated {}, hibernated_runners {}, reattached_runners {}, hibernate_reattach_collisions {};
+    std::atomic_size_t mirror_owned_baseline_pages {}, fault_repair_entries {};
+};
+inline NativeMemoryCensus native_memory_census;
+
 enum class NativeAccess { Read = 1, Write = 2, Execute = 4 };
 using NativePageBytes = std::array<std::byte, native_page_size>;
 
@@ -69,6 +80,25 @@ inline constexpr NativeFastTrapSignature native_fast_trap_signatures[] {
     { "_mach_absolute_time", 4, 0, { 0xe3e0c002, 0xef000080, 0xe12fff1e } },
 };
 
+// iOS 10 passes tv/tz in r0/r1 and clears the optional mach-time pointer.
+// A zero tail selects copyout instead of the legacy register-return STM.
+inline constexpr NativeFastTrapSignature native_timeofday_copyout {
+    "___gettimeofday", 8, 0, { 0xe3a02000, 0xe3a0c074, 0xef000080, 0x3a000004,
+        0xe59fc004, 0xe79fc00c, 0xea000000, 0, 0xe12fff1c, 0xe12fff1e }
+};
+
+inline const NativeFastTrapSignature* match_native_fast_trap(
+    std::uint8_t kind, std::span<const std::byte> bytes)
+{
+    const auto& signature = native_fast_trap_signatures[kind];
+    if (signature.matches(bytes))
+        return &signature;
+    if (signature.symbol == native_timeofday_copyout.symbol &&
+        native_timeofday_copyout.matches(bytes))
+        return &native_timeofday_copyout;
+    return nullptr;
+}
+
 struct NativePageState {
     unsigned permissions = 0;
     // Multiple addresses with the same nonzero identity share writes.
@@ -107,6 +137,8 @@ struct NativeHostLoad {
 
 namespace native_a32 { class RunnerSession; }
 
+class NativeMemoryLease;
+
 class NativeMemorySession {
 public:
     struct Pool {
@@ -115,6 +147,9 @@ public:
         virtual void trim_idle() = 0;
     };
     std::weak_ptr<Pool> pool;
+    // Hibernation fence. With async retirement, retain through waitpid and
+    // the final physical mapping pin, without extending the VM lifetime.
+    std::shared_ptr<void> retirement_fence;
     bool reused = false;
 
     static constexpr std::size_t change_capacity = 256;
@@ -124,6 +159,19 @@ public:
     // Only a stopped helper with all guest writes published can be taken
     // away from a live address space and reset for another task.
     virtual bool can_recycle() const noexcept { return false; }
+    enum class TrimBlock { None, Busy, DirtyPublication, ExclusiveTracking, RunnerFloor };
+    struct IdleTrim {
+        std::size_t bytes {};
+        bool detach {};
+        TrimBlock blocked {};
+    };
+    virtual IdleTrim trim_for_idle(NativeMemoryLease&, bool /*may_hibernate*/)
+    {
+        trim_idle();
+        return {};
+    }
+    virtual void attached() noexcept {}
+    virtual void detached() noexcept {}
     virtual std::span<const NativeHostLoad> host_image_loads() const noexcept { return {}; }
     [[nodiscard]] virtual bool supports_anywhere_probe() const noexcept { return false; }
     // Check only a proposed ordinary anywhere allocation. No guest bytes or
@@ -200,6 +248,16 @@ private:
     bool full_refresh_ = true;
 };
 
+// A single-use snapshot of a hibernated VM. The dispatch keeps its VM
+// alive, but holds no memory lease during helper launch or layout probes.
+class NativeWakePlan {
+public:
+    virtual ~NativeWakePlan() = default;
+    virtual std::optional<std::uint32_t> image_probe_address() const noexcept = 0;
+    virtual std::optional<std::uint32_t> overlap(NativeMemorySession&) = 0;
+    virtual bool attach(std::unique_ptr<NativeMemorySession>&) = 0;
+};
+
 // A runner holds a lease until it has stopped and published its writes.
 // Guest mappings remain stable and copyout cannot race that publication.
 class NativeMemoryLease {
@@ -226,6 +284,14 @@ public:
     virtual void end_carrier() {}
     virtual bool has_running_peer() const noexcept { return false; }
     virtual std::unique_ptr<NativeMemorySession>& session() noexcept = 0;
+    virtual std::unique_ptr<NativeWakePlan> begin_wake() { return {}; }
+    virtual void reset_session() noexcept { session().reset(); }
+    virtual bool hibernated() const noexcept { return false; }
+    virtual void attach_session(std::unique_ptr<NativeMemorySession> candidate) noexcept
+    {
+        session() = std::move(candidate);
+        session()->attached();
+    }
     // Preflight the executable image's fixed address without faulting it in.
     virtual std::optional<std::uint32_t> image_probe_address() const noexcept
     {
@@ -236,6 +302,12 @@ public:
     virtual bool allows_initial_image_retry() const noexcept { return false; }
     virtual std::optional<std::uint32_t> host_image_overlap(
         std::span<const NativeHostLoad>) const { return {}; }
+    // A pristine wake candidate has no guest mappings yet. Implementations
+    // can additionally check reservations outside the reported image.
+    virtual std::optional<std::uint32_t> wake_layout_overlap(NativeMemorySession& candidate) const
+    {
+        return host_image_overlap(candidate.host_image_loads());
+    }
     // An executed access can install a VM translation, materialize file bytes,
     // and charge the task. A result may instead identify a fault or a native
     // mapping incompatibility.

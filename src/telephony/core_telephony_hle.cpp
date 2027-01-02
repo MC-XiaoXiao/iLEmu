@@ -646,10 +646,21 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
             // bypass the offline transport policy.
             call.resume_original_persistently();
         });
+    // Registrations belong to one process registry and run under its task
+    // lock. Cache both outcomes, but still check each notification name.
+    struct ObserverClient {
+        std::uint32_t pid {};
+        std::uint64_t generation {};
+        bool offline {};
+    };
     registry.register_function(std::string { core_foundation_image },
         std::string { notification_center_add_observer },
-        [offline_transport](UserlandHleCall& call) {
-            if (offline_transport && is_offline_ui_client(call) &&
+        [offline_transport, client = ObserverClient {}](UserlandHleCall& call) mutable {
+            if (offline_transport && (client.pid != call.process_id() ||
+                    client.generation != call.loaded_image_generation())) {
+                client = { call.process_id(), call.loaded_image_generation(), is_offline_ui_client(call) };
+            }
+            if (offline_transport && client.offline &&
                 // CFNotificationCenterAddObserver(center, observer,
                 // callback, name, object, behavior) places it in r3.
                 is_radio_dead_notification(call, 3U)) {

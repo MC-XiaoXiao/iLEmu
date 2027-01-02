@@ -55,6 +55,54 @@
 namespace ilemu {
 namespace {
 
+    bool path_stat_call(std::uint32_t number)
+    {
+        return number == 188U || number == 190U || number == 338U ||
+            number == 340U || number == 341U || number == 342U || number == 470U;
+    }
+
+    // Only cache ENOENT for a watched leaf on a read-only firmware volume.
+    // Use the resolved host name so a redirected guest link or the preferences
+    // fallback still goes through normal resolution on every open. Called with
+    // filesystem_mutex held, including the mount-table check.
+    std::filesystem::file_status read_only_open_status(const KernelSharedState& state,
+        const hfs::VolumeLayout& volumes, const std::filesystem::path& root,
+        const std::filesystem::path& host, std::error_code& error)
+    {
+        struct Missing {
+            std::string path;
+            std::uint64_t parent {}, mutation {};
+        };
+        static thread_local std::array<Missing, 256> misses;
+        if (host.native().size() > 512)
+            return std::filesystem::status(host, error);
+        auto& entry = misses[std::hash<std::string> {}(host.native()) % misses.size()];
+        const auto& registry = *state.guest_file_generation_registry;
+        const auto immutable = [&] {
+            const auto* mount = kernel_bsd::mounted_entry_for_host_path(root, state.mounts, host);
+            return mount && (mount->flags & 1U) &&
+                (volumes.for_host_path(host).mount_flags & 1U);
+        };
+        if (entry.parent && entry.path == host.native() &&
+            entry.mutation == registry.mutation_generation() && immutable() &&
+            watched_parent_epoch(root, host) == entry.parent) {
+            error = std::make_error_code(std::errc::no_such_file_or_directory);
+            return std::filesystem::file_status { std::filesystem::file_type::not_found };
+        }
+        const auto status = std::filesystem::status(host, error);
+        if (status.type() != std::filesystem::file_type::not_found ||
+            error != std::errc::no_such_file_or_directory || !immutable())
+            return status;
+        const auto serial = watched_parent_epoch(root, host);
+        const auto mutation = registry.mutation_generation();
+        struct stat leaf {};
+        // A dangling symlink is not proof of absence in this directory.
+        if (serial && ::lstat(host.c_str(), &leaf) < 0 && errno == ENOENT &&
+            watched_parent_epoch(root, host) == serial && registry.mutation_generation() == mutation)
+            entry = { host.native(), serial, mutation };
+        return status;
+    }
+
     // PhotoLibrary publishes a finished data fork, then unlinks the staging
     // name. Android app storage can reject link(2) even within one directory.
     // A snapshot is safe for this handoff only. General links need a shared
@@ -593,9 +641,37 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
     if (!file_rename_effects_.empty())
         return false;
     const auto& r = cpu.registers();
+    const auto renaming = [&] {
+        return shared_state_->filesystem_renames_pending.load(std::memory_order_acquire) != 0;
+    };
     const auto busy = [&] {
-        return shared_state_->shared_file_writer->pending() || !shared_state_->file_io.empty() ||
-            shared_state_->filesystem_renames_pending.load(std::memory_order_acquire);
+        return shared_state_->shared_file_writer->pending() || !shared_state_->file_io.empty();
+    };
+    // Check the resolved host vnode, never a guest path prefix. While only
+    // reads are outstanding the shared namespace lock already suffices.
+    const auto lookup_allowed = [&](const std::filesystem::path& host) {
+        if (!busy())
+            return true;
+        const std::unique_lock admission { shared_state_->file_io_mutex, std::try_to_lock };
+        if (!admission)
+            return false;
+        if (!shared_state_->shared_file_writer->pending() && shared_state_->file_io.only_reads())
+            return true;
+        // Only compare identities. O_PATH cannot activate a device or
+        // block opening a FIFO. Namespace mutations remain global barriers.
+#ifdef O_PATH
+        constexpr int mode = O_PATH;
+#else
+        constexpr int mode = O_RDONLY | O_NONBLOCK;
+#endif
+        const int fd = ::open(host.c_str(), mode | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0)
+            return false;
+        const bool allowed = !shared_state_->file_io.conflicts_with_read(fd) &&
+            (!shared_state_->shared_file_writer->pending() ||
+                !shared_state_->shared_mapping_page_cache->pending_writeback(fd));
+        ::close(fd);
+        return allowed;
     };
     if (number == darwin::syscall::open) {
         namespace flags = darwin::open_flag;
@@ -613,7 +689,7 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
                     (*path == "/etc/resolv.conf" || *path == "/var/run/resolv.conf"))))
             return false;
         const std::shared_lock lock { shared_state_->filesystem_mutex };
-        if (busy())
+        if (renaming() || (device && busy()))
             return false;
         if (output_.enabled("[vfs]"))
             output_.write("[vfs] open " + *path + "\n");
@@ -622,9 +698,14 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
             open_simple_device(cpu, *device, r[1]);
             return true;
         }
-        auto host = resolve_read_path(cpu, *path, true, !r[1] && path->front() == '/');
+        const bool ordinary = !r[1] && path->front() == '/';
+        auto host = resolve_read_path(cpu, *path, true, ordinary);
+        if (!lookup_allowed(host))
+            return false;
         std::error_code error;
-        const auto status = std::filesystem::status(host, error);
+        const auto status = ordinary
+            ? read_only_open_status(*shared_state_, hfs_volumes_, rootfs_, host, error)
+            : std::filesystem::status(host, error);
         if (status.type() == std::filesystem::file_type::not_found) {
             bsd_error(cpu, darwin::error::no_entry);
             return true;
@@ -634,8 +715,38 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
         return open_vnode_locked(cpu, std::move(host), r[1], true);
     }
     const std::shared_lock lock { shared_state_->filesystem_mutex, std::try_to_lock };
-    if (!lock || busy())
+    if (!lock || renaming())
         return false;
+    if (busy() && number != 153U && number != darwin::syscall::read && number != 6U &&
+        number != 33U && number != darwin::syscall::fcntl && !path_stat_call(number) &&
+        !((number == 220U || number == 349U) && !shared_state_->shared_file_writer->pending() &&
+            shared_state_->file_io.only_reads()))
+        return false;
+    if (number == 10U) {
+        // Match unlink's socket lookup before the vnode lookup. Never
+        // remove a vnode on a lane: quota, watch and sidecar publication
+        // belong to the serial namespace transaction.
+        const auto path = memory_.read_resident_c_string(r[0]);
+        if (!path)
+            return false;
+        const auto host = resolve_guest_path(cpu, *path, false);
+        {
+            const std::unique_lock sockets { shared_state_->socket_mutex, std::try_to_lock };
+            if (!sockets || shared_state_->unix_socket_nodes.contains(host.generic_string()))
+                return false;
+        }
+        std::error_code error;
+        const auto status = std::filesystem::symlink_status(host, error);
+        if (error || status.type() == std::filesystem::file_type::not_found)
+            bsd_error(cpu, darwin::error::no_entry);
+        else if (std::filesystem::is_directory(status))
+            bsd_error(cpu, 21U);
+        else
+            return false;
+        return true;
+    }
+    if (number == 349U)
+        return dispatch_bsd_directory(cpu, number);
     if (number == 6U) {
         const auto fd = r[0];
         if (descriptor_guards_.contains(fd) || duplicated_descriptors_.contains(fd) ||
@@ -644,14 +755,22 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
             return false;
         if (const auto device = virtual_descriptors_.find(fd); device != virtual_descriptors_.end()) {
             const auto& kind = device->second;
-            if (kind != bsd::null_device::descriptor_kind && kind != "console" &&
-                kind != "random" && kind != "resolver-config" && kind != "kqueue")
+            if (busy() || (kind != bsd::null_device::descriptor_kind && kind != "console" &&
+                kind != "random" && kind != "resolver-config" && kind != "kqueue"))
                 return false;
         } else {
             const auto file = regular_file_open_descriptions_.find(fd);
             if (file == regular_file_open_descriptions_.end() || !file_descriptors_.contains(fd) ||
                 file->second->posix_shared_memory || file->second->posix_semaphore)
                 return false;
+            if (busy()) {
+                const std::unique_lock admission { shared_state_->file_io_mutex, std::try_to_lock };
+                const auto host = file->second->host_descriptor();
+                if (!admission || (shared_state_->shared_file_writer->pending() &&
+                        shared_state_->shared_mapping_page_cache->pending_writeback(host)) ||
+                    shared_state_->file_io.conflicts_with_read(host, file->second->identifier()))
+                    return false;
+            }
             // Only task-local owners can update close_owner without racing
             // a close in another process. A local dup pins the fileglob.
             const auto owners = file->second.use_count();
@@ -679,16 +798,16 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
         const auto fd = duplicate == duplicated_descriptors_.end() ? r[0] : duplicate->second;
         const auto file = regular_file_open_descriptions_.find(fd);
         if (file == regular_file_open_descriptions_.end() || !file_descriptors_.contains(fd) ||
-            file->second->posix_shared_memory || descriptor_guards_.contains(r[0]) ||
-            descriptor_guards_.contains(fd) || virtual_block_descriptors_.contains(fd) ||
+            file->second->posix_shared_memory || virtual_block_descriptors_.contains(fd) ||
             virtual_descriptors_.contains(fd) || fsevent_descriptors_.contains(fd) ||
-            socket_options_.contains(fd) || !file_offsets_.contains(fd) ||
-            r[2] > 65536U || (r[2] && !memory_.writable_private_data_range(r[1], r[2])))
+            socket_options_.contains(fd) || (number != 153U && !file_offsets_.contains(fd)))
             return false;
         if (number != 344U)
             return file->second->is_regular_file() && try_lane_file_read(cpu, fd, number == 153U);
         // /dev enumeration consults device providers.
-        if ((r[3] && !memory_.writable_private_data_range(r[3], 8U)) ||
+        if (descriptor_guards_.contains(r[0]) || descriptor_guards_.contains(fd) ||
+            r[2] > 65536U || (r[2] && !memory_.writable_private_data_range(r[1], r[2])) ||
+            (r[3] && !memory_.writable_private_data_range(r[3], 8U)) ||
             file_descriptors_.at(fd) == rootfs_ / "dev")
             return false;
         dispatch_bsd_getdirentries(cpu, true);
@@ -731,10 +850,11 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
         const auto duplicate = duplicated_descriptors_.find(r[0]);
         const auto fd = duplicate == duplicated_descriptors_.end() ? r[0] : duplicate->second;
         const auto path = file_descriptors_.find(fd);
-        if (path == file_descriptors_.end() || descriptor_guards_.contains(r[0]) ||
-            descriptor_guards_.contains(fd))
+        if (path == file_descriptors_.end())
             return false;
         if (number == 199) {
+            if (descriptor_guards_.contains(r[0]) || descriptor_guards_.contains(fd))
+                return false;
             const auto file = regular_file_open_descriptions_.find(fd);
             if (file == regular_file_open_descriptions_.end() || !file->second->is_regular_file() ||
                 file->second->posix_shared_memory || virtual_block_descriptors_.contains(fd) ||
@@ -751,12 +871,24 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
             const auto file = regular_file_open_descriptions_.find(fd);
             const bool query = r[1] == darwin::fcntl_command::get_record_lock ||
                 r[1] == darwin::fcntl_command::get_ofd_lock;
-            constexpr auto size = darwin::record_lock::size;
+            const bool timed = r[1] == darwin::fcntl_command::set_ofd_lock_timeout || r[1] == 10U;
+            const auto size = darwin::record_lock::size + (timed ? 8U : 0U);
             if (file == regular_file_open_descriptions_.end() || !file->second->is_regular_file() ||
                 file->second->posix_shared_memory || !memory_.private_anonymous_range(r[2], size) ||
                 !memory_.accessible(r[2], size, MemoryPermission::Read) ||
                 (query && !memory_.writable_private_data_range(r[2], size)))
                 return false;
+            // Only SEEK_END depends on file size. The lock adapter reads
+            // whence from guest memory again, so rule out conflicting
+            // writers for the entire vnode regardless of the input value.
+            if (busy()) {
+                const std::unique_lock admission { shared_state_->file_io_mutex, std::try_to_lock };
+                const auto host = file->second->host_descriptor();
+                if (!admission || shared_state_->file_io.conflicts_with_read(host, file->second->identifier()) ||
+                    (shared_state_->shared_file_writer->pending() &&
+                        shared_state_->shared_mapping_page_cache->pending_writeback(host)))
+                    return false;
+            }
             return dispatch_bsd_record_locking(cpu, r[1], true);
         }
         // F_GETPATH needs only the pinned lexical path, including directories.
@@ -796,6 +928,8 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
         }
         // W_OK selects the ordinary path, without the preferences fallback.
         const auto host = (r[1] & 2U) ? resolve_guest_path(cpu, *path) : resolve_read_path(cpu, *path, true);
+        if (!lookup_allowed(host))
+            return false;
         std::error_code error;
         if (std::filesystem::exists(host, error))
             bsd_success(cpu, 0);
@@ -842,6 +976,8 @@ bool CompatibilityKernel::try_lane_filesystem(Cpu& cpu, std::uint32_t number)
         const bool follow = at ? !(r[3] & nofollow) :
             number == 188U || number == 338U || number == 341U;
         const auto host = resolve_read_path(cpu, *path, follow);
+        if (!lookup_allowed(host))
+            return false;
         auto metadata = hfs_metadata_.query(host, follow, false, -1, hfs::MetadataQueryFields::Stat);
         if (!metadata) {
             bsd_error(cpu, darwin::error::no_entry);
@@ -864,11 +1000,20 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
     service_completed_file_renames();
     const auto virtual_stream_io = (number == 3U || number == 4U) &&
         !file_descriptors_.contains(cpu.registers()[0]);
-    if (!virtual_stream_io && shared_state_->shared_file_writer->pending() &&
-        defer_filesystem_dispatch(cpu, number))
+    const bool writing = shared_state_->shared_file_writer->pending();
+    const bool queued = !shared_state_->file_io.empty();
+    const bool lookup = number == darwin::syscall::open || number == 33U || path_stat_call(number);
+    if ((writing || queued) && lookup && try_lane_filesystem(cpu, number))
         return;
-    if (!shared_state_->file_io.empty() && number != 6 && number != 153 &&
-        number != 154 && number != darwin::syscall::synchronize_file &&
+    // A pinned pread can enter the queue during unrelated VM writeback.
+    // The queue checks eligibility before either issuing or committing it.
+    const bool pinned_read = number == 153U &&
+        regular_file_open_descriptions_.contains(cpu.registers()[0]);
+    if (!virtual_stream_io && writing && !pinned_read && defer_filesystem_dispatch(cpu, number))
+        return;
+    if (queued && number != 6 && number != 153 && number != 154 &&
+        number != darwin::syscall::synchronize_file &&
+        !(number == 220U && shared_state_->file_io.only_reads()) &&
         defer_filesystem_dispatch(cpu, number))
         return;
     if (shared_state_->filesystem_renames_pending.load(std::memory_order_acquire) != 0 &&
@@ -1424,7 +1569,9 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             ? query_hfs_metadata(host, true, false) : std::nullopt;
         {
             std::lock_guard filesystem_lock { shared_state_->filesystem_mutex };
-            auto status = std::filesystem::status(host, error);
+            auto status = ordinary
+                ? read_only_open_status(*shared_state_, hfs_volumes_, rootfs_, host, error)
+                : std::filesystem::status(host, error);
             const auto exists = std::filesystem::exists(status);
             // Match exists(path, error) for a known not_found status.
             if (std::filesystem::status_known(status))

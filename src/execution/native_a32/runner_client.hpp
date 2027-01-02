@@ -22,7 +22,7 @@
 #include <vector>
 
 #if defined(__ANDROID__)
-#include <sched.h>
+#include "exchange_scope.hpp"
 #endif
 
 struct iovec;
@@ -44,7 +44,6 @@ struct RunnerStartupControl {
 };
 
 class RunnerReaper;
-enum class RunnerPlacement;
 
 class RunnerClient {
 public:
@@ -131,11 +130,10 @@ public:
         unsigned index {}, mach_slot {};
         unsigned slow_replies {};
 #if defined(__ANDROID__)
-        cpu_set_t placement {};
-        unsigned placement_uses {};
+        RunnerAffinity placement;
 #endif
         pid_t tid {};
-        bool leased {}, direct {}, host_background {};
+        bool leased {}, direct {}, background {}, host_background {}, last_svc {};
         std::mutex publication;
         std::uint32_t generation {};
         bool cancelled {};
@@ -186,13 +184,17 @@ public:
     }
     [[nodiscard]] bool supports_threads() const noexcept { return threads_supported_; }
     void set_thread_slot(std::uint32_t slot, bool background,
-        const IlemuKernelView* view = nullptr, bool wide_placement = false);
+        const IlemuKernelView* view = nullptr);
     bool install_read_shadow(std::uint32_t base, const NativePageBytes& bytes);
     void revoke_read_shadow(std::uint32_t base);
     [[nodiscard]] std::size_t inline_batch_limit() const noexcept { return inline_batch_limit_; }
 
     [[nodiscard]] bool supports_data_alias() const noexcept { return alias_channel_ >= 0; }
     bool supports_immutable() const noexcept { return immutable_supported_ && supports_data_alias(); }
+    std::uint32_t immutable_limit() const noexcept
+    {
+        return vm_ranges_ ? ILEMU_A32_MAX_IMMUTABLE_RUN : ILEMU_A32_MAX_RANGE;
+    }
     bool map_immutable(const NativeMemoryLease::ImmutableExtent& extent);
     void map_data_alias(std::uint32_t base, int alias_backing);
     [[nodiscard]] bool supports_canonical_pages() const noexcept
@@ -227,6 +229,9 @@ public:
     std::uint64_t layout_generation() const noexcept { return layout_generation_; }
     void protect(std::uint32_t base, unsigned permissions);
     void unmap(std::uint32_t base, std::uint32_t size = ILEMU_A32_PAGE_SIZE);
+    static constexpr std::size_t vm_batch_size = 32;
+    void unmap_ranges(std::span<const IlemuA32Range> ranges);
+    void protect_ranges(std::span<const IlemuA32Range> ranges);
     bool reset_image();
     bool supports_fast_trampolines() const noexcept { return fast_trampolines_; }
     std::optional<IlemuA32TrampolineTable> set_fast_traps(std::span<const IlemuA32FastTrapSpec> sites);
@@ -234,6 +239,14 @@ public:
     void restore_immutable(IlemuA32Range range)
     {
         std::lock_guard lock(control_mutex_);
+        if (!restores_.empty()) {
+            auto& last = restores_.back();
+            if (last.protection == range.protection && last.address + last.size == range.address &&
+                range.size <= immutable_limit() - last.size) {
+                last.size += range.size;
+                return;
+            }
+        }
         restores_.push_back(range);
     }
     void flush_restores()
@@ -283,6 +296,7 @@ private:
     void send_alias_fd(std::uint32_t token, int backing_fd);
     void check_startup() const;
     [[nodiscard]] Clock::time_point transport_deadline() const;
+    void change_ranges(std::uint32_t opcode, std::span<const IlemuA32Range> ranges);
     void range_command(std::uint32_t opcode, const IlemuA32Range& range);
     [[nodiscard]] int receive_channel() const noexcept;
     void wait_ready(int fd, short events, Clock::time_point deadline);
@@ -305,6 +319,8 @@ private:
         Clock::time_point deadline);
     PulledPage pull_and_protect_before(std::uint32_t base, unsigned permissions,
         Clock::time_point deadline);
+    std::exception_ptr pull_and_protect_batch(std::span<const PageRearm> pages,
+        const PageCommit& commit, Clock::time_point deadline);
     void receive_pulled_page(std::uint32_t base, PulledPage&, Clock::time_point deadline);
     // Returns true if a matched range PULL failure requires a per-page retry.
     bool receive_writeback_range(std::span<const PageRearm>, const PageCommit& publish,
@@ -332,6 +348,7 @@ private:
     bool canonical_page_supported_ = false;
     bool canonical_range_supported_ = false;
     bool immutable_supported_ = false;
+    bool vm_ranges_ = false;
     bool map_data_supported_ = false;
     bool private_write_repair_supported_ = false;
     bool tracked_read_repair_ = false;
@@ -352,15 +369,18 @@ private:
     IlemuA32ThreadView thread_view_ {};
     bool kernel_entry_supported_ = false;
     bool fast_trampolines_ = false;
+    bool copyout_trampoline_ = false;
     bool timeofday_copyout_supported_ = false;
     std::optional<IlemuKernelView> kernel_view_;
     bool call_inline_supported_ = false;
     std::uint32_t run_slot_flags_ = 0;
     std::vector<IlemuA32RunRequest> thread_requests_;
 #if defined(__ANDROID__)
-    std::optional<RunnerPlacement> last_placement_;
-    RunnerPlacement placement_target_ {};
-    unsigned placement_retry_ {};
+    void place_runner(RunnerPlacement placement, bool needs_manager) noexcept;
+    void place_synchronous(bool background) noexcept;
+    RunnerAffinity leader_placement_, helper_placement_;
+    bool slot_configured_ {};
+    bool helper_may_own_commands_ {};
 #endif
     std::optional<bool> requested_background_;
     bool register_calls_supported_ = false;

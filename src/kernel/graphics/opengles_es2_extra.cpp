@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "../../host/graphics/vulkan_program_transfer.hpp"
 #include "graphics/frame_work_counters.hpp"
 #include "foundation/address_space.hpp"
 #include "foundation/cpu.hpp"
@@ -406,6 +407,126 @@ void OpenGlesHle::copy_texture(UserlandHleCall& call)
                (call.argument(0) >= gl::cube_positive_x &&
                    call.argument(0) <= gl::cube_negative_z && width != height))
         return set_gl_error(call, gl::invalid_value);
+
+    auto& context = *current_context(call);
+    const auto read = context.read_framebuffer;
+    const auto slot = context.framebuffer_state(read).read_buffer;
+    const auto index = read ? slot - gl::color_attachment0 : 0U;
+    const auto* input = read && slot ? framebuffer_level(context, read, index) : nullptr;
+    const auto idle = [](const std::shared_ptr<HostSurface>& surface) {
+        if (!surface || !surface->work_succeeded())
+            return false;
+        const auto reader = surface->reader();
+        return !reader || reader->ready();
+    };
+    const auto try_native = [&] {
+        // The native sampling path exposes only the base image.
+        if (volume || call.argument(0) != gl::texture_2d || level != 0 ||
+            texture->levels.upper_bound(0) != texture->levels.end() || !width || !height ||
+            !slot || context.framebuffer_samples(read) || sx < 0 || sy < 0 ||
+            !transfer_format(format) || (!sub && texture->immutable_format) ||
+            !dynamic_cast<FramebufferTransfer*>(renderer_.get()) ||
+            (read && (!input || !transfer_format(input->internal_format) ||
+                context.framebuffer_state(read).color_attachments[index].texture == name)))
+            return false;
+        const auto source = resolve_render_target(call, context, false, read, index);
+        if (!source || !idle(source->host_surface))
+            return false;
+        const auto size = source->host_surface->descriptor();
+        if (std::uint64_t(sx) + width > size.width || std::uint64_t(sy) + height > size.height)
+            return false;
+        auto source_lease = retain_native_target(*source);
+        if (!source_lease)
+            return false;
+
+        const auto found = texture->levels.find(level);
+        if (found != texture->levels.end() && found->second.host_surface == source->host_surface)
+            return false;
+        if (sub && (found->second.surface_id || found->second.texels ||
+                !transfer_format(found->second.internal_format)))
+            return false;
+        if (sub && found->second.host_surface &&
+            (resources_.needs_texture_render_target(name, level, true) ||
+                !idle(found->second.host_surface)))
+            return false;
+
+        // Even a same-size redefinition can fail after the GPU starts writing.
+        // Give it a private store name and detach the prepared level before
+        // submission. The live texture changes only on successful completion.
+        struct ScratchTexture {
+            GlesResourceStore& store;
+            std::uint32_t name;
+            ~ScratchTexture()
+            {
+                if (name)
+                    store.erase_texture(name);
+            }
+        } scratch { resources_, sub ? 0U : resources_.generate_texture() };
+        const auto target = sub ? name : scratch.name;
+        if (!sub) {
+            resources_.ensure_texture(target);
+            if (resources_.allocate_texture_2d(target, level, format, width, height))
+                return false;
+        }
+        auto destination = resources_.ensure_texture_render_target(target, level,
+            renderer_, renderer_lifetime_, renderer_owner_, 1ULL << 63U, true);
+        if (!destination)
+            return false;
+        const RenderTargetBinding output { RenderTargetKind::Framebuffer, destination->key(),
+            {}, nullptr, name, destination, true, false, nullptr, {}, level };
+        using Levels = decltype(texture->levels);
+        std::shared_ptr<Levels> replacement;
+        if (!sub) {
+            replacement = std::make_shared<Levels>();
+            replacement->swap(resources_.texture(target)->levels);
+        }
+        auto target_lease = sub ? retain_native_target(output) : replacement->at(level).native_lifetime;
+        if (!target_lease)
+            return false;
+        const auto source_y = source->inverted_vertical ? sy
+            : static_cast<std::int32_t>(size.height - static_cast<std::uint32_t>(sy) - height);
+        const ColorBlit blit { { sx, source_y, width, height },
+            { static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), width, height },
+            false, !source->inverted_vertical, format == gl::rgb };
+        submit_host_work_async(call, 0,
+            [renderer = renderer_, src = source->host_surface, destination, blit,
+                source_lease, target_lease](DisplayFrame& frame) {
+                frame.host_surface = destination;
+                return dynamic_cast<FramebufferTransfer&>(*renderer)
+                    .copy_framebuffer_to_texture(*src, *destination, blit);
+            },
+            [this, output, source = *source, owner = renderer_owner_](UserlandHleCall& resumed,
+                const std::shared_ptr<GlesWorkResult>& result) {
+                if (!result || !result->succeeded() || owner != renderer_owner_ ||
+                    !binding_live(source) || !native_target_live(source) || !native_target_live(output))
+                    set_gl_error(resumed, gl::invalid_operation);
+            },
+            [this, output, replacement, source = *source, owner = renderer_owner_] {
+                if (owner != renderer_owner_ || !output.host_surface->work_succeeded())
+                    return;
+                if (replacement) {
+                    if (!binding_live(source) || !native_target_live(source))
+                        return;
+                    auto* current = resources_.texture(output.framebuffer_texture);
+                    if (!current)
+                        return;
+                    replacement->at(output.framebuffer_level).host_generation =
+                        output.host_surface->pixel_generation();
+                    current->levels.swap(*replacement);
+                } else if (native_target_live(output)) {
+                    resources_.update_texture_render_target_generation(
+                        output.framebuffer_texture, output.framebuffer_level);
+                }
+            }, source->host_surface, destination);
+        return true;
+    };
+    if (try_native())
+        return;
+    if (sub && !volume) {
+        const auto retry = [this](UserlandHleCall& resumed) { copy_texture(resumed); };
+        if (prepare_texture_target(call, GraphicsHandler { retry }))
+            return;
+    }
 
     read_framebuffer_pixels(call, [=, this](UserlandHleCall& resumed,
                                       const DisplayFrame& frame,

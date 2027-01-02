@@ -25,31 +25,42 @@ class MirrorImage {
 public:
     using View = std::span<const std::byte, native_page_size>;
 
-    explicit MirrorImage(NativePage&& page) { reset(std::move(page)); }
+    explicit MirrorImage(NativePage&& page, bool alias = false)
+    {
+        if (!alias)
+            reset(std::move(page));
+    }
     MirrorImage(MirrorImage&&) noexcept = default;
     MirrorImage(const MirrorImage& other)
     {
-        if (other.retained()) {
-            owned_ = std::make_unique_for_overwrite<NativePageBytes>();
-            std::memcpy(owned_->data(), other.view().data(), native_page_size);
-        }
+        pinned_ = other.pinned_;
+        if (other.owned_)
+            allocate() = *other.owned_;
     }
 
     bool retained() const noexcept { return owned_ || pinned_; }
 
+    bool owned() const noexcept { return !!owned_; }
+    void clear() noexcept
+    {
+        owned_.reset();
+        pinned_.reset();
+    }
+
     void reset(NativePage&& page, bool same_image = false)
     {
-        if (page.private_write_safe && !page.shared_storage &&
-            page.permissions == (unsigned(NativeAccess::Read) | unsigned(NativeAccess::Write))) {
-            owned_.reset();
-            pinned_.reset();
+        // A read-only data mirror must fault and obtain a fresh snapshot
+        // before a store. Only instruction inspection or a merge needs bytes.
+        constexpr unsigned write = unsigned(NativeAccess::Write);
+        constexpr unsigned exec = unsigned(NativeAccess::Execute);
+        if (!(page.permissions & exec) && (!(page.permissions & write) ||
+                (page.private_write_safe && !page.shared_storage))) {
+            clear();
         } else if (page.immutable_image) {
             pinned_ = std::move(page.immutable_image);
             owned_.reset();
         } else if (!owned_ || !same_image) {
-            if (!owned_)
-                owned_ = std::make_unique_for_overwrite<NativePageBytes>();
-            *owned_ = page.bytes;
+            (owned_ ? *owned_ : allocate()) = page.bytes;
             pinned_.reset();
         }
     }
@@ -82,12 +93,26 @@ public:
 
 private:
     std::shared_ptr<const std::byte> pinned_;
-    std::unique_ptr<NativePageBytes> owned_;
+    struct DeleteBaseline {
+        void operator()(NativePageBytes* bytes) const noexcept
+        {
+            delete bytes;
+            native_memory_census.mirror_owned_baseline_pages.fetch_sub(1, std::memory_order_relaxed);
+        }
+    };
+    std::unique_ptr<NativePageBytes, DeleteBaseline> owned_;
+
+    NativePageBytes& allocate()
+    {
+        owned_.reset(new NativePageBytes);
+        native_memory_census.mirror_owned_baseline_pages.fetch_add(1, std::memory_order_relaxed);
+        return *owned_;
+    }
 };
 
 struct MirrorPage : NativePageState {
     explicit MirrorPage(NativePage&& page, std::shared_ptr<DataAliasBacking> backing = {})
-        : NativePageState(std::move(page)), bytes(std::move(page)), alias(std::move(backing)) {}
+        : NativePageState(std::move(page)), bytes(std::move(page), !!backing), alias(std::move(backing)) {}
 
     MirrorImage bytes;
     std::shared_ptr<DataAliasBacking> alias = {};

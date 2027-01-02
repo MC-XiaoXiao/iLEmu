@@ -168,6 +168,7 @@ if(ANDROID)
     ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/gles_guest.S)
     ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/gles_guest_gli.S)
     ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/surface_properties.S)
+    target_include_directories(ilemu_kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_include_directories(ilemu_kernel_graphics PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 

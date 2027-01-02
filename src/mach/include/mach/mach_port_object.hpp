@@ -10,12 +10,18 @@
 
 #include <mach/mach_port_request_table.hpp>
 #include <mach/task_importance.hpp>
-#include <functional>
+#include <array>
+#include <bitset>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <unordered_map>
+#include <functional>
+#include <memory>
 #include <optional>
+#include <stdexcept>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace ilemu::xnu::ipc {
 
@@ -85,86 +91,108 @@ public:
     {
         if (object == 0 || object == 0xffff'ffffU)
             return false;
-        const auto [found, created] = objects_.emplace(
-            object, PortObject { receive_owner, receive_owner == 0 });
-        if (created && receive_owner != 0 && importance_task_)
-            found->second.importance->set_owner(importance_task_(receive_owner));
-        return created;
+        const auto index = direct_index(object);
+        PortObject* port;
+        if (index == sparse) [[unlikely]] {
+            const auto [it, created] = overflow_.try_emplace(object, receive_owner, receive_owner == 0);
+            if (!created)
+                return false;
+            port = &it->second;
+        } else {
+            const auto page = index / page_size;
+            if (page >= pages_.size())
+                pages_.resize(page + 1);
+            auto& chunk = pages_[page];
+            if (!chunk)
+                chunk = std::make_unique<Page>();
+            auto& slot = chunk->slots[index % page_size];
+            if (slot)
+                return false;
+            const auto id = synthetic_index(object);
+            if (id < dense_limit && id >= dense_.size())
+                dense_.resize((id / page_size + 1) * page_size);
+            port = &slot.emplace(receive_owner, receive_owner == 0);
+            chunk->occupied[index % page_size] = true;
+            if (id < dense_limit)
+                dense_[id] = port;
+            ++direct_size_;
+        }
+        if (receive_owner != 0 && importance_task_)
+            port->importance->set_owner(importance_task_(receive_owner));
+        return true;
     }
 
     [[nodiscard]] bool contains(PortObjectId object) const
     {
-        return objects_.contains(object);
+        return find(object) != nullptr;
     }
 
     // Hold mach_mutex while changing native request-table occupancy.
     [[nodiscard]] PortRequestTable* request_table(PortObjectId object)
     {
-        const auto found = objects_.find(object);
-        return found == objects_.end() ? nullptr : &found->second.requests;
+        auto* port = find(object);
+        return port ? &port->requests : nullptr;
     }
 
     [[nodiscard]] std::optional<PortObject> lookup(PortObjectId object) const
     {
-        const auto found = objects_.find(object);
-        return found == objects_.end() ? std::nullopt
-                                       : std::optional { found->second };
+        const auto* port = find(object);
+        return port ? std::optional { *port } : std::nullopt;
     }
 
     [[nodiscard]] bool set_receive_owner(
         PortObjectId object, TaskIdentity receive_owner)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
+        auto* found = find(object);
+        if (!found)
             return false;
-        found->second.receive_owner = receive_owner;
-        found->second.transit_destination = 0;
+        found->receive_owner = receive_owner;
+        found->transit_destination = 0;
         if (receive_owner != 0) {
-            found->second.temporary_owner = false;
-            found->second.importance->set_owner(importance_task_
+            found->temporary_owner = false;
+            found->importance->set_owner(importance_task_
                 ? importance_task_(receive_owner) : nullptr);
         } else {
-            found->second.importance->clear_receiver();
+            found->importance->clear_receiver();
         }
         return true;
     }
 
     [[nodiscard]] bool set_temporary_owner(PortObjectId object)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end() || found->second.kernel_owned)
+        auto* found = find(object);
+        if (!found || found->kernel_owned)
             return false;
-        found->second.temporary_owner = true;
-        found->second.importance_receiver = true;
-        found->second.importance->set_temporary_owner();
+        found->temporary_owner = true;
+        found->importance_receiver = true;
+        found->importance->set_temporary_owner();
         return true;
     }
 
     [[nodiscard]] bool set_importance_receiver(PortObjectId object)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end() || found->second.kernel_owned)
+        auto* found = find(object);
+        if (!found || found->kernel_owned)
             return false;
-        found->second.importance_receiver = true;
-        if (!found->second.temporary_owner && importance_task_)
-            found->second.importance->set_owner(
-                importance_task_(found->second.receive_owner));
+        found->importance_receiver = true;
+        if (!found->temporary_owner && importance_task_)
+            found->importance->set_owner(
+                importance_task_(found->receive_owner));
         return true;
     }
 
     [[nodiscard]] bool clear_receiver(PortObjectId object)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
+        auto* port = find(object);
+        if (!port)
             return false;
-        auto& port = found->second;
-        port.receive_owner = 0;
-        port.transit_destination = 0;
-        port.make_send_count = 0;
-        port.sequence_number = 0;
-        port.guard.reset();
-        port.strict_guard = false;
-        port.importance->clear_receiver();
+        port->receive_owner = 0;
+        port->transit_destination = 0;
+        port->make_send_count = 0;
+        port->sequence_number = 0;
+        port->guard.reset();
+        port->strict_guard = false;
+        port->importance->clear_receiver();
         return true;
     }
 
@@ -175,78 +203,91 @@ public:
     [[nodiscard]] bool check_circularity(
         PortObjectId object, PortObjectId destination)
     {
-        const auto source = objects_.find(object);
-        if (source == objects_.end())
+        auto* source = find(object);
+        if (!source)
             return false;
-        auto base = destination;
-        for (;;) {
-            if (base == object)
+        const auto* target = find(destination);
+        if (!target)
+            throw std::out_of_range("Mach destination not found");
+        for (const auto* port = target; port; port = find(port->transit_destination)) {
+            if (port == source)
                 return true;
-            const auto found = objects_.find(base);
-            if (found == objects_.end() || found->second.receive_owner != 0 ||
-                found->second.transit_destination == 0)
+            if (port->receive_owner != 0 || !port->transit_destination)
                 break;
-            base = found->second.transit_destination;
         }
-        source->second.transit_destination = destination;
-        source->second.importance->set_transit(objects_.at(destination).importance);
+        source->transit_destination = destination;
+        source->importance->set_transit(target->importance);
         return false;
     }
 
     [[nodiscard]] bool set_make_send_count(
         PortObjectId object, std::uint32_t count)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
+        auto* found = find(object);
+        if (!found)
             return false;
-        found->second.make_send_count = count;
+        found->make_send_count = count;
         return true;
     }
 
     [[nodiscard]] bool set_guard(PortObjectId object,
         std::optional<std::uint64_t> guard, bool strict = false)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
+        auto* found = find(object);
+        if (!found)
             return false;
-        found->second.guard = guard;
-        found->second.strict_guard = guard.has_value() && strict;
+        found->guard = guard;
+        found->strict_guard = guard.has_value() && strict;
         return true;
     }
 
     [[nodiscard]] bool increment_make_send_count(PortObjectId object)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
+        auto* found = find(object);
+        if (!found)
             return false;
-        ++found->second.make_send_count;
+        ++found->make_send_count;
         return true;
     }
 
     // Hold mach_mutex. MAKE creates one token; MOVE and namespace copyout
     // preserve it. Only destination consumption releases it. Dead ports no
     // longer have observable status and their tokens may finish cleanup later.
-    void make_send_once(PortObjectId object)
+    PortObject* make_send_once(PortObjectId object)
     {
-        if (const auto found = objects_.find(object); found != objects_.end())
-            ++found->second.send_once_rights;
+        auto* found = find(object);
+        if (found && ++found->send_once_rights == 1U)
+            mark_send_once(object, true);
+        return found;
     }
 
     void release_send_once(PortObjectId object)
     {
-        if (const auto found = objects_.find(object); found != objects_.end()) {
-            assert(found->second.send_once_rights != 0U);
-            --found->second.send_once_rights;
+        if (auto* found = find(object)) {
+            assert(found->send_once_rights != 0U);
+            if (!--found->send_once_rights)
+                mark_send_once(object, false);
         }
+    }
+
+    // A receive set can contain hundreds of cold ports. Reject members
+    // without reply tokens before fetching their individual port records.
+    [[nodiscard]] const PortObject* find_send_once(PortObjectId object) const
+    {
+        const auto id = synthetic_index(object);
+        if (!(object & 0xffU) && id < dense_limit && !send_once_[id])
+            return nullptr;
+        const auto* port = find(object);
+        return port && port->send_once_rights ? port : nullptr;
     }
 
     [[nodiscard]] std::optional<std::uint32_t> sequence_number(
         PortObjectId object) const
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
+        auto* found = find(object);
+        if (!found)
             return std::nullopt;
-        return found->second.sequence_number;
+        return found->sequence_number;
     }
 
     // ipc_mqueue_set_seqno changes the next receive sequence, including
@@ -254,65 +295,140 @@ public:
     [[nodiscard]] bool set_sequence_number(
         PortObjectId object, std::uint32_t sequence)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
+        auto* found = find(object);
+        if (!found)
             return false;
-        found->second.sequence_number = sequence;
+        found->sequence_number = sequence;
         return true;
     }
 
     [[nodiscard]] const PortObject* find(PortObjectId object) const
     {
-        const auto it = objects_.find(object);
-        return it == objects_.end() ? nullptr : &it->second;
+        const auto id = synthetic_index(object);
+        if (!(object & 0xffU) && id < dense_.size()) [[likely]]
+            return dense_[id];
+        const auto index = direct_index(object);
+        if (index == sparse) [[unlikely]] {
+            const auto it = overflow_.find(object);
+            return it == overflow_.end() ? nullptr : &it->second;
+        }
+        const auto page = index / page_size;
+        if (page >= pages_.size()) [[unlikely]]
+            return nullptr;
+        const auto* chunk = pages_[page].get();
+        const auto offset = index % page_size;
+        if (!chunk || !chunk->occupied[offset])
+            return nullptr;
+        return &*chunk->slots[offset];
     }
 
     [[nodiscard]] PortObject* find(PortObjectId object)
     {
-        const auto it = objects_.find(object);
-        return it == objects_.end() ? nullptr : &it->second;
+        return const_cast<PortObject*>(std::as_const(*this).find(object));
     }
 
     [[nodiscard]] std::uint32_t fetch_increment_sequence_number(PortObjectId object)
     {
-        const auto it = objects_.find(object);
-        return it == objects_.end() ? 0 : it->second.sequence_number++;
+        auto* port = find(object);
+        return port ? port->sequence_number++ : 0;
     }
 
     [[nodiscard]] bool increment_sequence_number(PortObjectId object)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
+        auto* found = find(object);
+        if (!found)
             return false;
-        ++found->second.sequence_number;
+        ++found->sequence_number;
         return true;
     }
 
     [[nodiscard]] bool set_queue_limit(
         PortObjectId object, std::uint32_t queue_limit)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end() || queue_limit > maximum_queue_limit)
+        auto* found = find(object);
+        if (!found || queue_limit > maximum_queue_limit)
             return false;
-        found->second.queue_limit = queue_limit;
+        found->queue_limit = queue_limit;
         return true;
     }
 
     [[nodiscard]] bool erase(PortObjectId object)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
+        const auto index = direct_index(object);
+        if (index == sparse) {
+            const auto it = overflow_.find(object);
+            if (it == overflow_.end())
+                return false;
+            it->second.importance->deactivate();
+            overflow_.erase(it);
+            return true;
+        }
+        const auto page = index / page_size;
+        if (page >= pages_.size() || !pages_[page])
             return false;
-        found->second.importance->deactivate();
-        objects_.erase(found);
+        auto& chunk = pages_[page];
+        auto& slot = chunk->slots[index % page_size];
+        if (!slot)
+            return false;
+        slot->importance->deactivate();
+        if (const auto id = synthetic_index(object); id < dense_limit) {
+            dense_[id] = nullptr;
+            send_once_.reset(id);
+        }
+        slot.reset();
+        --direct_size_;
+        chunk->occupied[index % page_size] = false;
+        if (chunk->occupied.none())
+            chunk.reset();
         return true;
     }
 
-    [[nodiscard]] std::size_t size() const { return objects_.size(); }
+    [[nodiscard]] std::size_t size() const { return direct_size_ + overflow_.size(); }
 
 private:
-    // Node addresses (including borrowed request tables) survive rehash.
-    std::unordered_map<PortObjectId, PortObject> objects_;
+    // One pointer load for the dense allocator prefix. Keep storage in
+    // stable pages, and bound the extra directory even for sparse high IDs.
+    // Unsigned subtraction puts fixed boot objects outside the prefix.
+    static constexpr std::uint32_t synthetic_index(PortObjectId object) noexcept
+    {
+        return (object >> 8U) - 0x100U;
+    }
+    static constexpr std::size_t dense_limit = 128 * 1024;
+    std::vector<PortObject*> dense_;
+    std::bitset<dense_limit> send_once_;
+
+    void mark_send_once(PortObjectId object, bool present) noexcept
+    {
+        const auto id = synthetic_index(object);
+        if (!(object & 0xffU) && id < dense_limit)
+            send_once_[id] = present;
+    }
+
+    // KernelSharedState::allocate_mach_object starts at 0x10000 and
+    // advances by 0x100. Pack that entire sequence after the fixed boot
+    // IDs. Even the last aligned uint32_t needs only a 512 KiB directory
+    // (plus the fixed pages' pointers). Preserve arbitrary out-of-band IDs.
+    static constexpr std::uint32_t sparse = 0xffff'ffffU;
+    static constexpr std::uint32_t direct_index(PortObjectId object) noexcept
+    {
+        if (object >= 0x10000U) [[likely]]
+            return (object & 0xffU) ? sparse : 0xff00U + (object >> 8U);
+        return object;
+    }
+
+    // Only the directory moves on growth. Borrowed port and request-table
+    // pointers survive until their own erase. Empty slots own no importance
+    // object, and the final erase releases the whole page.
+    static constexpr std::size_t page_size = 256;
+    struct Page {
+        // Keep presence probes together instead of loading the trailing
+        // optional discriminator in each large, otherwise cold port.
+        std::bitset<page_size> occupied;
+        std::array<std::optional<PortObject>, page_size> slots;
+    };
+    std::vector<std::unique_ptr<Page>> pages_;
+    std::size_t direct_size_ {};
+    std::unordered_map<PortObjectId, PortObject> overflow_;
     ImportanceTaskResolver importance_task_;
 };
 

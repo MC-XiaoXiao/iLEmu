@@ -4,12 +4,17 @@
 // metadata.
 
 #include "foundation/application_display.hpp"
+#include "foundation/rootfs_path_resolver.hpp"
+
+#include <mutex>
+#include <sys/stat.h>
+#include <unordered_map>
 
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <fstream>
-#include <iterator>
+#include <limits>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -40,14 +45,24 @@ namespace {
                std::min(geometry.width, geometry.height) > 480U;
     }
 
-    std::filesystem::path info_plist_path(
-        const std::filesystem::path& rootfs, std::string_view executable_path)
+#if defined(ILEMU_HAS_LIBPLIST)
+    struct FileStamp {
+        dev_t device;
+        ino_t inode;
+        off_t size;
+        std::int64_t mtime, mtime_ns, ctime, ctime_ns;
+        bool operator==(const FileStamp&) const = default;
+    };
+
+    std::optional<FileStamp> stamp(const std::filesystem::path& path)
     {
-        auto relative = std::filesystem::path { executable_path };
-        if (relative.is_absolute())
-            relative = relative.relative_path();
-        return rootfs / relative.parent_path() / "Info.plist";
+        struct stat st {};
+        if (::stat(path.c_str(), &st) || !S_ISREG(st.st_mode))
+            return {};
+        return FileStamp { st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec,
+            st.st_mtim.tv_nsec, st.st_ctim.tv_sec, st.st_ctim.tv_nsec };
     }
+#endif
 
     // A number of pre-iOS 3 applications did not put an orientation key in
     // their top-level manifest.  Their UIKit/OpenFeint resource profile is
@@ -62,13 +77,9 @@ namespace {
         bool portrait = false;
         std::error_code error;
         std::filesystem::directory_iterator entries { app_bundle, error };
-        if (error)
-            return std::nullopt;
-        for (const auto& entry : entries) {
-            std::error_code entry_error;
-            if (!entry.is_directory(entry_error) || entry_error)
-                continue;
-            const auto filename = entry.path().filename().string();
+        const std::filesystem::directory_iterator end;
+        for (; !error && entries != end; entries.increment(error)) {
+            const auto filename = entries->path().filename().string();
             std::string lowercase;
             lowercase.reserve(filename.size());
             for (const auto character : filename) {
@@ -78,12 +89,15 @@ namespace {
             if (lowercase.size() < 7U ||
                 lowercase.compare(lowercase.size() - 7U, 7U, ".bundle") != 0)
                 continue;
+            std::error_code entry_error;
+            if (!entries->is_directory(entry_error))
+                continue;
             landscape =
                 landscape || lowercase.find("landscape") != std::string::npos;
             portrait =
                 portrait || lowercase.find("portrait") != std::string::npos;
         }
-        if (landscape && !portrait)
+        if (!error && landscape && !portrait)
             return DisplayOrientation::LandscapeLeft;
         return std::nullopt;
     }
@@ -152,47 +166,106 @@ namespace {
         }
         return iphone && !ipad;
     }
-#endif
 
+    struct ManifestMetadata {
+        std::optional<DisplayOrientation> orientation;
+        bool iphone_only;
+    };
+
+    std::optional<ManifestMetadata> read_manifest(
+        const std::filesystem::path& path, off_t size)
+    {
+        if (size <= 0 || size > std::numeric_limits<std::uint32_t>::max())
+            return std::nullopt;
+        std::ifstream input { path, std::ios::binary };
+        if (!input)
+            return std::nullopt;
+        std::string bytes(static_cast<std::size_t>(size), '\0');
+        if (!input.read(bytes.data(), static_cast<std::streamsize>(size)))
+            return std::nullopt;
+        plist_t parsed = nullptr;
+        plist_format_t format = PLIST_FORMAT_NONE;
+        const auto error = plist_from_memory(bytes.data(),
+            static_cast<std::uint32_t>(bytes.size()), &parsed, &format);
+        PlistOwner root { parsed };
+        if (error != PLIST_ERR_SUCCESS || !parsed || plist_get_node_type(parsed) != PLIST_DICT)
+            return std::nullopt;
+        return ManifestMetadata { plist_orientation(parsed), plist_is_iphone_only(parsed) };
+    }
+
+    std::optional<ManifestMetadata> manifest_metadata(const std::filesystem::path& path)
+    {
+        const auto before = stamp(path);
+        if (!before)
+            return std::nullopt;
+        struct Entry {
+            FileStamp generation;
+            ManifestMetadata metadata;
+            std::uint64_t used;
+        };
+        static std::mutex mutex;
+        static std::unordered_map<std::string, Entry> cache;
+        static std::uint64_t clock;
+        {
+            const std::lock_guard lock { mutex };
+            auto it = cache.find(path.native());
+            if (it != cache.end() && it->second.generation == *before) {
+                it->second.used = ++clock;
+                return it->second.metadata;
+            }
+        }
+        const auto result = read_manifest(path, before->size);
+        if (result && before == stamp(path)) {
+            const std::lock_guard lock { mutex };
+            if (cache.size() >= 256 && !cache.contains(path.native()))
+                cache.erase(std::ranges::min_element(cache, {},
+                    [](const auto& e) { return e.second.used; }));
+            cache.insert_or_assign(path.native(), Entry { *before, *result, ++clock });
+        }
+        return result;
+    }
+#endif
 } // namespace
+
+ApplicationDisplayMetadata application_display_metadata(
+    const std::filesystem::path& rootfs, std::string_view executable_path)
+{
+    if (rootfs.empty() || executable_path.empty())
+        return {};
+    const auto guest = std::filesystem::path { executable_path }.parent_path();
+    const RootfsPathResolver resolver { rootfs };
+    ApplicationDisplayMetadata result;
+#if defined(ILEMU_HAS_LIBPLIST)
+    const auto path = resolver.resolve((guest / "Info.plist").native());
+    if (const auto manifest = manifest_metadata(path)) {
+        result.iphone_only = manifest->iphone_only;
+        if (manifest->orientation) {
+            result.orientation = *manifest->orientation;
+            return result;
+        }
+    }
+#endif
+    // A resource symlink's target can change without touching the bundle.
+    // Retry inference on every fallback, including after an enumeration error.
+    result.orientation = resource_bundle_orientation(resolver.resolve(guest.native()))
+        .value_or(DisplayOrientation::Portrait);
+    return result;
+}
+
+ApplicationDisplay ApplicationDisplayMetadata::profile(DisplayGeometry geometry) const
+{
+    if (iphone_only && tablet_sized(geometry))
+        return { ApplicationDisplayMode::IPhoneCompatibility1x, default_display_geometry };
+    return {};
+}
 
 ApplicationDisplay detect_application_display(
     const std::filesystem::path& rootfs, std::string_view executable_path,
     DisplayGeometry user_interface_geometry)
 {
-    ApplicationDisplay profile;
-    if (!tablet_sized(user_interface_geometry) || rootfs.empty() ||
-        executable_path.empty()) {
-        return profile;
-    }
-
-#if defined(ILEMU_HAS_LIBPLIST)
-    const auto path = info_plist_path(rootfs, executable_path);
-    std::ifstream input { path, std::ios::binary };
-    if (!input)
-        return profile;
-    const std::string bytes { std::istreambuf_iterator<char> { input },
-        std::istreambuf_iterator<char> { } };
-    plist_t parsed = nullptr;
-    plist_format_t format = PLIST_FORMAT_NONE;
-    if (plist_from_memory(bytes.data(),
-            static_cast<std::uint32_t>(bytes.size()), &parsed, &format) !=
-            PLIST_ERR_SUCCESS ||
-        parsed == nullptr || plist_get_node_type(parsed) != PLIST_DICT) {
-        if (parsed != nullptr)
-            plist_free(parsed);
-        return profile;
-    }
-    PlistOwner root { parsed };
-    if (plist_is_iphone_only(root.get())) {
-        profile.kind = ApplicationDisplayMode::IPhoneCompatibility1x;
-        profile.logical_geometry = default_display_geometry;
-    }
-#else
-    static_cast<void>(rootfs);
-    static_cast<void>(executable_path);
-#endif
-    return profile;
+    if (!tablet_sized(user_interface_geometry))
+        return {};
+    return application_display_metadata(rootfs, executable_path).profile(user_interface_geometry);
 }
 
 DisplayGeometry application_display_geometry(
@@ -279,42 +352,7 @@ std::vector<std::uint32_t> compose_application_display_pixels(
 DisplayOrientation detect_application_display_orientation(
     const std::filesystem::path& rootfs, std::string_view executable_path)
 {
-    const auto portrait_fallback = [&] {
-        return resource_bundle_orientation(
-            info_plist_path(rootfs, executable_path).parent_path())
-            .value_or(DisplayOrientation::Portrait);
-    };
-    if (rootfs.empty() || executable_path.empty())
-        return DisplayOrientation::Portrait;
-    const auto path = info_plist_path(rootfs, executable_path);
-    std::ifstream input { path, std::ios::binary };
-    if (!input)
-        return portrait_fallback();
-
-#if defined(ILEMU_HAS_LIBPLIST)
-    const std::string bytes { std::istreambuf_iterator<char> { input },
-        std::istreambuf_iterator<char> { } };
-    plist_t parsed = nullptr;
-    plist_format_t format = PLIST_FORMAT_NONE;
-    if (plist_from_memory(bytes.data(),
-            static_cast<std::uint32_t>(bytes.size()), &parsed,
-            &format) != PLIST_ERR_SUCCESS ||
-        parsed == nullptr || plist_get_node_type(parsed) != PLIST_DICT) {
-        if (parsed != nullptr)
-            plist_free(parsed);
-        return portrait_fallback();
-    }
-    PlistOwner root { parsed };
-    if (const auto orientation = plist_orientation(root.get()))
-        return *orientation;
-    if (const auto orientation =
-            resource_bundle_orientation(path.parent_path()))
-        return *orientation;
-    return DisplayOrientation::Portrait;
-#else
-    static_cast<void>(input);
-    return portrait_fallback();
-#endif
+    return application_display_metadata(rootfs, executable_path).orientation;
 }
 
 const char* display_orientation_name(DisplayOrientation orientation)

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -25,11 +26,45 @@ namespace ilemu {
 class SurfaceStore;
 class GlesResourceStore;
 
+// Optional Perfetto sections for the work hidden inside inclusive frame
+// counters. The desktop build and untraced Android runs emit no events.
+class GlesWorkTrace {
+public:
+#if defined(__ANDROID__)
+    explicit GlesWorkTrace(const char* name);
+    ~GlesWorkTrace();
+    GlesWorkTrace(const GlesWorkTrace&) = delete;
+    GlesWorkTrace& operator=(const GlesWorkTrace&) = delete;
+private:
+    struct State;
+    State* state_;
+#else
+    explicit constexpr GlesWorkTrace(const char*) {}
+#endif
+};
+
 // Guest memory and object names are decoded before crossing this boundary.
 // The host compiler executes GLSL; no host API is exposed to the guest kernel.
 struct GlesDeferredTexture {
     virtual ~GlesDeferredTexture() = default;
 };
+
+#if defined(__ANDROID__)
+// Per acquisition, owned by the render FIFO. Samples retain their physical
+// row order. A destination may report a final, full RGBA8 clear to Vulkan.
+struct GlesProgramImageState {
+    virtual ~GlesProgramImageState() = default;
+    // The descriptor is borrowed from the first publication on this FIFO.
+    // Only the collecting Vulkan batch may accept a covered sibling.
+    virtual bool publish_covered(int) { return false; }
+    bool flip_rows {};
+    bool sample_initialized {};
+    bool import_failed {};
+    std::optional<std::uint32_t> solid_color;
+};
+// The host adapter also accepts legacy AndroidProgramTarget implementations.
+GlesProgramImageState* vulkan_program_image_state(GlesProgramTarget&) noexcept;
+#endif
 
 struct GlesProgramDraw : GlesFragmentState {
     // A logical query can span packets and worker context switches.
@@ -122,18 +157,28 @@ struct GlesProgramDraw : GlesFragmentState {
         auto data = spill.empty() ? std::span<std::byte> { inline_bytes } : std::span { spill };
         return data.subspan(attribute.offset, size);
     }
-    void freeze_attributes()
+    // Admission already visits every descriptor and bounds the aligned
+    // extent of the borrowed data. Live client arrays are packed in place.
+    void freeze_attributes(std::size_t borrowed_bytes)
     {
-        std::size_t total = packed_size;
-        for (const auto& attribute : attributes)
-            total += (attribute.buffer.size() + 3U) & ~std::size_t { 3U };
-        if (total > inline_bytes.size())
-            spill.reserve(total);
+        if (!borrowed_bytes)
+            return;
+        const auto total = packed_size + borrowed_bytes;
+        auto* destination = inline_bytes.data();
+        if (total > inline_bytes.size()) {
+            const bool promote = spill.empty();
+            spill.resize(total);
+            if (promote && packed_size)
+                std::memcpy(spill.data(), destination, packed_size);
+            destination = spill.data();
+        }
         for (auto& attribute : attributes) {
             if (attribute.buffer.empty())
                 continue;
-            auto destination = append_attribute(attribute, attribute.buffer.size());
-            std::ranges::copy(attribute.buffer, destination.begin());
+            attribute.offset = packed_size;
+            attribute.byte_count = attribute.buffer.size();
+            std::memcpy(destination + packed_size, attribute.buffer.data(), attribute.byte_count);
+            packed_size += (attribute.byte_count + 3U) & ~std::size_t { 3U };
             attribute.buffer = {};
         }
     }
@@ -167,20 +212,34 @@ struct GlesProgramDraw : GlesFragmentState {
     // One bank each for 2D, cube, 3D and 2D array bindings.
     std::array<std::uint32_t, 4 * gles_abi::programmable_texture_unit_count>
         textures { };
-    // Most packets have only the 2D bank. Test the tail as a contiguous
-    // block, including for host-built packets without program reflection.
+    // A queued packet freezes the extent once. Direct callers can populate
+    // any bank, including sparse bindings without program reflection.
+    std::optional<std::uint8_t> frozen_texture_count;
+    // An EGL-only resident pass needs parameters but no guest levels. The
+    // packet owns this view and never moves after installing it.
+    std::span<const GlesResourceStore::Texture> resident_parameters;
     [[nodiscard]] std::span<const std::uint32_t> texture_bindings() const
     {
         constexpr auto bank = gles_abi::programmable_texture_unit_count;
         static constexpr std::array<std::uint32_t, 3 * bank> empty {};
         const std::span<const std::uint32_t> all { textures };
-        return std::ranges::equal(all.subspan(bank), empty) ? all.first(bank) : all;
+        if (frozen_texture_count)
+            return all.first(*frozen_texture_count);
+        auto used = std::ranges::equal(all.subspan(bank), empty) ? all.first(bank) : all;
+        while (!used.empty() && !used.back())
+            used = used.first(used.size() - 1);
+        return used;
     }
     // Captures for the 2D bank. A fused resident sample pins the exact
     // attachment for this draw only. Other captures are immutable copies.
     std::array<std::shared_ptr<GlesProgramTarget>,
         gles_abi::programmable_texture_unit_count> sampled_images { };
     std::array<bool, gles_abi::programmable_texture_unit_count> flip_sample_rows {};
+#if defined(__ANDROID__)
+    // Set only for owned surfaces. Client mappings can change their pixels
+    // without advancing the host generation and need revision-based uploads.
+    std::uint32_t generation_cached_units {};
+#endif
     std::vector<Attribute> attributes;
     std::vector<std::uint16_t> indices;
     std::vector<std::uint32_t> indices_u32;
@@ -190,6 +249,9 @@ struct GlesProgramDraw : GlesFragmentState {
         std::uint32_t mode, const GlesRasterState& raster) const;
     // Reuse bounded snapshots while the COW uniform storage is unchanged.
     bool cache_uniforms {};
+    // Opt-in renderers consume this immutable COW handle on queued draws.
+    // Direct draws and other backends keep the original state interface.
+    std::optional<GlesProgramState::Uniforms> uniform_snapshot;
     bool stencil_attachment { };
     bool depth_test { };
     bool depth_write { true };
@@ -270,10 +332,23 @@ public:
     // Shared targets return their HostSurface; other targets return CPU pixels.
     [[nodiscard]] virtual bool readback(
         DisplayFrame& frame, GlesRenderTargetKey target) = 0;
+#if defined(__ANDROID__)
+    virtual GlesProgramImageState* image_state(GlesProgramTarget&) const noexcept { return nullptr; }
+    // Within one FIFO publication batch, the first EGL native fence covers
+    // all preceding writes. Covered siblings can share its Vulkan wait.
+    // The descriptor remains owned by the first publication.
+    [[nodiscard]] virtual bool readback_after_fence(
+        DisplayFrame& frame, GlesRenderTargetKey target, int)
+    {
+        return readback(frame, target);
+    }
+#endif
     [[nodiscard]] virtual std::string_view name() const = 0;
     // The render FIFO owns all subsequent calls and destruction on this
     // thread. Backends may retain thread-bound state between those calls.
     virtual void use_dedicated_thread() { }
+    [[nodiscard]] virtual bool supports_resident_parameters() const noexcept { return false; }
+    [[nodiscard]] virtual bool supports_uniform_snapshots() const noexcept { return false; }
     [[nodiscard]] virtual bool supports_feedback_samples(bool) const noexcept { return false; }
     [[nodiscard]] virtual bool flush_commands() { return true; }
     // Complete prior native work without materializing any attachment.
@@ -302,6 +377,37 @@ public:
 // Rejection happens before driver or target mutation. Failure can mean the
 // driver modified the attachment before reporting an error.
 enum class GlesDeferredDrawStatus { Failed, Rejected, Drawn, CpuDrawn };
+
+// Only a successful, unpublished FIFO discard can return this storage.
+// It may be overwritten by the same EGL context, never by another queue.
+struct GlesProgramScratch {
+    virtual ~GlesProgramScratch() = default;
+    // Only the creating renderer can unwrap its private allocation.
+    virtual std::shared_ptr<void> reusable_storage(const GlesRenderer&) noexcept { return {}; }
+};
+
+class GlesProgramDestinationCapture {
+public:
+    virtual ~GlesProgramDestinationCapture() = default;
+    // An optional CPU baseline is in host row order. No canonical write
+    // occurs until publication. Scratch is both a candidate and a receipt.
+    virtual std::shared_ptr<GlesProgramTarget> capture_destination(
+        const std::shared_ptr<HostSurface>& surface, bool inverted,
+        GlesRenderer::ProgramTargetLoad load, DisplayFrame& baseline,
+        std::shared_ptr<GlesProgramScratch>* scratch) = 0;
+};
+
+// Optional fixed-renderer capability on the render FIFO. Each entry is a
+// distinct shared destination. With defer_import, success may also mean the
+// renderer owns the import and its waits in its serialized command stream.
+// Every external observer must submit that stream before exposing the image.
+struct ProgramPublication;
+class GlesProgramBatchPublisher {
+public:
+    virtual ~GlesProgramBatchPublisher() = default;
+    virtual void publish_targets(GlesProgramRenderer& producer,
+        std::span<ProgramPublication*> batch, bool defer_import = false) = 0;
+};
 
 // Optional EGL capability. Both calls execute on the render FIFO. Readback
 // returns a CPU-oriented bounding rectangle containing every deferred draw.

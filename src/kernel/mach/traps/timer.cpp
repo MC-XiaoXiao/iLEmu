@@ -77,9 +77,10 @@ std::uint32_t mach_timer::arm_locked(KernelSharedState& state,
     state.mach_timer_deadlines.upsert(object, time_nanoseconds);
     state.mach_timers.at(object).deadline = absolute_time;
     state.note_kernel_event_transition();
-    output.write("[timer] arm pid=" + std::to_string(pid) + " name=" +
-                 std::to_string(name) + " object=" + std::to_string(object) +
-                 " deadline=" + std::to_string(absolute_time) + "\n");
+    if (output.enabled("[timer]"))
+        output.write("[timer] arm pid=" + std::to_string(pid) + " name=" +
+                     std::to_string(name) + " object=" + std::to_string(object) +
+                     " deadline=" + std::to_string(absolute_time) + "\n");
     return mach::success;
 }
 

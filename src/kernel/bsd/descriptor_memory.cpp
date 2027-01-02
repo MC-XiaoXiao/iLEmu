@@ -18,6 +18,7 @@
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_file_flags.hpp"
 #include "foundation/code_signature.hpp"
+#include "foundation/file_page_cache.hpp"
 #include <kernel/virtual_udp_error.hpp>
 #include "kernel/darwin_kqueue_abi.hpp"
 #include "network/darwin_network_abi.hpp"
@@ -33,8 +34,10 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -54,7 +57,139 @@ namespace {
 
     constexpr std::uint32_t maximum_baseband_io_traces = 64;
 
+    struct SignatureKey {
+        GuestFileGeneration generation;
+        std::uint64_t offset;
+        std::uint32_t length;
+        auto operator<=>(const SignatureKey&) const = default;
+    };
+
+    struct SignatureResult {
+        std::optional<std::uint64_t> covered;
+        bool io_error {};
+    };
+
+    std::optional<SignatureResult> signature_coverage(int fd, const SignatureKey& key, bool cache_only)
+    {
+        // Serialize cold reads of the same blob. Unrelated vnodes can progress
+        // independently. Bound both positive and malformed-directory entries.
+        struct Shard {
+            std::mutex mutex;
+            std::map<SignatureKey, SignatureResult> results;
+            std::deque<decltype(results)::iterator> order;
+        };
+        static std::array<Shard, 16> shards;
+        auto& shard = shards[key.generation.inode % shards.size()];
+        std::unique_lock lock { shard.mutex, std::defer_lock };
+        if (cache_only) {
+            if (!lock.try_lock())
+                return std::nullopt;
+        } else {
+            lock.lock();
+        }
+        if (const auto it = shard.results.find(key); it != shard.results.end())
+            return it->second;
+        if (cache_only)
+            return std::nullopt;
+
+        std::vector<std::byte> bytes(key.length);
+        for (std::size_t done = 0; done < bytes.size();) {
+            const auto n = ::pread(fd, bytes.data() + done, bytes.size() - done,
+                static_cast<off_t>(key.offset + done));
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                return SignatureResult { {}, true };
+            done += static_cast<std::size_t>(n);
+        }
+        // Never publish a partial read or a result spanning two generations.
+        if (file_descriptor_generation(fd) != key.generation)
+            return SignatureResult { {}, true };
+        const SignatureResult result { CodeSignature::covered_end_offset(bytes) };
+        if (shard.order.size() == 256) {
+            shard.results.erase(shard.order.front());
+            shard.order.pop_front();
+        }
+        shard.order.push_back(shard.results.emplace(key, result).first);
+        return result;
+    }
+
 } // namespace
+
+bool CompatibilityKernel::dispatch_file_signature_coverage(Cpu& cpu, bool cache_only)
+{
+    const auto& registers = cpu.registers();
+    const auto fd = registers[0];
+    if (!(shared_state_->darwin_version >= DarwinGeneration::Ios10)) {
+        bsd_error(cpu, bsd_support::invalid_argument);
+        return true;
+    }
+    // XNU F_ADDFILESIGS_RETURN consumes a 32-bit fsignatures_t and
+    // replaces its first off_t with the CodeDirectory's covered end.
+    const auto record = registers[2];
+    if (record > std::numeric_limits<std::uint32_t>::max() - 16U) {
+        bsd_error(cpu, bsd_support::bad_address);
+        return true;
+    }
+    const auto file_start = memory_.read64(record);
+    const auto blob_start = memory_.read32(record + 8U);
+    const auto blob_size = memory_.read32(record + 12U);
+    if (!file_start || !blob_start || !blob_size) {
+        bsd_error(cpu, bsd_support::bad_address);
+        return true;
+    }
+    auto descriptor = fd;
+    if (const auto duplicate = duplicated_descriptors_.find(fd);
+        duplicate != duplicated_descriptors_.end())
+        descriptor = duplicate->second;
+    const auto file = file_descriptors_.find(descriptor);
+    if (file == file_descriptors_.end()) {
+        bsd_error(cpu, bsd_support::bad_file_descriptor);
+        return true;
+    }
+    constexpr std::uint32_t maximum_signature_size = 40U * 1024U * 1024U;
+    if (*blob_size > maximum_signature_size) {
+        bsd_error(cpu, 7U); // E2BIG
+        return true;
+    }
+    // Use the open vnode across dup, rename and replacement. Positional
+    // reads leave the guest's shared file position untouched.
+    if (cache_only && !regular_file_open_descriptions_.contains(descriptor))
+        return false;
+    const auto description = ensure_regular_file_open_description(descriptor);
+    const auto host = description && description->is_regular_file()
+        ? description->host_descriptor() : -1;
+    const auto generation = file_descriptor_generation(host);
+    const auto file_size = generation ? generation->file_size : 0;
+    if (!generation || *file_start > file_size ||
+        *blob_start > file_size - *file_start ||
+        *blob_size > file_size - *file_start - *blob_start) {
+        bsd_error(cpu, bsd_support::invalid_argument);
+        return true;
+    }
+    const auto coverage = signature_coverage(host,
+        { *generation, *file_start + *blob_start, *blob_size }, cache_only);
+    if (!coverage)
+        return false;
+    const auto& [covered, io_error] = *coverage;
+    if (io_error) {
+        bsd_error(cpu, 5U); // EIO
+        return true;
+    }
+    if (!covered || *covered > file_size - *file_start) {
+        bsd_error(cpu, bsd_support::invalid_argument);
+        return true;
+    }
+    std::array<std::byte, 8> result { };
+    for (unsigned i = 0U; i < result.size(); ++i)
+        result[i] = static_cast<std::byte>((*covered >> (i * 8U)) & 0xffU);
+    if (!memory_.copy_to_user(record, result)) {
+        bsd_error(cpu, bsd_support::bad_address);
+        return true;
+    }
+    bsd_success(cpu, 0);
+    return true;
+}
 
 void CompatibilityKernel::dispatch_bsd_descriptor_memory(
     Cpu& cpu, std::uint32_t number, bool thread_only)
@@ -66,6 +201,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
         switch (number) {
         case darwin::syscall::read:
         case darwin::syscall::read_vector:
+        case 197: // mmap checks the pinned vnode and replacement mode.
         case darwin::syscall::write:
         case 41: // dup
         case 42: // pipe
@@ -1402,6 +1538,8 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             }
             return;
         case darwin::fcntl_command::add_file_signatures:
+            // Only the guest pointer is validated here. Its accessibility
+            // can change between calls, even for the same file generation.
             // F_ADDFILESIGS is the corresponding path for a signature stored
             // in the file itself. iOS 4 dyld uses it for the shared cache
             // before issuing shared_region_map_file(). Code-signing
@@ -1415,70 +1553,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 bsd_success(cpu, 0);
             }
             return;
-        case darwin::fcntl_command::add_file_signatures_return: {
-            if (!(shared_state_->darwin_version >= DarwinGeneration::Ios10)) {
-                bsd_error(cpu, bsd_support::invalid_argument);
-                return;
-            }
-            // XNU F_ADDFILESIGS_RETURN consumes a 32-bit fsignatures_t and
-            // replaces its first off_t with the CodeDirectory's covered end.
-            const auto record = registers[2];
-            if (record > std::numeric_limits<std::uint32_t>::max() - 16U) {
-                bsd_error(cpu, bsd_support::bad_address);
-                return;
-            }
-            const auto file_start = memory_.read64(record);
-            const auto blob_start = memory_.read32(record + 8U);
-            const auto blob_size = memory_.read32(record + 12U);
-            if (!file_start || !blob_start || !blob_size) {
-                bsd_error(cpu, bsd_support::bad_address);
-                return;
-            }
-            auto descriptor = fd;
-            if (const auto duplicate = duplicated_descriptors_.find(fd);
-                duplicate != duplicated_descriptors_.end())
-                descriptor = duplicate->second;
-            const auto file = file_descriptors_.find(descriptor);
-            if (file == file_descriptors_.end()) {
-                bsd_error(cpu, bsd_support::bad_file_descriptor);
-                return;
-            }
-            constexpr std::uint32_t maximum_signature_size = 40U * 1024U * 1024U;
-            if (*blob_size > maximum_signature_size) {
-                bsd_error(cpu, 7U); // E2BIG
-                return;
-            }
-            std::error_code error;
-            const auto file_size = std::filesystem::file_size(file->second, error);
-            if (error || *file_start > file_size ||
-                *blob_start > file_size - *file_start ||
-                *blob_size > file_size - *file_start - *blob_start) {
-                bsd_error(cpu, bsd_support::invalid_argument);
-                return;
-            }
-            std::vector<std::byte> signature(*blob_size);
-            std::ifstream input { file->second, std::ios::binary };
-            input.seekg(static_cast<std::streamoff>(*file_start + *blob_start));
-            if (!input.read(reinterpret_cast<char*>(signature.data()),
-                    static_cast<std::streamsize>(signature.size()))) {
-                bsd_error(cpu, 5U); // EIO
-                return;
-            }
-            const auto covered = CodeSignature::covered_end_offset(signature);
-            if (!covered || *covered > file_size - *file_start) {
-                bsd_error(cpu, bsd_support::invalid_argument);
-                return;
-            }
-            std::array<std::byte, 8> result { };
-            for (unsigned i = 0U; i < result.size(); ++i)
-                result[i] = static_cast<std::byte>((*covered >> (i * 8U)) & 0xffU);
-            if (!memory_.copy_to_user(record, result)) {
-                bsd_error(cpu, bsd_support::bad_address);
-                return;
-            }
-            bsd_success(cpu, 0);
+        case darwin::fcntl_command::add_file_signatures_return:
+            static_cast<void>(dispatch_file_signature_coverage(cpu, false));
             return;
-        }
         case darwin::fcntl_command::get_path: {
             auto descriptor = fd;
             if (const auto duplicate = duplicated_descriptors_.find(descriptor);
@@ -1582,10 +1659,11 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             bsd_error(cpu, darwin::error::no_memory);
             return;
         }
-        // XNU's madvise contract is advisory. Keeping resident data is a valid
-        // conservative implementation for every supported behavior, including
-        // MADV_FREE: its contents may be discarded under pressure, but need not
-        // be discarded immediately and the mapping must remain intact.
+        // Darwin MADV_DONTNEED is strictly a paging hint and must preserve
+        // guest data; only MADV_FREE / MADV_FREE_REUSABLE may discard pages.
+        if (advice == darwin::memory_advice::free ||
+            advice == darwin::memory_advice::free_reusable)
+            memory_.discard_private_pages(address, size);
         bsd_success(cpu, 0);
         return;
     }

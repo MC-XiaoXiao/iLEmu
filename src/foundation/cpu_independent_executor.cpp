@@ -264,8 +264,13 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
     const bool allow_offers = !single_step && !cpu.guest_debugging_enabled() &&
         !backend_write_observer_ && !counters.cpu_source_diagnostics_enabled();
     auto* entry = execution::KernelEntryScope::current();
-    if (!allow_offers && entry)
+    // The lane installs its callback for the complete turn. A service can
+    // invalidate the view, so check that part again on each trap.
+    const bool has_service = allow_offers && entry && entry->service;
+    if (!allow_offers && entry) {
         entry->view.reset();
+        entry->file_service_only = false;
+    }
     result.reason = cpu.requested_halt_reason_;
     while (!result.reason) {
         auto* pending = offer && offer->complete ? &*offer : nullptr;
@@ -366,7 +371,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                 UnlockGuard(std::unique_lock<std::recursive_mutex>& lock) : guard(lock) { guard.unlock(); }
                 ~UnlockGuard() { guard.lock(); }
             };
-            const bool try_service = allow_offers && entry && entry->view && entry->service;
+            const bool try_service = has_service && (entry->view || entry->file_service_only);
             if (!try_service && (cpu.svc_dispatch_mode_ == SvcDispatchMode::Deferred || !cpu.svc_handler_)) {
                 result.reason = result.reason | Dynarmic::HaltReason::UserDefined2;
                 break;

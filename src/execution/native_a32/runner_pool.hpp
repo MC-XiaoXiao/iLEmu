@@ -4,6 +4,14 @@
 #include "runner_reaper.hpp"
 #include "runner_session.hpp"
 
+#if defined(__ANDROID__)
+#include "../../foundation/include/foundation/android_thread_affinity.hpp"
+#endif
+#if defined(__linux__)
+#include <pthread.h>
+#endif
+
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -66,6 +74,23 @@ public:
         }
     }
 
+    // Wakes do not start a launch burst. Only take pristine workers, so a
+    // previous task's retained PROT_NONE reservations cannot shadow live VM.
+    std::unique_ptr<RunnerSession> take_for_wake()
+    {
+        std::unique_ptr<RunnerSession> spare;
+        {
+            std::lock_guard lock(mutex_);
+            if (count_ && !ready_.front()->reused)
+                spare = pop_oldest();
+            // A simultaneous wake must not cancel an active launch refill.
+            target_ = Clock::now() < idle_at_ ? std::max(target_, std::size_t { 2 }) : 2;
+            retry_ = true;
+        }
+        work_.notify_all();
+        return claim(std::move(spare));
+    }
+
     std::unique_ptr<RunnerSession> take()
     {
         std::unique_ptr<RunnerSession> spare;
@@ -74,31 +99,52 @@ public:
             const auto now = Clock::now();
             if (count_)
                 spare = std::move(ready_[--count_]);
-            // Reuse must not trigger a replacement fork for every process.
+            // Recycle above the low-water mark without forking per exec.
+            // Do not drain the last spares or discard a launch in progress
+            // just because the most recent claim happened to be recycled.
             if (spare && spare->reused)
-                target_ = count_;
+                target_ = now < idle_at_
+                    ? std::clamp(count_ + warming_, std::size_t { 2 }, ready_.size()) : 1;
             else
-                target_ = now < idle_at_ ? ready_.size() : 1;
+                target_ = now < idle_at_ ? ready_.size() : 2;
             idle_at_ = now + burst_window;
             retry_ = true;
         }
         work_.notify_all();
-        if (spare && !spare->runner.waiting_for_first_command())
-            return {};
-        return spare;
+        return claim(std::move(spare));
     }
 
     const std::shared_ptr<RunnerReaper> reaper = std::make_shared<RunnerReaper>();
 
-    bool replacement_pending()
+    bool request_replacement(bool waking)
     {
+        // A wake requires a pristine address layout. At capacity an
+        // all-recycled pool would otherwise keep requesting a child that
+        // can never be spawned. Drop one outside the pool lock.
+        std::unique_ptr<RunnerSession> excess;
         std::lock_guard lock(mutex_);
+        if (waking && !warming_ && count_ && ready_.front()->reused) {
+            excess = pop_oldest();
+            return true;
+        }
         return count_ || warming_ || resetting_ || !pending_.empty();
     }
 
 private:
     using Clock = std::chrono::steady_clock;
     static constexpr auto burst_window = std::chrono::seconds { 8 };
+
+    static std::unique_ptr<RunnerSession> claim(std::unique_ptr<RunnerSession> spare)
+    {
+        if (!spare || !spare->runner.waiting_for_first_command())
+            return {};
+#if defined(__ANDROID__)
+        // A warmer may have preceded mask publication. Refresh before the
+        // new owner's image probes, outside the pool lock.
+        ExchangeScope::place_new_runner(spare->runner.process_id());
+#endif
+        return spare;
+    }
 
     std::unique_ptr<RunnerSession> pop_oldest()
     {
@@ -110,6 +156,12 @@ private:
 
     void warm()
     {
+#if defined(__linux__)
+        pthread_setname_np(pthread_self(), "ilemu-rpool");
+#endif
+#if defined(__ANDROID__)
+        ilemu::prefer_android_helper_cores();
+#endif
         std::unique_lock lock(mutex_);
         while (!stopping_.load(std::memory_order_relaxed)) {
             if (target_ > 2 && Clock::now() >= idle_at_)
@@ -163,6 +215,12 @@ private:
                     ready_[0] = std::move(spare);
                     ++count_;
                     work_.notify_all();
+                } else if (spare) {
+                    // A reset or trim won the race. Retire outside the
+                    // claim lock, just as for excess recycled sessions.
+                    lock.unlock();
+                    spare.reset();
+                    lock.lock();
                 }
             } else if (target_ > 2) {
                 const auto deadline = idle_at_;
