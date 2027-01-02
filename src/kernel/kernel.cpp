@@ -3640,6 +3640,7 @@ CompatibilityKernel::descriptor_sources_locked(std::uint32_t fd) const
             switch (event.filter) {
             case filter_read:
             case filter_write:
+            case filter_socket:
                 if (ident != fd && (pending.empty() || pending.back() != ident))
                     pending.push_back(ident);
                 break;

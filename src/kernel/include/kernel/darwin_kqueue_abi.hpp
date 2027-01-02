@@ -36,6 +36,7 @@ inline constexpr std::int16_t filter_mach_port = -8;
 inline constexpr std::int16_t filter_filesystem = -9;
 inline constexpr std::int16_t filter_user = -10;
 inline constexpr std::int16_t filter_vm = -12;
+inline constexpr std::int16_t filter_socket = -13;
 
 inline constexpr std::uint16_t event_add = 0x0001;
 inline constexpr std::uint16_t event_delete = 0x0002;
@@ -49,6 +50,14 @@ inline constexpr std::uint16_t event_udata_specific = 0x0100;
 inline constexpr std::uint16_t event_trigger = 0x0100;
 inline constexpr std::uint16_t event_error = 0x4000;
 inline constexpr std::uint16_t event_end_of_file = 0x8000;
+
+// EVFILT_SOCK reports NOTE_* changes in fflags and SOCKEV_* state in data.
+inline constexpr std::uint32_t socket_note_read_closed = 0x00000002U;
+inline constexpr std::uint32_t socket_note_write_closed = 0x00000004U;
+inline constexpr std::uint32_t socket_note_connected = 0x00000800U;
+inline constexpr std::uint32_t socket_note_disconnected = 0x00001000U;
+inline constexpr std::uint32_t socket_state_connected = 1U;
+inline constexpr std::uint32_t socket_state_disconnected = 2U;
 
 inline constexpr std::uint32_t process_note_exec = 0x20000000U;
 inline constexpr std::uint32_t timer_note_seconds = 0x00000001U;

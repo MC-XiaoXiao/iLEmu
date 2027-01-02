@@ -107,6 +107,14 @@ public:
     [[nodiscard]] HostSocketResult peer_address() const;
     [[nodiscard]] HostSocketResult pending_bytes() const;
     [[nodiscard]] HostSocketResult socket_error();
+    struct ConnectionStatus {
+        bool connected {};
+        bool disconnected {};
+        bool read_closed {};
+        bool write_closed {};
+        std::uint32_t darwin_error {};
+    };
+    [[nodiscard]] ConnectionStatus connection_status();
     [[nodiscard]] HostSocketResult shutdown(std::uint32_t how);
     [[nodiscard]] bool readable() const;
     [[nodiscard]] bool writable() const;
@@ -123,6 +131,7 @@ private:
         Initial,
         Connecting,
         Connected,
+        Disconnected,
         Listening,
     };
 
@@ -134,6 +143,7 @@ private:
     [[nodiscard]] HostSocketResult receive_locked(std::size_t capacity, int flags);
 
     [[nodiscard]] HostSocketResult accept_locked();
+    [[nodiscard]] int take_socket_error_locked();
 
     int descriptor_ { -1 };
     std::uint64_t event_resource_ {};
@@ -148,6 +158,9 @@ private:
     std::uint32_t darwin_family_ { };
     std::uint32_t darwin_type_ { };
     std::atomic<StreamState> stream_state_ { StreamState::Initial };
+    std::mutex connection_mutex_;
+    int observed_error_ {};
+    bool read_closed_ {}, write_closed_ {};
     std::atomic<bool> connected_to_dns_proxy_ { false };
     std::atomic<bool> sent_to_dns_proxy_ { false };
     bool presents_virtual_local_ipv4_address_ { };

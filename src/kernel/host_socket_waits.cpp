@@ -11,6 +11,16 @@
 
 namespace ilemu {
 namespace {
+    std::uint8_t socket_interest(std::int16_t filter)
+    {
+        switch (filter) {
+        case darwin::kqueue::filter_read: return SocketReadable;
+        case darwin::kqueue::filter_write: return SocketWritable;
+        case darwin::kqueue::filter_socket: return SocketWritable | SocketReadClosed;
+        default: return 0;
+        }
+    }
+
     template<typename Add>
     void add_select_word(std::uint32_t base, std::uint32_t count,
         std::uint32_t reads, std::uint32_t writes, const Add& add)
@@ -46,11 +56,9 @@ void CompatibilityKernel::collect_host_socket_requests(std::uint32_t fd,
         for (const auto& registration : queue->second) {
             if (!registration.enabled)
                 continue;
-            if (registration.filter == darwin::kqueue::filter_read ||
-                registration.filter == darwin::kqueue::filter_write)
+            if (const auto interest = socket_interest(registration.filter))
                 collect_host_socket_requests(static_cast<std::uint32_t>(registration.ident),
-                    registration.filter == darwin::kqueue::filter_read
-                        ? SocketReadable : SocketWritable, requests, visited);
+                    interest, requests, visited);
         }
     }
 }
@@ -109,11 +117,8 @@ CompatibilityKernel::HostSocketRequests CompatibilityKernel::host_readiness_requ
             const auto change = wire.read(memory_, registers[1] + i * wire.size());
             if (!change)
                 return {};
-            if (change->filter == darwin::kqueue::filter_read ||
-                change->filter == darwin::kqueue::filter_write)
-                add(static_cast<std::uint32_t>(change->ident),
-                    change->filter == darwin::kqueue::filter_read
-                        ? SocketReadable : SocketWritable);
+            if (const auto interest = socket_interest(change->filter))
+                add(static_cast<std::uint32_t>(change->ident), interest);
         }
     }
     return requests;

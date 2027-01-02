@@ -26,6 +26,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <utility>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -609,6 +610,7 @@ HostSocket::~HostSocket()
 
 HostSocketResult HostSocket::connect(std::span<const std::byte> darwin_address)
 {
+    std::lock_guard lock { connection_mutex_ };
     const ReadinessMutation mutation { event_resource_ };
     std::uint32_t address_error = 0;
     bool dns_redirected = false;
@@ -619,6 +621,10 @@ HostSocketResult HostSocket::connect(std::span<const std::byte> darwin_address)
     const bool wireless = uses_wifi(address->storage, dns_redirected);
     if (wifi_ && wireless && !wifi_->linked())
         return darwin_error_result(darwin::error::network_unreachable);
+    if (stream_state_.load(std::memory_order_relaxed) == StreamState::Disconnected) {
+        observed_error_ = 0;
+        read_closed_ = write_closed_ = false;
+    }
     if (::connect(descriptor_,
             reinterpret_cast<const sockaddr*>(&address->storage),
             address->length) == 0) {
@@ -651,17 +657,23 @@ HostSocketResult HostSocket::connect(std::span<const std::byte> darwin_address)
     return result;
 }
 
+int HostSocket::take_socket_error_locked()
+{
+    if (observed_error_)
+        return std::exchange(observed_error_, 0);
+    int error = 0;
+    socklen_t size = sizeof(error);
+    return ::getsockopt(descriptor_, SOL_SOCKET, SO_ERROR, &error, &size) == 0 ? error : -1;
+}
+
 HostSocketResult HostSocket::finish_connect()
 {
+    std::lock_guard lock { connection_mutex_ };
     const ReadinessMutation mutation { event_resource_ };
-    int socket_error = 0;
-    socklen_t size = sizeof(socket_error);
-    if (wifi_ && peer_uses_wifi_ && !wifi_->linked()) {
-        socket_error = ENETUNREACH;
-    } else if (::getsockopt(descriptor_, SOL_SOCKET, SO_ERROR, &socket_error,
-                   &size) != 0) {
+    const int socket_error = wifi_ && peer_uses_wifi_ && !wifi_->linked()
+        ? ENETUNREACH : take_socket_error_locked();
+    if (socket_error < 0)
         return error_result(errno);
-    }
     const auto result =
         socket_error == 0 ? HostSocketResult { } : error_result(socket_error);
     if (darwin_type_ == darwin_socket_stream &&
@@ -1238,23 +1250,47 @@ HostSocketResult HostSocket::pending_bytes() const
     return result;
 }
 
+HostSocket::ConnectionStatus HostSocket::connection_status()
+{
+    std::lock_guard lock { connection_mutex_ };
+    const auto state = stream_state_.load(std::memory_order_relaxed);
+    if (state == StreamState::Initial || state == StreamState::Listening)
+        return {};
+    const auto events = readiness();
+    if (!observed_error_ && (events & SocketError)) {
+        // The host clears SO_ERROR on read. A knote probe must leave the
+        // error available to the guest's getsockopt or blocking connect.
+        const auto error = take_socket_error_locked();
+        observed_error_ = error < 0 ? errno : error;
+    }
+    // Socket I/O invalidates the poll snapshot, not the connection state.
+    read_closed_ |= (events & SocketReadClosed) != 0;
+    const bool disconnected = state == StreamState::Disconnected || observed_error_ ||
+        (events & SocketDisconnected);
+    const bool connected = !disconnected &&
+        (state == StreamState::Connected || (events & SocketWritable));
+    if (disconnected)
+        stream_state_.store(StreamState::Disconnected, std::memory_order_relaxed);
+    else if (connected && state == StreamState::Connecting)
+        stream_state_.store(StreamState::Connected, std::memory_order_relaxed);
+    return { connected, disconnected, disconnected || read_closed_,
+        disconnected || write_closed_, translate_error(observed_error_) };
+}
+
 HostSocketResult HostSocket::socket_error()
 {
+    std::lock_guard lock { connection_mutex_ };
     const ReadinessMutation mutation { event_resource_ };
-    int socket_error = 0;
-    socklen_t size = sizeof(socket_error);
     const bool connecting = darwin_type_ == darwin_socket_stream &&
                             stream_state_.load(std::memory_order_relaxed) ==
                                 StreamState::Connecting;
-    if (connecting && wifi_ && peer_uses_wifi_ && !wifi_->linked()) {
-        socket_error = ENETUNREACH;
-    } else if (::getsockopt(descriptor_, SOL_SOCKET, SO_ERROR, &socket_error,
-                   &size) != 0) {
+    const int socket_error = connecting && wifi_ && peer_uses_wifi_ && !wifi_->linked()
+        ? ENETUNREACH : take_socket_error_locked();
+    if (socket_error < 0)
         return error_result(errno);
-    }
     HostSocketResult result;
     result.darwin_error = translate_error(socket_error);
-    if (connecting) {
+    if (connecting && (socket_error || (readiness() & SocketWritable))) {
         stream_state_.store(
             socket_error == 0 ? StreamState::Connected : StreamState::Initial,
             std::memory_order_relaxed);
@@ -1288,9 +1324,12 @@ HostSocketResult HostSocket::shutdown(std::uint32_t how)
         return ::shutdown(descriptor_, static_cast<int>(how)) == 0
             ? HostSocketResult {} : error_result(errno);
     }
-    return ::shutdown(descriptor_, static_cast<int>(how)) == 0
-               ? HostSocketResult { }
-               : error_result(errno);
+    std::lock_guard lock { connection_mutex_ };
+    if (::shutdown(descriptor_, static_cast<int>(how)) != 0)
+        return error_result(errno);
+    read_closed_ |= how != 1;
+    write_closed_ |= how != 0;
+    return {};
 }
 
 bool HostSocket::readable() const

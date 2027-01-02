@@ -2352,7 +2352,11 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             ready = descriptor_writable(descriptor, &write_pair, &socket);
         }
         if (!ready) {
-            if (registration->clear_delivered) {
+            // EVFILT_SOCK reports only new hints. Reading SO_ERROR can
+            // clear an error while the delivered socket state persists.
+            const bool retained_socket_state =
+                registration->filter == darwin::kqueue::filter_socket && source_state.generation;
+            if (registration->clear_delivered && !retained_socket_state) {
                 if (reading && find_descriptor(kqueues_, descriptor) != kqueues_.end()) {
                     // The last scan may have omitted this suppressed edge.
                     note_timer_deadline_transition();
@@ -2580,6 +2584,7 @@ void CompatibilityKernel::detach_kevents_for_descriptor(std::uint32_t fd)
             return registration.ident == fd &&
                    (registration.filter == darwin::kqueue::filter_read ||
                        registration.filter == darwin::kqueue::filter_write ||
+                       registration.filter == darwin::kqueue::filter_socket ||
                        registration.filter == darwin::kqueue::filter_vnode);
         });
     }

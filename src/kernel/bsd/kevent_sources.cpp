@@ -125,6 +125,36 @@ CompatibilityKernel::kevent_source_state(
             }
         }
         return std::nullopt;
+    case filter_socket: {
+        const auto socket = host_sockets_.find(static_cast<std::uint32_t>(registration.ident));
+        if (socket == host_sockets_.end())
+            return KeventSourceState {};
+        const auto status = socket->second->connection_status();
+        std::uint32_t notes = 0;
+        if (status.connected)
+            notes |= socket_note_connected;
+        if (status.read_closed)
+            notes |= socket_note_read_closed;
+        if (status.write_closed)
+            notes |= socket_note_write_closed;
+        if (status.disconnected)
+            notes |= socket_note_disconnected;
+        KeventSourceState state;
+        state.filter_flags = notes & registration.filter_flags;
+        state.generation = state.filter_flags;
+        // Keep the full level for EV_CLEAR comparisons, but do not report
+        // an old connection hint again when a half-close arrives.
+        if (registration.clear_delivered)
+            state.filter_flags &= ~static_cast<std::uint32_t>(registration.clear_source_generation);
+        state.ready = state.filter_flags || status.darwin_error;
+        state.available = status.connected ? socket_state_connected :
+            status.disconnected ? socket_state_disconnected : 0U;
+        if (status.darwin_error) {
+            state.result_flags = event_end_of_file;
+            state.available = status.darwin_error;
+        }
+        return state;
+    }
     case filter_write:
     case filter_mach_port:
         return std::nullopt;

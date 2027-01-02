@@ -578,6 +578,7 @@ bool CompatibilityKernel::probe_workqueue_kevents_locked(
         case darwin::kqueue::filter_process:
         case darwin::kqueue::filter_vnode:
         case darwin::kqueue::filter_timer:
+        case darwin::kqueue::filter_socket:
             break;
         default:
             // kevent_source_state has no asynchronous source for these

@@ -86,12 +86,14 @@ struct HostSocketEvents::Impl {
                     if (sample.events == 0 && sample.snapshots.empty())
                         continue;
                     short events = 0;
-                    if (sample.events & SocketReadable) {
+                    if (sample.events & SocketReadable)
                         events |= POLLIN;
 #ifdef POLLRDHUP
+                    // A FIN may follow readable data without another read.
+                    // Keep an explicit close watch armed independently of IN.
+                    if (sample.events & (SocketReadable | SocketReadClosed))
                         events |= POLLRDHUP;
 #endif
-                    }
                     if (sample.events & SocketWritable)
                         events |= POLLOUT;
                     descriptors.push_back({ resource.descriptor, events, 0 });
