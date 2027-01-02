@@ -2431,7 +2431,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                 clear.generation = history && !history->empty() ? history->back().generation + 1 : 1;
                 if (!history)
                     history = std::make_shared<List>();
-                else if (!history.unique())
+                else if (history.use_count() != 1)
                     history = std::make_shared<List>(*history);
                 if (!clear_box && full_mask)
                     history->clear();
