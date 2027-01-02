@@ -3,6 +3,7 @@
 #include "foundation/address_space64.hpp"
 #include "foundation/arm64_perf_events.hpp"
 #include "foundation/code_signature.hpp"
+#include "foundation/file_page_transform.hpp"
 #include "foundation/shared_file_writeback.hpp"
 #include "foundation/shared_page_group.hpp"
 #include "foundation/vm_purgable.hpp"
@@ -23,9 +24,9 @@ namespace {
     constexpr auto page_size = AddressSpace64::page_size;
     constexpr auto page_mask = page_size - 1;
     constexpr auto address_limit = std::numeric_limits<std::uint64_t>::max();
-    // N51's 64-bit task maps end at 0x1a0000000. Start above the usual
-    // Mach-O __PAGEZERO and keep dyld's images representable in libobjc's
-    // compact isa pointer. Fixed system mappings include the high commpage.
+    // Start above the usual Mach-O __PAGEZERO and keep dyld's images
+    // representable in libobjc's compact isa pointer. Fixed system mappings
+    // include the high commpage.
     constexpr std::uint64_t allocation_base = 0x1'0000'0000;
     constexpr auto all_permissions = MemoryPermission::Read |
                                      MemoryPermission::Write |
@@ -74,7 +75,8 @@ namespace {
     std::shared_ptr<GuestFileBacking> open_file_mapping(
         const std::filesystem::path& path, std::uint64_t offset,
         std::uint64_t size, int source_descriptor,
-        std::shared_ptr<const GuestVerifiedCodeFile>& verified)
+        std::shared_ptr<const GuestVerifiedCodeFile>& verified,
+        bool shared_vnode)
     {
         if (verified && verified->view &&
             file_descriptor_generation(source_descriptor) == verified->view->generation()) {
@@ -89,9 +91,11 @@ namespace {
             }
         }
         verified.reset();
+        using Extent = FileMappingPreparation::Extent;
         const auto preparation =
             FileMappingPreparation::begin(file_cache(), path, offset, size,
-                source_descriptor, false, AddressSpace64::user_page_size);
+                source_descriptor, false, AddressSpace64::user_page_size,
+                shared_vnode ? Extent::LiveVnode : Extent::Fixed);
         if (!preparation)
             return { };
         preparation->complete();
@@ -346,7 +350,8 @@ bool AddressSpace64::map_file(std::uint64_t address, std::uint64_t size,
     const auto end = mapping_end(address, size);
     if (!end || (address & page_mask) != 0)
         return false;
-    auto file = open_file_mapping(path, file_offset, size, source_descriptor, verified);
+    auto file = open_file_mapping(path, file_offset, size, source_descriptor,
+        verified, static_cast<bool>(live_file_registry));
     if (!file)
         return false;
     if (live_file_registry)
@@ -354,6 +359,26 @@ bool AddressSpace64::map_file(std::uint64_t address, std::uint64_t size,
     const auto lock = lock_mappings();
     return map_locked(address, *end, permissions, mode, attributes,
         std::move(file), {}, std::move(verified), static_cast<bool>(live_file_registry));
+}
+
+bool AddressSpace64::transform_file_mapping(
+    std::uint64_t address, std::shared_ptr<const FilePageTransform> transform)
+{
+    const auto lock = lock_mappings();
+    const auto entry = mappings_->files.find(address);
+    if (!transform || entry == mappings_->files.end())
+        return false;
+    auto& mapping = entry->second;
+    if (mapping.shared_vnode || mapping.backing->shared_anonymous_pages ||
+        mapping.verified || mapping.transform ||
+        mappings_->map.overlaps(
+            address, mapping.end, MemoryPermission::Execute))
+        return false;
+    const auto page = mappings_->pages.lower_bound(address);
+    if (page != mappings_->pages.end() && page->first < mapping.end)
+        return false;
+    mapping.transform = std::move(transform);
+    return true;
 }
 
 std::optional<std::uint64_t> AddressSpace64::allocate_file(std::uint64_t size,
@@ -367,7 +392,8 @@ std::optional<std::uint64_t> AddressSpace64::allocate_file(std::uint64_t size,
     if (!rounded_size || alignment < page_size ||
         !std::has_single_bit(alignment))
         return std::nullopt;
-    auto file = open_file_mapping(path, file_offset, size, source_descriptor, verified);
+    auto file = open_file_mapping(path, file_offset, size, source_descriptor,
+        verified, static_cast<bool>(live_file_registry));
     if (!file)
         return std::nullopt;
     if (live_file_registry)
@@ -458,8 +484,10 @@ std::optional<std::uint64_t> AddressSpace64::find_free_range_locked(
     std::uint64_t size, std::uint64_t hint, std::uint64_t alignment) const
 {
     auto candidate = round_up(hint == 0 ? allocation_base : hint, alignment);
-    while (candidate && *candidate < user_address_end &&
-           size <= user_address_end - *candidate) {
+    // Leave the entire dyld window free, including gaps between segments
+    // and addresses reserved for a cache that has not been mapped yet.
+    while (candidate && *candidate < shared_region_base &&
+           size <= shared_region_base - *candidate) {
         const auto region = mappings_->map.region_at_or_after(*candidate);
         if (!region || region->address >= *candidate + size)
             return candidate;
@@ -530,7 +558,8 @@ void AddressSpace64::unmap_file_locked(std::uint64_t start, std::uint64_t end)
                 mappings_->files.emplace_hint(iter, end,
                     FileMapping { mapping.end,
                         mapping.file_offset + (end - previous->first),
-                        mapping.backing, mapping.verified, mapping.shared_vnode });
+                        mapping.backing, mapping.verified, mapping.shared_vnode,
+                        mapping.transform });
             }
             mapping.end = start;
         }
@@ -1466,21 +1495,22 @@ AddressSpace64::Page* AddressSpace64::resolve_uncached_page_locked(
 
     const auto& file = mapping->second.backing;
     const auto offset = mapping->second.file_offset + (base - mapping->first);
-    // A shared mapping can fault a previously empty page after growth.
-    // Private and verified mappings retain their original snapshot extent.
-    auto end_offset = file->end_offset;
-    if (mapping->second.shared_vnode && offset >= end_offset) {
-        const auto current = file_descriptor_generation(file->io_state->file_descriptor);
-        if (!current)
-            return nullptr;
-        end_offset = current->file_size;
-    }
-    if (offset >= end_offset)
+    // A shared page beyond the original EOF must stay attached to its vnode.
+    // load_page refreshes its extent and truncate/write notifications keep it
+    // current, even if the first access preceded file growth.
+    const auto available =
+        file->end_offset > offset ? file->end_offset - offset : 0;
+    if (!available && !mapping->second.shared_vnode)
         return nullptr;
-    const auto size = std::min(page_size, end_offset - offset);
+    const auto size = std::min(page_size, available);
     auto backing = file_cache()->load_page(file, offset, static_cast<std::uint32_t>(size),
         mapping->second.shared_vnode);
     const bool page_in = backing->materialize();
+    if (const auto& transform = mapping->second.transform) {
+        backing = transform->apply(*file_cache(), std::move(backing), offset);
+        if (!backing)
+            return nullptr;
+    }
     if (const auto& verified = mapping->second.verified) {
         const auto first = std::max(offset, verified->start);
         const auto end = std::min(offset + size, verified->end);

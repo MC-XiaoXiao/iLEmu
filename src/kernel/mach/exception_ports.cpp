@@ -7,6 +7,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-3248.20.55/osfmk/kern/ipc_tt.c
 
 #include "kernel/kernel.hpp"
+#include "kernel/kernel_mach_task_identity.hpp"
 
 #include "mach/mig_wire_abi.hpp"
 #include "mach/host_priv_mig_ids.hpp"
@@ -55,8 +56,12 @@ namespace {
         3U * sizeof(std::uint32_t);
     constexpr std::size_t first_exception_type = 1;
     constexpr std::uint32_t mach_exception_codes = 0x80000000U;
-    // XNU 2422 includes EXC_CRASH, EXC_RESOURCE and EXC_GUARD.
-    constexpr std::uint32_t valid_arm64_mask = (1U << 13U) - 2U;
+    // LP64 already includes EXC_RESOURCE and EXC_GUARD on Darwin 13.
+    // Darwin 15 adds EXC_CORPSE_NOTIFY to both task and host interfaces.
+    constexpr std::uint32_t valid_arm64_mask(DarwinVersion version)
+    {
+        return (1U << (version >= DarwinGeneration::Ios9 ? 14U : 13U)) - 2U;
+    }
 
     bool valid_exception_behavior(std::uint32_t behavior)
     {
@@ -232,13 +237,21 @@ namespace {
 
 } // namespace
 
-std::optional<std::uint32_t> mach_exception_ports::task_get_locked(
+std::optional<std::uint32_t> mach_exception_ports::get_locked(
     KernelSharedState& state, KernelSharedState::MachMessage& request)
 {
     using namespace darwin::mig_wire;
     using namespace mach_support;
     using namespace xnu::mig::task;
-    const auto identifier = id(Routine::task_get_exception_ports);
+    constexpr auto thread_id = xnu::mig::thread_act::id(
+        xnu::mig::thread_act::Routine::thread_get_exception_ports);
+    static_assert(xnu::mig::thread_act::thread_get_exception_ports_arguments[1].request_offset ==
+        task_get_exception_ports_arguments[1].request_offset);
+    const bool thread = read_little_word(request.bytes, header_identifier_offset) == thread_id;
+    const bool host = !thread && request.destination == mach_task_identity::initial_host_self_name;
+    const auto identifier = thread ? thread_id : host
+        ? xnu::mig::host_priv::id(xnu::mig::host_priv::Routine::host_get_exception_ports)
+        : id(Routine::task_get_exception_ports);
     const auto reply_error = [&](std::uint32_t error) {
         return mach_ipc::enqueue_kernel_reply_locked(state, request, identifier,
             std::array<std::uint32_t, 3> { 0, 1, error });
@@ -250,21 +263,29 @@ std::optional<std::uint32_t> mach_exception_ports::task_get_locked(
 
     const auto mask = read_little_word(
         request.bytes, task_get_exception_ports_arguments[1].request_offset);
-    if ((mask & ~valid_arm64_mask) != 0)
+    if ((mask & ~valid_arm64_mask(state.darwin_version)) != 0)
         return reply_error(darwin::mach::invalid_argument);
-    const auto target = state.task_port_pids.find(request.destination);
-    if (target == state.task_port_pids.end())
-        return reply_error(darwin::mach::invalid_argument);
-    const auto process = state.processes.find(target->second);
-    if (process == state.processes.end() || process->second.exited)
-        return reply_error(darwin::mach::failure);
+    if (thread) {
+        if (request.destination_send_object != request.destination ||
+            !find_thread_owner(state, request.destination))
+            return reply_error(darwin::mach::invalid_argument);
+    } else if (!host) {
+        const auto target = state.task_port_pids.find(request.destination);
+        if (target == state.task_port_pids.end())
+            return reply_error(darwin::mach::invalid_argument);
+        const auto process = state.processes.find(target->second);
+        if (process == state.processes.end() || process->second.exited)
+            return reply_error(darwin::mach::failure);
+    }
 
     const KernelSharedState::TaskExceptionActions defaults { };
     const auto actions = state.exception_port_actions.find(request.destination);
-    const auto groups = group_exception_actions(
-        actions == state.exception_port_actions.end() ? defaults
-                                                      : actions->second,
-        mask);
+    const auto& selected = host ? state.host_exception_actions
+        : actions == state.exception_port_actions.end() ? defaults : actions->second;
+    // Thread actions are allocated lazily. A thread with no overrides
+    // reports zero handlers, unlike a task with a default null handler.
+    const auto groups = thread && actions == state.exception_port_actions.end()
+        ? std::vector<ExceptionGroup> {} : group_exception_actions(selected, mask);
     std::vector<std::uint32_t> names;
     std::vector<KernelSharedState::MachMessage::PortTransfer> ports;
     for (const auto& group : groups) {
@@ -320,9 +341,14 @@ std::optional<std::uint32_t> set_exception_ports_locked(
     const auto mask = read_little_word(bytes, arguments[1].request_offset);
     const auto behavior = read_little_word(bytes, arguments[3].request_offset);
     const auto flavor = read_little_word(bytes, arguments[4].request_offset);
-    if ((mask & ~valid_arm64_mask) != 0)
+    if ((mask & ~valid_arm64_mask(state.darwin_version)) != 0)
         return reply(darwin::mach::invalid_argument);
-    if (!host) {
+    if (identifier == xnu::mig::thread_act::id(
+            xnu::mig::thread_act::Routine::thread_set_exception_ports)) {
+        if (request.destination_send_object != request.destination ||
+            !mach_support::find_thread_owner(state, request.destination))
+            return reply(darwin::mach::invalid_argument);
+    } else if (!host) {
         const auto target = state.task_port_pids.find(request.destination);
         if (target == state.task_port_pids.end())
             return reply(darwin::mach::invalid_argument);
@@ -356,6 +382,19 @@ std::optional<std::uint32_t> set_exception_ports_locked(
 }
 
 } // namespace
+
+std::optional<std::uint32_t> mach_exception_ports::thread_set_locked(
+    KernelSharedState& state, KernelSharedState::MachMessage& request)
+{
+    using namespace xnu::mig::thread_act;
+    constexpr auto& task = xnu::mig::task::task_set_exception_ports_arguments;
+    static_assert(thread_set_exception_ports_arguments[1].request_offset == task[1].request_offset);
+    static_assert(thread_set_exception_ports_arguments[2].request_offset == task[2].request_offset);
+    static_assert(thread_set_exception_ports_arguments[3].request_offset == task[3].request_offset);
+    static_assert(thread_set_exception_ports_arguments[4].request_offset == task[4].request_offset);
+    return set_exception_ports_locked(
+        state, request, id(Routine::thread_set_exception_ports), false);
+}
 
 std::optional<std::uint32_t> mach_exception_ports::task_set_locked(
     KernelSharedState& state, KernelSharedState::MachMessage& request)

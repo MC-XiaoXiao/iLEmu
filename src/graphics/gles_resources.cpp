@@ -251,7 +251,6 @@ namespace {
         GlesClientBitmapProfile client_bitmap_profile,
         const GlesResourceStore::Buffer* unpack_buffer,
         std::vector<std::byte>* raw,
-        bool allow_bitmap_backing = true,
         std::optional<std::uint32_t> producer_row_bytes = std::nullopt)
     {
         constexpr bool legacy = std::is_same_v<Memory, AddressSpace>;
@@ -275,7 +274,7 @@ namespace {
         const auto source_row_bytes =
             static_cast<std::uint64_t>(row_length) * layout->bytes_per_pixel;
         std::optional<std::uint32_t> backing_row_bytes;
-        if (!unpack_buffer && allow_bitmap_backing && unpack.row_bytes == 0U && unpack.row_length == 0U &&
+        if (!unpack_buffer && unpack.row_bytes == 0U && unpack.row_length == 0U &&
             unpack.skip_rows == 0U && unpack.skip_pixels == 0U &&
             row_bytes <= std::numeric_limits<std::uint32_t>::max()) {
             backing_row_bytes = bitmap_backing_row_bytes(memory, pixels,
@@ -959,10 +958,16 @@ try {
     return gles_abi::out_of_memory;
 }
 
+std::uint32_t gles_client_pixel_bytes(std::uint32_t format, std::uint32_t type)
+{
+    const auto layout = pixel_layout(format, type);
+    return layout ? layout->bytes_per_pixel : 0U;
+}
+
 std::uint32_t unpack_gles_texture_2d(AddressSpace64& memory,
     std::uint32_t width, std::uint32_t height, std::uint32_t internal_format,
     std::uint32_t format, std::uint32_t type, std::uint64_t pixels,
-    const GlesPixelUnpack& unpack, bool unpack_layout_explicit,
+    const GlesPixelUnpack& unpack,
     std::vector<std::uint32_t>& result,
     std::optional<std::uint32_t> producer_row_bytes)
 {
@@ -974,6 +979,11 @@ std::uint32_t unpack_gles_texture_2d(AddressSpace64& memory,
     if (!base_format(format) || (type != unsigned_byte && type != unsigned_short_5_6_5 &&
             type != unsigned_short_4_4_4_4 && type != unsigned_short_5_5_5_1))
         return invalid_enum;
+    if (internal_format == 0x8058) { // RGBA8_OES
+        if (type != unsigned_byte)
+            return invalid_operation;
+        internal_format = rgba;
+    }
     if (!base_format(internal_format) || width > maximum_texture_dimension ||
         height > maximum_texture_dimension ||
         std::uint64_t { width } * height * sizeof(std::uint32_t) > maximum_resource_bytes)
@@ -983,7 +993,7 @@ std::uint32_t unpack_gles_texture_2d(AddressSpace64& memory,
         !pixel_layout(format, type))
         return invalid_operation;
     auto decoded = decode_image(memory, width, height, format, type, pixels,
-        unpack, GlesClientBitmapProfile::Standard, nullptr, nullptr, !unpack_layout_explicit,
+        unpack, GlesClientBitmapProfile::Standard, nullptr, nullptr,
         producer_row_bytes);
     if (!decoded)
         return invalid_value;

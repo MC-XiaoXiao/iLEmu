@@ -301,7 +301,7 @@ namespace {
     void string(std::vector<std::byte>& bytes, std::size_t offset,
         std::string_view value)
     {
-        std::transform(value.begin(), value.end(), bytes.begin() + offset,
+        std::transform(value.begin(), value.end(), bytes.data() + offset,
             [](char c) { return static_cast<std::byte>(c); });
     }
 

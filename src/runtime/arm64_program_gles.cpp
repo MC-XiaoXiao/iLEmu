@@ -10,6 +10,7 @@
 #include "foundation/output.hpp"
 #include "graphics/gles_rasterizer.hpp"
 #include "graphics/gles_renderer.hpp"
+#include "graphics/gles_vertex_format.hpp"
 #include "kernel/arm64_display_resources.hpp"
 
 #include <algorithm>
@@ -195,19 +196,6 @@ namespace {
                 return ReflectedUniform { variable, base, element, array };
         }
         return std::nullopt;
-    }
-
-    std::uint32_t vertex_component_size(std::uint32_t type)
-    {
-        switch (type) {
-        case byte:
-        case unsigned_byte: return 1;
-        case short_type:
-        case unsigned_short: return 2;
-        case float_type:
-        case fixed: return 4;
-        default: return 0;
-        }
     }
 
     std::optional<std::string> shader_text(AddressSpace64& memory,
@@ -412,10 +400,14 @@ void Arm64HostGles::delete_unused_program(Sharegroup& group, std::uint32_t name,
 
 std::optional<std::uint32_t> Arm64HostGles::bitmap_row_bytes(
     const AddressSpace64& memory, const Arm64State& cpu, std::uint64_t pixels,
-    std::uint32_t level, std::uint32_t width, std::uint32_t height) const
+    std::uint32_t level, std::uint32_t width, std::uint32_t height,
+    std::uint32_t format, std::uint32_t type) const
 {
     using Upload = EaglContextFirstArm64Profile::QuartzCoreBitmap::Upload;
     if (!quartzcore_bitmap_ || pixels == 0 || pixels != cpu.x[28])
+        return std::nullopt;
+    const auto pixel_bytes = gles_client_pixel_bytes(format, type);
+    if (!pixel_bytes)
         return std::nullopt;
     const auto& uploads = quartzcore_bitmap_->uploads;
     const auto call = std::ranges::find(uploads, cpu.x[30], &Upload::return_address);
@@ -450,7 +442,7 @@ std::optional<std::uint32_t> Arm64HostGles::bitmap_row_bytes(
     for (std::uint32_t index = 0; index <= level; ++index) {
         const auto pitch = read_resident<std::uint64_t>(memory,
             bitmap + row_table + index * sizeof(std::uint64_t));
-        const auto row_width = std::uint64_t { std::max(1U, *base_width >> index) } * 4U;
+        const auto row_width = std::uint64_t { std::max(1U, *base_width >> index) } * pixel_bytes;
         if (!pitch || *pitch < row_width || *pitch > gles_abi::maximum_resource_bytes)
             return std::nullopt;
         if (index == level) {
@@ -495,11 +487,13 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
     switch (operation) {
     case Gl::VertexAttribPointer: {
         const auto type = u(3);
-        const auto component_size = vertex_component_size(type);
-        if (!component_size)
+        if (!gles_vertex_width(type, 4))
             return error(invalid_enum);
         if (u(1) >= context.vao().vertices.size() || u(2) < 1 || u(2) > 4 || i(5) < 0)
             return error(invalid_value);
+        if (!gles_vertex_width(type, u(2)))
+            return error(
+                invalid_operation); // 2:10:10:10 requires four components
         auto& vertex = context.vao().vertices[u(1)];
         vertex.buffer = context.array;
         vertex.address = cpu.x[6];
@@ -752,7 +746,8 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
             return error(invalid_value);
         std::vector<std::uint32_t> pixels;
         const auto result = unpack_gles_texture_2d(memory, u(5), u(6), format, u(7),
-            *type, *input, context.unpack, context.unpack_layout_explicit, pixels);
+            *type, *input, context.unpack, pixels,
+            bitmap_row_bytes(memory, cpu, *input, level, u(5), u(6), u(7), *type));
         if (result != no_error)
             return error(result);
         if (level) {
@@ -822,14 +817,10 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
         const auto& texture = context.bindings()[*slot];
         if (!texture)
             return error(invalid_operation);
-        const auto producer_row_bytes =
-            !context.unpack_layout_explicit && *type == unsigned_byte &&
-                (u(7) == bgra_apple || u(7) == rgba)
-            ? bitmap_row_bytes(memory, cpu, *input, level, width, height)
-            : std::nullopt;
         std::vector<std::uint32_t> pixels;
         const auto result = unpack_gles_texture_2d(memory, u(4), u(5), u(3), u(7),
-            *type, *input, context.unpack, context.unpack_layout_explicit, pixels, producer_row_bytes);
+            *type, *input, context.unpack, pixels,
+            bitmap_row_bytes(memory, cpu, *input, level, width, height, u(7), *type));
         if (result != no_error)
             return error(result);
         if (level != 0) {
@@ -1730,6 +1721,8 @@ struct Arm64HostGles::LazySharedBatch : Arm64DisplayResources::ScanoutSource,
             if (auto errors = error.lock())
                 errors->record_gpu_failure(publication_order);
         }
+        if (ok)
+            storage->deferred->published_seed = storage->deferred->seed.load();
         publication_failed.store(!ok, std::memory_order_release);
         published.store(ok, std::memory_order_release);
         return ok;
@@ -1996,6 +1989,8 @@ struct Arm64HostGles::LazySharedStream {
                         if (auto error = active->error.lock())
                             error->record_gpu_failure(active->publication_order);
                     }
+                    if (ok && !active->rollback_image && active->healthy())
+                        active->storage->deferred->published_seed = active->storage->deferred->seed.load();
                     active->cleanup_failed.store(cleanup_failed, std::memory_order_release);
                     active->publication_failed.store(!ok, std::memory_order_release);
                     active->published.store(ok, std::memory_order_release);
@@ -3325,7 +3320,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         attribute.location = location;
         attribute.value = context.constants[location];
         if (vertex.enabled) {
-            const auto stride = vertex.size * vertex_component_size(vertex.type);
+            const auto stride = gles_vertex_width(vertex.type, vertex.size);
             const auto size = std::uint64_t { vertex_count } * stride;
             if ((!vertex.buffer && !vertex.address) || !stride || size > remaining)
                 return set_error(context, invalid_operation);

@@ -14,6 +14,7 @@ namespace {
         SetLinkQualityMetric = 8,
         RestartDormancyCheck = 9,
         ReportThroughput = 11,
+        GetLowPowerPDPThrottleStats = 15,
     };
 
 } // namespace
@@ -29,9 +30,15 @@ MethodResult dispatch_ip_appender_method(std::uint32_t selector,
         if (!scalar_input.empty() || !inband_input.empty() ||
             scalar_output_capacity != 0U || inband_output_capacity < 8U)
             return { iokit_abi::bad_argument, { } };
-        // The response is an ARM32 timeval (seconds, microseconds). Virtual
-        // time does not lose elapsed time to a physical modem suspend cycle.
+        // Both the legacy timeval and the LP64 client's mach_timespec
+        // contain two 32-bit words. No physical modem suspend time elapses.
         return { iokit_abi::success, { }, std::vector<std::byte>(8U) };
+    case Selector::GetLowPowerPDPThrottleStats:
+        if (!scalar_input.empty() || !inband_input.empty() ||
+            scalar_output_capacity != 0U || inband_output_capacity < 12U)
+            return { iokit_abi::bad_argument, { } };
+        // No PDP sessions or throttled packets on the offline interface.
+        return { iokit_abi::success, { }, std::vector<std::byte>(12U) };
     case Selector::SetLinkQualityMetric:
         if (scalar_input.size() != 1U || !inband_input.empty() ||
             scalar_output_capacity != 0U || inband_output_capacity != 0U)

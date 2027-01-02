@@ -96,6 +96,17 @@ constexpr bool surface_is_packed_555(std::uint32_t pixel_format)
            pixel_format == surface_pixel_format_argb1555;
 }
 
+// QuartzCore can wrap a single-channel mask or a luminance/alpha image
+// directly as a texture. Neither is a four-byte render target.
+constexpr std::uint32_t surface_mask_bytes(std::uint32_t pixel_format)
+{
+    if (pixel_format == surface_fourcc('A', '0', '0', '8'))
+        return 1;
+    if (pixel_format == surface_fourcc('L', 'A', '0', '8'))
+        return 2;
+    return 0;
+}
+
 constexpr bool surface_is_32bit(std::uint32_t pixel_format)
 {
     return pixel_format == surface_pixel_format_bgra ||

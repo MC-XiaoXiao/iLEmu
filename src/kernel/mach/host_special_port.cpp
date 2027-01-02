@@ -71,9 +71,8 @@ std::optional<std::uint32_t> host_mig::set_special_port_locked(
         right_for_disposition(disposition) != ipc::Right::Send)
         return reply(darwin::mig::type_error);
 
-    // Darwin 13 reserves slots 0-7 for the kernel and accepts slots 8-21.
     const auto which = read_little_word(bytes, which_offset);
-    if (which < 8U || which > 21U)
+    if (which < 8U || which > maximum_special_port(state.darwin_version))
         return reply(darwin::mach::invalid_argument);
 
     auto object = read_little_word(bytes, port_offset);

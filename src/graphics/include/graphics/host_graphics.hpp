@@ -374,6 +374,8 @@ struct HostNativeImage {
     std::uint64_t generation { };
 };
 
+class HostMetalDevice;
+
 class HostGraphicsDevice {
 public:
     enum class PresentResult : std::uint8_t {
@@ -383,6 +385,7 @@ public:
     };
 
     virtual ~HostGraphicsDevice() = default;
+    virtual std::shared_ptr<HostMetalDevice> metal_device() { return {}; }
     [[nodiscard]] virtual std::shared_ptr<HostSurface> create_surface(
         HostSurfaceKey key, HostSurfaceDescriptor descriptor,
         std::span<const std::uint32_t> initial_pixels = { }) = 0;

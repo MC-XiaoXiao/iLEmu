@@ -32,9 +32,9 @@ private:
 // donation. See libpthread-137.1.1/218.1.3 kern_support.c and XNU task_policy.c.
 class DarwinPthreadResourceQosOverrides {
 public:
-    void start(std::uint32_t resource, std::optional<std::int32_t> priority);
-    void end(std::uint32_t resource);
-    void set_mutex(std::uint32_t resource, std::optional<std::int32_t> priority);
+    void start(std::uint64_t resource, std::optional<std::int32_t> priority);
+    void end(std::uint64_t resource);
+    void set_mutex(std::uint64_t resource, std::optional<std::int32_t> priority);
     void boost_dispatch(std::optional<std::int32_t> priority) noexcept;
     void boost_workqueue(std::optional<std::int32_t> priority) noexcept
     {
@@ -62,8 +62,8 @@ private:
         std::uint64_t count { };
         std::optional<std::int32_t> priority;
     };
-    std::map<std::uint32_t, Donation> resources_;
-    std::map<std::uint32_t, std::int32_t> mutexes_;
+    std::map<std::uint64_t, Donation> resources_;
+    std::map<std::uint64_t, std::int32_t> mutexes_;
     std::optional<std::int32_t> dispatch_priority_;
     std::uint64_t dispatch_count_ { };
     std::optional<std::int32_t> workqueue_priority_;

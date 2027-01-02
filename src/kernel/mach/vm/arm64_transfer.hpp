@@ -12,10 +12,11 @@ namespace ilemu::vm_mig::arm64_transfer {
 
 inline constexpr std::uint32_t read = 4804;
 inline constexpr std::uint32_t copy = 4807;
+inline constexpr std::uint32_t read_overwrite = 4808;
 
 inline bool handles(std::uint32_t identifier)
 {
-    return identifier == read || identifier == copy;
+    return identifier == read || identifier == copy || identifier == read_overwrite;
 }
 
 // The caller has copied in the destination right and holds mach_mutex.
@@ -87,10 +88,19 @@ inline std::optional<std::uint32_t> dispatch_locked(KernelSharedState& state,
         return reply(2U); // KERN_PROTECTION_FAILURE
 
     const auto target = reading ? 0U : wide_argument(bytes, 48U);
+    auto* destination = memory;
+    if (identifier == read_overwrite) {
+        // mach_vm_copy operates within one map. mach_vm_read_overwrite
+        // instead writes into the sender's already allocated buffer.
+        const auto sender = state.arm64_task_address_spaces.find(request.sender_pid);
+        if (sender == state.arm64_task_address_spaces.end() || !sender->second)
+            return reply(mach::invalid_argument);
+        destination = sender->second;
+    }
     if (!reading) {
-        if (!memory->accessible(target, size, MemoryPermission::None))
+        if (!destination->accessible(target, size, MemoryPermission::None))
             return reply(mach::invalid_address);
-        if (!memory->accessible(target, size, MemoryPermission::Write))
+        if (!destination->accessible(target, size, MemoryPermission::Write))
             return reply(2U);
     }
 
@@ -101,8 +111,14 @@ inline std::optional<std::uint32_t> dispatch_locked(KernelSharedState& state,
             return reply(mach::invalid_address);
         if (!reading) {
             // A snapshot preserves the source even when both ranges overlap.
-            return reply(memory->write(target, snapshot) ? mach::success
-                                                         : mach::invalid_address);
+            if (!destination->write(target, snapshot))
+                return reply(mach::invalid_address);
+            if (identifier == read_overwrite) {
+                const std::array payload { 0U, 1U, mach::success,
+                    static_cast<std::uint32_t>(length), static_cast<std::uint32_t>(length >> 32U) };
+                return mach_ipc::enqueue_kernel_reply_locked(state, request, identifier, payload);
+            }
+            return reply(mach::success);
         }
     } catch (const std::bad_alloc&) {
         return reply(mach::resource_shortage);

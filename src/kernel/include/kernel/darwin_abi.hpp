@@ -103,6 +103,7 @@ namespace fcntl_command {
     inline constexpr std::uint32_t get_record_lock = 7;
     inline constexpr std::uint32_t set_record_lock = 8;
     inline constexpr std::uint32_t set_record_lock_wait = 9;
+    inline constexpr std::uint32_t set_record_lock_timeout = 10;
     inline constexpr std::uint32_t preallocate = 42;
     inline constexpr std::uint32_t set_ofd_lock = 90;
     inline constexpr std::uint32_t set_ofd_lock_wait = 91;
@@ -111,6 +112,7 @@ namespace fcntl_command {
     // Darwin file-cache hints. They affect kernel read strategy, not descriptor
     // data or persistence, so the compatibility VFS may accept them as
     // advisory.
+    inline constexpr std::uint32_t read_advise = 44;
     inline constexpr std::uint32_t set_read_ahead = 45;
     inline constexpr std::uint32_t set_no_cache = 48;
     inline constexpr std::uint32_t get_path = 50;

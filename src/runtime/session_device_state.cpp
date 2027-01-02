@@ -2,8 +2,10 @@
 
 #include "session_device_state.hpp"
 
+#include "crypto/key_store.hpp"
 #include "foundation/output.hpp"
 
+#include <stdexcept>
 #include <string>
 
 namespace ilemu::runtime_detail {
@@ -23,6 +25,18 @@ namespace {
     }
 
 } // namespace
+
+std::shared_ptr<KeyStore> open_session_key_store(const std::filesystem::path& rootfs)
+{
+    const auto canonical_rootfs = std::filesystem::canonical(rootfs);
+    const auto device_state = canonical_rootfs.parent_path() /
+                              ".ilemu-device-state" /
+                              canonical_rootfs.filename() / "key-store-v1.key";
+    auto key_store = KeyStore::open(device_state);
+    if (!key_store)
+        throw std::runtime_error("cannot open persistent device key store");
+    return key_store;
+}
 
 SessionDeviceState configure_session_device_state(
     const std::filesystem::path& rootfs, LockdownActivation activation,

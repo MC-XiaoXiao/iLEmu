@@ -42,7 +42,7 @@ struct Arm64DarwinKernel::DescriptorTransfer {
     {
         Shared transfer;
         if (const auto file = kernel.files_.find(fd); file != kernel.files_.end()) {
-            if (file->second.description->posix_semaphore ||
+            if (file->second.confined || file->second.description->posix_semaphore ||
                 file->second.description->fsevent_watch())
                 return std::nullopt;
             transfer.kind = Shared::Kind::File;

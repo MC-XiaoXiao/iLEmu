@@ -15,6 +15,7 @@
 #include "foundation/address_space64.hpp"
 #include "foundation/darwin_address_layout.hpp"
 #include "foundation/macho.hpp"
+#include "foundation/platform_code.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
 #include "runtime/boot_options.hpp"
 
@@ -297,17 +298,19 @@ Arm64ProcessStart load_arm64_process(AddressSpace64& memory,
     const PlatformTrustCache* trust)
 {
     const RootfsPathResolver resolver { rootfs };
-    const auto main_image = MachOImage::cached_arm64(
-        resolver.resolve(request.path, request.working_directory));
+    const auto main_path = resolver.resolve(request.path, request.working_directory);
+    const auto main_image = MachOImage::cached_arm64(main_path);
     const auto& executable = *main_image;
     if (executable.file_type() != mh_execute || !executable.entry_point())
         throw std::runtime_error { "ARM64 executable has no entry point" };
 
+    std::filesystem::path dyld_path;
     std::shared_ptr<const MachOImage64> dyld;
     if (const auto& linker = executable.dynamic_linker(); linker) {
         if (linker->empty() || linker->front() != '/')
             throw std::runtime_error { "invalid ARM64 dynamic linker path" };
-        dyld = MachOImage::cached_arm64(resolver.resolve(*linker));
+        dyld_path = resolver.resolve(*linker);
+        dyld = MachOImage::cached_arm64(dyld_path);
         if (dyld->file_type() != mh_dylinker || !dyld->entry_point())
             throw std::runtime_error {
                 "ARM64 dynamic linker has no entry point"
@@ -328,14 +331,17 @@ Arm64ProcessStart load_arm64_process(AddressSpace64& memory,
         throw std::runtime_error { "invalid ARM64 initial stack size" };
     const Range stack { stack_top - stack_size, stack_top };
 
-    const auto verified_size = [trust](const std::optional<CodeSignature>& signed_code) {
-        return trust && signed_code && trust->contains(signed_code->hash)
-            ? signed_code->covered_bytes : 0;
+    const auto platform_signature = [&](const MachOImage64& image,
+                                         const std::filesystem::path& path) {
+        auto signature = trust ? image.code_signature() : std::nullopt;
+        if (signature && !trusted_platform_code(*trust, *signature, rootfs, path))
+            signature.reset();
+        return signature;
     };
-    auto signed_code = executable.code_signature();
+    auto signed_code = platform_signature(executable, main_path);
     ProcessMappings mappings { memory };
     const auto main_header = map_image(memory, mappings, executable, 0, true,
-        verified_size(signed_code));
+        signed_code ? signed_code->covered_bytes : 0);
     mappings.map(stack, stack_permissions, stack_permissions, "initial stack");
 
     auto entry = *executable.entry_point();
@@ -343,8 +349,9 @@ Arm64ProcessStart load_arm64_process(AddressSpace64& memory,
     if (dyld) {
         const auto slide = find_dyld_slide(
             memory, image_range(*dyld), image_range(executable).end);
+        const auto signature = platform_signature(*dyld, dyld_path);
         static_cast<void>(map_image(memory, mappings, *dyld, slide, false,
-            verified_size(trust ? dyld->code_signature() : std::nullopt)));
+            signature ? signature->covered_bytes : 0));
         entry = checked_add(*dyld->entry_point(), slide);
         for (const auto& segment : dyld->segments()) {
             const auto info = std::ranges::find(segment.sections, "__all_image_info",

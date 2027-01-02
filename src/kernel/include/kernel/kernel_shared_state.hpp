@@ -869,6 +869,7 @@ struct KernelSharedState {
         std::optional<std::string> peer_guest_path { };
     };
     struct UnixListener {
+        std::weak_ptr<Arm64SocketDescription> datagram_receiver;
         std::uint32_t owner_pid { };
         std::uint32_t owner_fd { };
         std::deque<PendingUnixConnection> pending_endpoints;
@@ -997,6 +998,8 @@ struct KernelSharedState {
                 audit_session_id, audit_identity_version };
         }
         darwin::memorystatus::ProcessState memory_status { };
+        std::int32_t memory_limit_mb { -1 };
+        std::uint64_t resource_coalition { };
         std::uint32_t dirty_tracking_flags { };
         bool dirty_self { };
         bool dirty_shutdown { };
@@ -1088,6 +1091,8 @@ struct KernelSharedState {
         PowerRoot,
         Baseband,
         NetworkStack,
+        AesAccelerator,
+        IpAppender,
     };
     struct IOKitService {
         std::string class_name;
@@ -1191,9 +1196,18 @@ struct KernelSharedState {
         bool started { };
     };
     struct Arm64HidConnection {
+        // The subscriber can forward input to another IODataQueue. A port
+        // object and receive sequence identify its wake without holding a
+        // right.
+        struct ForwardedWake {
+            std::uint32_t port;
+            std::uint32_t sequence;
+            bool observed { };
+        };
         std::uint64_t queue { };
         std::uint32_t notification_port { };
         bool started { };
+        std::optional<ForwardedWake> forwarded_wake;
     };
     struct IOKitInterestNotification {
         std::uint32_t owner_pid { };
@@ -1512,6 +1526,7 @@ struct KernelSharedState {
     }
 
     std::uint32_t desired_vnodes { 65'536 };
+    std::atomic<std::uint32_t> memorystatus_early_boot_level { };
     std::atomic<std::int32_t> security_level { };
     std::string hostname { "localhost" };
     std::array<std::uint32_t, 2> task_for_pid_groups { };
@@ -2373,6 +2388,8 @@ struct KernelSharedState {
     };
     std::map<std::uint32_t, IOKitConnection> iokit_connections;
     std::map<std::uint32_t, Arm64HidConnection> arm64_hid_connections;
+    // Digitizer origin qualifiers keyed by host contact ID, under mach_mutex.
+    std::map<std::uint32_t, std::uint32_t> arm64_touch_origins;
     std::shared_ptr<Arm64DisplayResources> arm64_display;
     DisplayConsole display_console;
     std::map<std::uint32_t, IOKitInterestNotification>
@@ -2441,6 +2458,7 @@ struct KernelSharedState {
     std::map<std::uint64_t, std::uint64_t> camera_sensor_variables;
     std::uint32_t mobile_file_integrity_service { };
     std::uint32_t apple_key_store_service { };
+    std::uint32_t aes_accelerator_service { };
     std::uint32_t effaceable_storage_service { };
     std::uint32_t keybag_device_tree_defaults_service { };
     std::uint32_t keybag_device_tree_options_service { };
@@ -2531,6 +2549,8 @@ struct KernelSharedState {
             kevent_notifications->note_process_change();
     }
     std::shared_ptr<KeventNotifications> kevent_notifications;
+    // Indexed by open access mode and protected by filesystem_mutex.
+    std::array<std::weak_ptr<const int>, 3> null_device_descriptors;
     std::shared_ptr<bsd::AdvisoryFileLockRegistry> advisory_file_locks {
         std::make_shared<bsd::AdvisoryFileLockRegistry>()
     };

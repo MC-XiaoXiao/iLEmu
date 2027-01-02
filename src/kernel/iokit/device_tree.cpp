@@ -157,7 +157,7 @@ namespace {
     };
 
     void publish_chosen_properties(
-        const KernelSharedState& state, DeviceTreeNode& node)
+        const KernelSharedState& state, DeviceTreeNode& node, bool synthetic)
     {
         // Keep loader state private. Only fill slots reserved by this board,
         // using the running virtual hardware even on a restored volume.
@@ -166,6 +166,12 @@ namespace {
         if (node.path == "IODeviceTree:/chosen") {
             const auto publish = [&](const char* key,
                                      std::span<const std::byte> value) {
+                if (synthetic) {
+                    visible.emplace(key, KernelSharedState::IOKitRegistryProperty {
+                        KernelSharedState::IOKitRegistryProperty::Kind::Data,
+                        { value.begin(), value.end() } });
+                    return;
+                }
                 auto slot = node.properties.extract(key);
                 if (slot.empty() || slot.mapped().value.size() != value.size())
                     return;
@@ -230,20 +236,45 @@ void publish_firmware_device_tree_locked(
     const auto path = rootfs.parent_path() / "firmware" / "DeviceTree.bin";
     std::error_code error;
     const auto size = std::filesystem::file_size(path, error);
-    if (error || size > maximum_tree_size)
-        return;
-    std::ifstream stream { path, std::ios::binary };
-    std::vector<std::byte> bytes(static_cast<std::size_t>(size));
-    if (!stream.read(reinterpret_cast<char*>(bytes.data()),
-            static_cast<std::streamsize>(bytes.size())))
-        return;
-    auto nodes = FlattenedDeviceTree(bytes).parse(state.device_product_type);
+    const bool synthetic = error == std::errc::no_such_file_or_directory;
+    std::vector<DeviceTreeNode> nodes;
+    if (synthetic) {
+        // Rootfs-only extractions lack a flattened tree. MobileGestalt
+        // still needs the bootloader's display scale on /chosen.
+        nodes.push_back({ "IODeviceTree:/", {}, 0 });
+        nodes.push_back({ "IODeviceTree:/chosen", {}, 0 });
+        nodes.push_back({ "IODeviceTree:/arm-io", {}, 0 });
+        // Legacy phone and tablet panels use 163 and 132 points per
+        // inch respectively. IOMobileFramebuffer reports physical pixels.
+        const auto points_per_inch = state.device_product_type.starts_with("iPad") ? 132U : 163U;
+        const auto scale = display_scale_factor(state.display_geometry, state.user_interface_geometry);
+        std::vector<std::byte> pitch(4);
+        mach_support::write_little_word(pitch, 0, points_per_inch * scale);
+        nodes.push_back({ "IODeviceTree:/arm-io/disp0",
+            { { "dot-pitch", { KernelSharedState::IOKitRegistryProperty::Kind::Data,
+                                  std::move(pitch) } } }, 2 });
+        // MobileGestalt expects the product node even when the bootloader
+        // has no enclosure color override. Leave the color cells unset.
+        using Kind = KernelSharedState::IOKitRegistryProperty::Kind;
+        nodes.push_back({ "IODeviceTree:/product",
+            { { "device-colors", { Kind::Data, std::vector<std::byte>(16) } },
+              { "device-color-policy", { Kind::Data, std::vector<std::byte>(4) } } }, 0 });
+    } else {
+        if (error || size > maximum_tree_size)
+            return;
+        std::ifstream stream { path, std::ios::binary };
+        std::vector<std::byte> bytes(static_cast<std::size_t>(size));
+        if (!stream.read(reinterpret_cast<char*>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size())))
+            return;
+        nodes = FlattenedDeviceTree(bytes).parse(state.device_product_type);
+    }
     std::vector<std::uint32_t> objects;
     objects.reserve(nodes.size());
     for (auto& node : nodes) {
         if (node.path == "IODeviceTree:/chosen" ||
             node.path.starts_with("IODeviceTree:/chosen/"))
-            publish_chosen_properties(state, node);
+            publish_chosen_properties(state, node, synthetic);
         const auto parent = objects.empty() ? state.iokit_registry_root_object
                                             : objects[node.parent];
         const auto object = state.allocate_mach_object();

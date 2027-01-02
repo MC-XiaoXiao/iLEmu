@@ -330,9 +330,11 @@ public:
     // string owned by a different cache image.
     [[nodiscard]] std::optional<std::string> read_vm_c_string(
         std::uint64_t address) const;
-    // Read one 32-bit word at an unslid cache VM address, decoding slide-info
+    // Read one word at an unslid cache VM address, decoding slide-info
     // v2 rebase chains when the backing mapping encodes pointers in place.
     [[nodiscard]] std::optional<std::uint32_t> read_vm_u32(
+        std::uint64_t address) const;
+    [[nodiscard]] std::optional<std::uint64_t> read_vm_u64(
         std::uint64_t address) const;
     [[nodiscard]] DyldCacheImageRange images() const noexcept;
     [[nodiscard]] bool files_are_current() const;

@@ -9,6 +9,7 @@
 
 #include <limits>
 #include <new>
+#include <type_traits>
 
 namespace ilemu::task_mig {
 // Callers hold mach_mutex, serializing registration with process teardown.
@@ -20,7 +21,8 @@ public:
             xnu::mig::task::Routine::task_set_info);
     }
 
-    static std::optional<std::uint32_t> dispatch_locked(AddressSpace& memory,
+    template<class Memory>
+    static std::optional<std::uint32_t> dispatch_locked(Memory& memory,
         KernelSharedState& state, std::uint32_t caller, std::uint32_t object,
         KernelSharedState::MachMessage& request)
     {
@@ -110,22 +112,25 @@ private:
             static_cast<std::uint32_t>(value >> 32U));
     }
 
-    static std::uint32_t register_locked(AddressSpace& memory,
+    template<class Memory>
+    static std::uint32_t register_locked(Memory& memory,
         KernelSharedState& state, std::uint32_t pid, std::uint64_t address,
         std::uint64_t size, std::uint64_t mailbox)
     {
         using namespace darwin::task_trace;
-        constexpr auto mask = AddressSpace::page_size - 1U;
+        using Address = std::conditional_t<std::is_same_v<Memory, AddressSpace>,
+            std::uint32_t, std::uint64_t>;
+        constexpr auto mask = static_cast<Address>(Memory::page_size - 1U);
         if (state.task_trace_memory.contains(pid) || address == 0 ||
             size == 0 || (size & mask) || size > maximum_buffer_size ||
             mailbox == 0 || mailbox >= size ||
             mailbox > maximum_mailbox_size || (mailbox & 4095U))
             return darwin::mach::invalid_argument;
-        if (address > std::numeric_limits<std::uint32_t>::max())
+        if (address > std::numeric_limits<Address>::max())
             return darwin::mach::invalid_address;
         // Without MAP_MEM_USE_DATA_ADDR, vm_user.c truncates the address
         // and rounds the size independently.
-        const auto source = static_cast<std::uint32_t>(address) & ~mask;
+        const auto source = static_cast<Address>(address) & ~mask;
         const auto length = static_cast<std::uint32_t>(size);
         if (!memory.accessible(source, length, MemoryPermission::None))
             return darwin::mach::invalid_address;

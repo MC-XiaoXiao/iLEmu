@@ -78,7 +78,11 @@ namespace {
 
 } // namespace
 
-Arm64SignalState::Arm64SignalState() { masks_.initialize(0, 0); }
+Arm64SignalState::Arm64SignalState(DarwinVersion version)
+    : masks_ { version }
+{
+    masks_.initialize(0, 0);
+}
 
 std::uint32_t Arm64SignalState::sigaction(AddressSpace64& memory,
     std::uint64_t raw_signum, std::uint64_t input, std::uint64_t output)
@@ -332,11 +336,22 @@ void Arm64SignalState::inherit_for_fork(
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::signal_processes(
-    const Arguments& args)
+    const Arguments& args, bool terminate_with_payload)
 {
     const auto pid =
         std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(args[0]));
-    const auto signum = static_cast<std::uint32_t>(args[1]);
+    // XNU attaches exit-reason metadata to a normal SIGKILL. The target
+    // must be a single, live process other than the caller.
+    if (terminate_with_payload) {
+        constexpr std::uint32_t aggregated_reason_namespace = 14;
+        const auto reason = static_cast<std::uint32_t>(args[1]);
+        if (pid <= 0 || static_cast<std::uint32_t>(pid) == process_->pid ||
+            reason == 0 || reason > aggregated_reason_namespace)
+            return ReturnValue::failure(error::invalid_argument);
+    }
+    const auto signum = terminate_with_payload
+                            ? signal::kill
+                            : static_cast<std::uint32_t>(args[1]);
     if (signum >= signal::count)
         return ReturnValue::failure(error::invalid_argument);
     Arm64ProcessSignal request { signum, { }, std::nullopt };
@@ -351,7 +366,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::signal_processes(
     if (pid > 0) {
         const auto target_pid = static_cast<std::uint32_t>(pid);
         const auto target = processes.find(target_pid);
-        if (target == processes.end())
+        if (target == processes.end() ||
+            (terminate_with_payload && target->second.exited))
             return ReturnValue::failure(error::no_such_process);
         if (target->second.exited)
             return { };

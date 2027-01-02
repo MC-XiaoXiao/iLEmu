@@ -4,6 +4,7 @@
 
 #include "graphics/frame_work_counters.hpp"
 #include "vulkan_gles_renderer.hpp"
+#include "vulkan_device_context.hpp"
 #include "vulkan_fetch_batch.hpp"
 #include "panel_presenter.hpp"
 #include "graphics/gles_program_renderer.hpp"
@@ -473,7 +474,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
     }
 
-    class VulkanGlesRenderer final : public GlesRenderer, public PanelPresenter
+    class VulkanGlesRenderer final : public GlesRenderer, public PanelPresenter,
+                                     public VulkanSurfaceAccess
 #if defined(__linux__) && !defined(__ANDROID__)
         , public VulkanFdProgramOwner
 #endif
@@ -483,6 +485,24 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             const VulkanPresenterConfiguration* presenter,
             GlesDeviceSelection selection);
         ~VulkanGlesRenderer() override;
+        std::shared_ptr<HostMetalDevice> metal_device() override
+        {
+            std::lock_guard lock { context_->surface_mutex };
+            if (auto cached = metal_.lock())
+                return cached;
+            context_->surfaces = this;
+            auto backend = make_vulkan_metal_backend(
+                context_, weak_from_this().lock());
+            metal_ = backend;
+            return backend;
+        }
+        void with_images(VulkanSurfaceBatch&, const std::function<void()>&) override;
+        void present_image(const std::shared_ptr<HostSurface>& surface) override
+        {
+            if (native_presentation_available() &&
+                present(surface) == PresentResult::Failed)
+                throw std::runtime_error("Metal surface presentation failed");
+        }
 #if defined(__ANDROID__)
         GlesProgramTarget::Api program_target_api() const override
         {
@@ -1113,7 +1133,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         void destroy() noexcept;
 
         VulkanPresentTiming presentation_timing_;
-        VkInstance instance_ { };
+        std::shared_ptr<VulkanDeviceContext> context_ = std::make_shared<VulkanDeviceContext>();
+        std::weak_ptr<HostMetalDevice> metal_;
+        VkInstance& instance_ { context_->instance };
         bool native_program_target_ { };
 #if defined(__ANDROID__)
         ProgramTargetPool<VulkanProgramTargetAllocation> program_pool_;
@@ -1146,7 +1168,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::vector<VkImage> presentation_images_;
         std::vector<VkImageLayout> presentation_layouts_;
         std::vector<VkSemaphore> presentation_render_finished_;
-        VkPhysicalDevice physical_device_ { };
+        VkPhysicalDevice& physical_device_ { context_->physical };
         bool hardware_accelerated_ { };
         float maximum_sampler_anisotropy_ { 1.0F };
         VkFormat stencil_format_ { VK_FORMAT_UNDEFINED };
@@ -1156,11 +1178,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::vector<std::pair<std::weak_ptr<VulkanImageAllocation>, VkDeviceSize>>
             depth_stencil_allocations_;
         VkFormat depth_format_ { VK_FORMAT_UNDEFINED };
-        VkDevice device_ { };
-        VmaAllocator image_allocator_ { };
+        VkDevice& device_ { context_->device };
+        VmaAllocator& image_allocator_ { context_->allocator };
         VmaPool color_image_pool_ { };
-        VkQueue queue_ { };
-        std::uint32_t queue_family_ { };
+        VkQueue& queue_ { context_->queue };
+        std::uint32_t& queue_family_ { context_->family };
         VkPhysicalDeviceMemoryProperties memory_properties_ { };
         VkCommandPool command_pool_ { };
         VkRenderPass render_pass_ { };
@@ -1273,7 +1295,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         // Lock order: presentation lifetime, recording state, queue.
         // Never reacquire recording state while still holding the queue.
         std::mutex present_mutex_;
-        std::mutex queue_mutex_;
+        std::mutex& queue_mutex_ { context_->queue_mutex };
         // draw_batch holds mutex_ until upload has copied the vertices.
         std::vector<GpuVertex> vertex_scratch_;
         mutable std::mutex mutex_;
@@ -1716,13 +1738,17 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                             continue;
                         }
                     }
+                    if (physical_device_ && !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT))
+                        continue;
+                    context_->flags = families[family].queueFlags;
                     physical_device_ = candidate;
                     hardware_accelerated_ = !cpu_device;
                     queue_family_ = family;
                     renderer_name_ = "iLEmu GLES 1.1 Vulkan (" +
                                      std::string { properties.deviceName } +
                                      ")";
-                    break;
+                    if (context_->flags & VK_QUEUE_COMPUTE_BIT)
+                        break;
                 }
                 // A compatible higher-priority device is sufficient. Avoid
                 // initializing window-system support in unused ICDs.
@@ -1846,7 +1872,18 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             }
             VkPhysicalDeviceFeatures supported_features { };
             vkGetPhysicalDeviceFeatures(physical_device_, &supported_features);
-            VkPhysicalDeviceFeatures enabled_features { };
+            auto& enabled_features = context_->features;
+            enabled_features.vertexPipelineStoresAndAtomics =
+                supported_features.vertexPipelineStoresAndAtomics;
+            enabled_features.fragmentStoresAndAtomics =
+                supported_features.fragmentStoresAndAtomics;
+            enabled_features.robustBufferAccess =
+                supported_features.robustBufferAccess;
+            enabled_features.depthBiasClamp = supported_features.depthBiasClamp;
+            enabled_features.shaderClipDistance =
+                supported_features.shaderClipDistance;
+            enabled_features.fillModeNonSolid =
+                supported_features.fillModeNonSolid;
             enabled_features.samplerAnisotropy =
                 supported_features.samplerAnisotropy;
             if (enabled_features.samplerAnisotropy) {
@@ -2545,6 +2582,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 
     void VulkanGlesRenderer::destroy() noexcept
     {
+        std::lock_guard lifetime { context_->surface_mutex };
+        context_->surfaces = nullptr;
         if (device_ != VK_NULL_HANDLE) {
             wait_device_idle();
             readbacks_.clear();
@@ -2582,10 +2621,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             if (color_image_pool_ != nullptr) {
                 vmaDestroyPool(image_allocator_, color_image_pool_);
                 color_image_pool_ = nullptr;
-            }
-            if (image_allocator_ != nullptr) {
-                vmaDestroyAllocator(image_allocator_);
-                image_allocator_ = nullptr;
             }
             for (auto& slot : command_slots_) {
                 slot.staging = { };
@@ -2675,17 +2710,12 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             program_pool_ = {};
             sample_pool_ = {};
 #endif
-            vkDestroyDevice(device_, nullptr);
         }
-        if (instance_ != VK_NULL_HANDLE) {
-            if (presentation_surface_ != VK_NULL_HANDLE) {
-                vkDestroySurfaceKHR(instance_, presentation_surface_, nullptr);
-                presentation_surface_ = VK_NULL_HANDLE;
-            }
-            vkDestroyInstance(instance_, nullptr);
+        if (instance_ && presentation_surface_) {
+            vkDestroySurfaceKHR(instance_, presentation_surface_, nullptr);
+            presentation_surface_ = VK_NULL_HANDLE;
         }
-        device_ = VK_NULL_HANDLE;
-        instance_ = VK_NULL_HANDLE;
+        // Metal resources may still retain the device and allocator.
     }
 
     std::uint32_t VulkanGlesRenderer::find_memory_type(std::uint32_t candidates,
@@ -2799,6 +2829,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
         image_info.imageType = VK_IMAGE_TYPE_2D;
         image_info.format = format;
+        // Shared BGRA targets may also be viewed as sRGB by Metal.
+        if (format == color_format && (usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
+            image_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         image_info.extent = { width, height, 1 };
         image_info.mipLevels = mip_levels;
         image_info.arrayLayers = 1;
@@ -6665,6 +6698,51 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             static_cast<void>(wait_device_idle());
             discard_commands();
             return false;
+        }
+    }
+
+    void VulkanGlesRenderer::with_images(VulkanSurfaceBatch& images,
+        const std::function<void()>& execute)
+    {
+        std::map<HostSurfaceKey, SurfacePreparation> preparations;
+        for (auto& [key, item] : images) {
+            auto reader = item.written ? item.surface->reader() : nullptr;
+            if (!item.surface->work_succeeded(gles_executing_work_sequence()) ||
+                (reader && !reader->ready()))
+                throw std::runtime_error("Metal surface has pending or failed GLES work");
+            preparations.emplace(key, capture_surface_preparation(*item.surface,
+                PerfCpuMapReason::Internal));
+        }
+        std::lock_guard lock { mutex_ };
+        // Retire earlier GLES recording independently. Failure while preparing
+        // a Metal attachment must never discard unrelated frontend commands.
+        submit_commands(false, PerfSubmitReason::GlesSync);
+        try {
+            for (auto& [key, item] : images) {
+                auto& p = preparations.at(key);
+                auto& target = prepare_host_surface(*item.surface, p.cpu_frame,
+                    p.cpu_generation, p.gpu_generation, std::move(p.cpu_damage));
+                if (!target.valid)
+                    throw std::runtime_error("Metal surface unavailable");
+                item.image = target.image.image;
+                item.view = target.image.view;
+                item.layout = target.layout;
+            }
+            submit_commands(false, PerfSubmitReason::GlesSync);
+        } catch (...) {
+            discard_commands();
+            throw;
+        }
+        execute();
+        for (auto& [key, item] : images) {
+            auto& target = targets_.at(key);
+            target.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            if (item.written) {
+                const HostRectangle damage { 0, 0, target.image.width,
+                    target.image.height };
+                record_damage(target, damage);
+                (void)item.surface->mark_gpu_write(damage);
+            }
         }
     }
 

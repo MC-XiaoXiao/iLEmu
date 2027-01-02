@@ -87,7 +87,7 @@ std::uint32_t ensure_service_locked(
                             ? Client::Baseband
                         : profile == ServiceKind::SerialMultiplexer
                             ? Client::SerialMultiplexer
-                            : Client::Generic;
+                            : Client::IpAppender;
     state.iokit_services.emplace(object,
         KernelSharedState::IOKitService {
             std::string { class_name },
@@ -210,12 +210,21 @@ MethodResult dispatch_arm64_connect_method_locked(KernelSharedState& state,
     const auto connection = state.iokit_connections.find(connection_object);
     if (connection == state.iokit_connections.end() ||
         connection->second.owner_pid != process.pid ||
-        connection->second.service_port != state.baseband_service ||
         connection->second.type != arm64_connection_type) {
         return { iokit_abi::bad_argument, { } };
     }
     if (!state.baseband_device_state.available())
         return { iokit_abi::no_device, { } };
+    if (connection->second.service_port != state.baseband_service) {
+        const auto service =
+            state.iokit_services.find(connection->second.service_port);
+        if (service == state.iokit_services.end() ||
+            service->second.user_client_kind !=
+                KernelSharedState::IOKitUserClientKind::IpAppender)
+            return { iokit_abi::bad_argument, { } };
+        return dispatch_ip_appender_method(selector, scalar_input, inband_input,
+            scalar_output_capacity, inband_output_capacity);
+    }
     if (inband_output_capacity != 0)
         return { iokit_abi::bad_argument, { } };
 

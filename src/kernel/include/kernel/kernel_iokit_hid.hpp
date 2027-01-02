@@ -66,9 +66,11 @@ namespace kernel_iokit::hid {
         KernelSharedState& state, std::uint64_t queue, std::uint32_t size,
         std::uint32_t notification_port, std::span<const std::byte> data);
     using Arm64Input = std::variant<TouchInput, SystemButtonInput>;
-    [[nodiscard]] bool enqueue_arm64_input(AddressSpace64& memory,
-        KernelSharedState& state, std::uint32_t pid, const Arm64Input& input,
-        std::uint64_t timestamp);
+    // Sample under KernelSharedState::mach_mutex when reporting motion.
+    [[nodiscard]] bool arm64_touch_backlogged_locked(
+        KernelSharedState& state, std::uint32_t contact_id);
+    [[nodiscard]] bool enqueue_arm64_input(KernelSharedState& state,
+        const Arm64Input& input, std::uint64_t timestamp);
     // The caller holds KernelSharedState::mach_mutex. The resolver supplies
     // the live address space of each subscribed task.
     void deliver_arm64_ambient_light_locked(KernelSharedState& state,

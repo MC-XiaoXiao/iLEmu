@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include "kernel/kernel_control.hpp"
 #include "kernel/kernel_network.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
@@ -55,6 +56,7 @@ struct Arm64SocketDescription {
     std::optional<std::string> local_guest_path;
     std::optional<std::string> peer_guest_path;
     std::optional<SystemEvents> system_events;
+    std::unique_ptr<bsd::kernel_control::Endpoint> control;
 };
 
 } // namespace ilemu

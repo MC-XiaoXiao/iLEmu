@@ -886,13 +886,20 @@ namespace {
                count * element_size <= bytes.size() - offset;
     }
 
-    [[nodiscard]] std::uint32_t slide_v2_word(std::span<const std::byte> data,
+    template <typename Word>
+    [[nodiscard]] Word slide_v2_word(std::span<const std::byte> data,
         std::size_t offset, std::span<const std::byte> info)
     {
         constexpr std::uint16_t no_rebase = 0x4000U;
         constexpr std::uint16_t extra_chain = 0x8000U;
         constexpr std::uint16_t chain_value = 0x3fffU;
-        const auto raw = read_span_u32(data, offset);
+        const auto read_word = [&](std::size_t position) -> Word {
+            if constexpr (sizeof(Word) == 8)
+                return read_artifact_u64(data, position).value_or(0);
+            else
+                return read_span_u32(data, position);
+        };
+        const auto raw = read_word(offset);
         if (info.size() < 40U)
             return raw;
         const auto page_size = read_span_u32(info, 4U);
@@ -904,7 +911,9 @@ namespace {
         const auto add = *read_artifact_u64(info, 32U);
         if (page_size < 4096U || !std::has_single_bit(page_size) ||
             offset / page_size >= start_count || !mask || (mask & 3U) ||
-            mask > UINT32_MAX || add > UINT32_MAX ||
+            mask > std::numeric_limits<Word>::max() ||
+            add > std::numeric_limits<Word>::max() ||
+            offset % page_size > page_size - sizeof(Word) ||
             !artifact_table_fits(info, starts, start_count, 2U) ||
             !artifact_table_fits(info, extras, extra_count, 2U))
             return raw;
@@ -925,15 +934,16 @@ namespace {
         const auto shift = std::countr_zero(mask);
         const auto contains = [&](std::uint64_t word) {
             while (word < target) {
-                const auto next = (read_span_u32(data, page + word * 4U) & mask) >> shift;
-                if (!next)
+                const auto next = (read_word(page + word * 4U) & mask) >> shift;
+                if (!next || next > target - word)
                     return false;
                 word += next;
             }
             return word == target;
         };
         const auto pointer = raw & ~mask;
-        const auto decoded = pointer ? static_cast<std::uint32_t>(pointer + add) : 0U;
+        const auto decoded =
+            pointer ? static_cast<Word>(pointer + add) : Word { };
         if (!(start & extra_chain))
             return contains(start) ? decoded : raw;
         for (auto index = start & chain_value; index < extra_count; ++index) {
@@ -2021,25 +2031,43 @@ std::optional<std::string> DyldSharedCache::read_vm_c_string(
     return std::nullopt;
 }
 
-std::optional<std::uint32_t> DyldSharedCache::read_vm_u32(
-    std::uint64_t address) const
+template <typename Word>
+static std::optional<Word> read_cache_word(
+    const DyldSharedCache& cache, std::uint64_t address)
 {
-    for (const auto file : files()) {
+    for (const auto file : cache.files()) {
         for (const auto& mapping : file.mappings) {
             if (address < mapping.address || address - mapping.address >= mapping.size)
                 continue;
             const auto delta = address - mapping.address;
-            const auto view = immutable_file_view_at(mapping.file_index);
-            if (!view || mapping.size - delta < sizeof(std::uint32_t))
+            const auto view = cache.immutable_file_view_at(mapping.file_index);
+            if (!view || mapping.size - delta < sizeof(Word))
                 return std::nullopt;
             const auto data = view->range(mapping.file_offset, mapping.size);
+            if (data.size() != mapping.size)
+                return std::nullopt;
             if (mapping.slide_info_version == 2U && delta % 4U == 0U)
-                return slide_v2_word(data, delta,
+                return slide_v2_word<Word>(data, delta,
                     view->range(mapping.slide_info_offset, mapping.slide_info_size));
-            return read_span_u32(data, delta);
+            if constexpr (sizeof(Word) == 8)
+                return read_artifact_u64(data, delta);
+            else
+                return read_span_u32(data, delta);
         }
     }
     return std::nullopt;
+}
+
+std::optional<std::uint32_t> DyldSharedCache::read_vm_u32(
+    std::uint64_t address) const
+{
+    return read_cache_word<std::uint32_t>(*this, address);
+}
+
+std::optional<std::uint64_t> DyldSharedCache::read_vm_u64(
+    std::uint64_t address) const
+{
+    return read_cache_word<std::uint64_t>(*this, address);
 }
 
 std::shared_ptr<const MachOImage> DyldSharedCache::parse_image(

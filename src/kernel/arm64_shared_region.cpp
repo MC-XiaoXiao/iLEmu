@@ -2,9 +2,11 @@
 
 #include "kernel/arm64_shared_region.hpp"
 
+#include "bsd/vm/shared_region_slide_v2.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/code_signature.hpp"
 #include "foundation/darwin_errno.hpp"
+#include "foundation/file_page_transform.hpp"
 
 #include <array>
 #include <bit>
@@ -28,11 +30,10 @@ void Arm64SharedRegion::inherit_from(const Arm64SharedRegion& parent)
 
 namespace {
 
-constexpr std::uint64_t region_base = 0x1'8000'0000ULL;
-constexpr std::uint64_t region_end = 0x1'a000'0000ULL;
+constexpr auto region_base = AddressSpace64::shared_region_base;
 constexpr std::uint64_t slide_page_size = 4096;
 constexpr std::uint64_t slide_alignment = 16 * 1024;
-constexpr std::uint64_t maximum_slide_info_size = 1024 * 1024;
+constexpr std::uint64_t maximum_slide_info_size = 4 * 1024 * 1024;
 constexpr std::size_t bitmap_size = slide_page_size / sizeof(std::uint32_t) / 8;
 constexpr std::size_t maximum_mapping_count = 8;
 constexpr std::uint32_t permission_bits = 7;
@@ -66,7 +67,7 @@ bool map_aligned(std::uint64_t value)
     return value % AddressSpace64::page_size == 0;
 }
 
-bool valid_mapping(const Mapping& mapping)
+bool valid_mapping(const Mapping& mapping, std::uint64_t region_end)
 {
     const auto maximum = mapping.max_protection & permission_bits;
     const auto initial = mapping.protection & permission_bits;
@@ -104,7 +105,7 @@ std::shared_ptr<const RebasePlan> decode_plan(std::vector<std::byte> metadata,
     const auto entries_end = header.entries_offset + bitmap_size *
         static_cast<std::uint64_t>(header.entries_count);
     if (header.version != 1 || header.entry_size != bitmap_size ||
-        header.toc_count == 0 || header.toc_count > (region_end - region_base) / slide_page_size ||
+        header.toc_count == 0 || header.toc_count > (AddressSpace64::user_address_end - region_base) / slide_page_size ||
         header.toc_offset < sizeof(header) || header.entries_offset < toc_end ||
         entries_end > metadata.size()) {
         return {};
@@ -145,7 +146,8 @@ std::shared_ptr<const RebasePlan> decode_plan(std::vector<std::byte> metadata,
 
 int rebase(AddressSpace64& memory, const Mapping& data, std::uint32_t slide,
     std::uint64_t info_address, std::uint64_t info_size,
-    const std::filesystem::path& file, int descriptor)
+    const std::filesystem::path& file, int descriptor,
+    const std::shared_ptr<const ImmutableFileView>& view)
 {
     using namespace darwin::error;
     if (info_size < sizeof(SlideInfoV1) || info_size > maximum_slide_info_size)
@@ -156,6 +158,18 @@ int rebase(AddressSpace64& memory, const Mapping& data, std::uint32_t slide,
     std::vector<std::byte> metadata(static_cast<std::size_t>(info_size));
     if (!memory.copy_out(info_address, metadata))
         return bad_address;
+    std::uint32_t version;
+    std::memcpy(&version, metadata.data(), sizeof(version));
+    if (version == 2) {
+        // V2 stores chain links in the pointer itself, even at slide zero.
+        auto transform = prepare_shared_region_slide_v2_64(
+            std::move(metadata), data.size, data.file_offset, slide, view);
+        return memory.transform_file_mapping(data.address, std::move(transform))
+                   ? 0
+                   : invalid_argument;
+    }
+    if (version == 1 && slide == 0)
+        return 0;
     std::optional<GuestFileGeneration> generation;
     if (descriptor >= 0) {
         generation = file_descriptor_generation(descriptor);
@@ -210,6 +224,13 @@ int rebase(AddressSpace64& memory, const Mapping& data, std::uint32_t slide,
 
 } // namespace
 
+Arm64SharedRegion::Arm64SharedRegion(AddressSpace64& memory, DarwinVersion version)
+    : memory_ { memory }
+    , region_end_ { version >= DarwinGeneration::Ios9
+          ? AddressSpace64::user_address_end : region_base + 512U * 1024U * 1024U }
+{
+}
+
 void Arm64SharedRegion::reset()
 {
     const std::scoped_lock lock { mutex_ };
@@ -242,7 +263,7 @@ int Arm64SharedRegion::map(const std::filesystem::path& file, std::uint32_t coun
     if (count == 0)
         return 0;
     if (count > maximum_mapping_count || slide % slide_alignment != 0 ||
-        slide >= region_end - region_base) {
+        slide >= region_end_ - region_base) {
         return invalid_argument;
     }
 
@@ -257,7 +278,7 @@ int Arm64SharedRegion::map(const std::filesystem::path& file, std::uint32_t coun
 
     const Mapping* slide_mapping = nullptr;
     for (const auto& mapping : mappings) {
-        if (!valid_mapping(mapping))
+        if (!valid_mapping(mapping, region_end_))
             return invalid_argument;
         if ((mapping.protection & slide_pointers) != 0) {
             if (slide_mapping || (mapping.protection & zero_fill) != 0)
@@ -303,9 +324,9 @@ int Arm64SharedRegion::map(const std::filesystem::path& file, std::uint32_t coun
         ++installed;
     }
 
-    if (slide != 0) {
+    if (slide_mapping && (slide != 0 || slide_size != 0)) {
         const auto error = rebase(memory_, *slide_mapping, slide, slide_info, slide_size,
-            file, source_descriptor);
+            file, source_descriptor, verified ? verified->view : nullptr);
         if (error != 0) {
             rollback();
             return error;

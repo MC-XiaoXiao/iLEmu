@@ -59,7 +59,9 @@ public:
         const bool app = path.find(".app/") != std::string_view::npos &&
             (path.starts_with("/Applications/") ||
                 path.starts_with("/var/mobile/Applications/") ||
-                path.starts_with("/private/var/mobile/Applications/"));
+                path.starts_with("/private/var/mobile/Applications/") ||
+                path.starts_with("/var/mobile/Containers/Bundle/Application/") ||
+                path.starts_with("/private/var/mobile/Containers/Bundle/Application/"));
         std::size_t group = 0;
         if (width_ > 1) {
             if (display)

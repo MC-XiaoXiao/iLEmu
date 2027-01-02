@@ -4,7 +4,7 @@
 #include "bsd/filesystem/fsevents.hpp"
 
 #include "bsd/hfs_disk_device.hpp"
-#include "bsd/filesystem/guest_file_security.hpp"
+#include "bsd/filesystem/vnode_acl.hpp"
 #include "bsd/posix_shared_memory.hpp"
 #include "bsd/security/sandbox.hpp"
 #include "bsd/support.hpp"
@@ -13,6 +13,7 @@
 #include "foundation/output.hpp"
 #include "kernel/arm64_file_sync.hpp"
 #include "kernel/darwin_abi.hpp"
+#include "kernel/darwin_packet_filter_device.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
 #include <algorithm>
@@ -38,8 +39,60 @@
 namespace ilemu {
 namespace {
 
+    using bsd::file_security::VnodeAcl;
     namespace error = darwin::error;
     namespace flags = darwin::open_flag;
+    namespace pf = darwin::packet_filter;
+    constexpr std::uint32_t packet_filter_mode = S_IFCHR | 0600U;
+
+    // The control and manager nodes share one guest PF instance. Never
+    // forward these ioctls to a host device.
+    std::uint32_t packet_filter_ioctl(AddressSpace64& memory, pf::State& state,
+        std::uint32_t command, std::uint64_t address)
+    {
+        switch (command) {
+        case pf::ioctl_set_debug: {
+            const auto level = memory.read32(address);
+            if (!level)
+                return error::bad_address;
+            state.set_debug(*level);
+            return 0;
+        }
+        case pf::ioctl_get_limit:
+        case pf::ioctl_set_limit:
+        case pf::ioctl_get_timeout:
+        case pf::ioctl_set_timeout: {
+            std::array<std::uint32_t, 2> request;
+            if (!memory.copy_out(address, std::as_writable_bytes(std::span { request })))
+                return error::bad_address;
+            const auto [index, value] = request;
+            const auto previous = command == pf::ioctl_get_limit ? state.get_limit(index)
+                : command == pf::ioctl_set_limit ? state.set_limit(index, value)
+                : command == pf::ioctl_get_timeout ? state.get_timeout(index)
+                                                   : state.set_timeout(index, value);
+            if (!previous)
+                return error::invalid_argument;
+            return memory.write32(address + 4, *previous) ? 0U : error::bad_address;
+        }
+        case pf::ioctl_set_interface_flag:
+        case pf::ioctl_clear_interface_flag: {
+            std::array<char, 40> request;
+            if (!memory.copy_out(address, std::as_writable_bytes(std::span { request })))
+                return error::bad_address;
+            std::uint32_t value;
+            std::memcpy(&value, request.data() + 36, sizeof(value));
+            state.update_interface_flags({ request.data(), strnlen(request.data(), 16) },
+                value, command == pf::ioctl_clear_interface_flag);
+            return 0;
+        }
+        case 0xcc20441cU: // DIOCDELETERULE, no installed rules
+        case 0xc0104405U: // DIOCGETSTARTERS, no active starter tokens
+            return error::no_entry;
+        default:
+            return error::inappropriate_ioctl;
+        }
+    }
+
     constexpr std::uint32_t readonly_filesystem = 30;
     constexpr std::uint32_t cross_device_link = 18;
     constexpr std::uint32_t symlink_loop = 62;
@@ -132,6 +185,11 @@ namespace {
         [[nodiscard]] int get() const { return fd_; }
         [[nodiscard]] explicit operator bool() const { return fd_ >= 0; }
         [[nodiscard]] int release() { return std::exchange(fd_, -1); }
+        [[nodiscard]] std::shared_ptr<const int> share() &&
+        {
+            auto owner = std::make_shared<Descriptor>(std::move(*this));
+            return { owner, &owner->fd_ };
+        }
         void reset(int fd)
         {
             if (fd_ >= 0) {
@@ -305,19 +363,40 @@ bool Arm64DarwinKernel::writable_guest_path(
 }
 
 bool Arm64DarwinKernel::guest_vnode_allows(
-    const hfs::Metadata& metadata, std::uint32_t mode) const
+    const hfs::Metadata& metadata, std::uint32_t mode, std::uint32_t acl_right) const
 {
     const auto credentials = current_posix_identity();
     if (credentials.effective_uid == 0)
         return (mode & X_OK) == 0 || (metadata.mode & 0111U) != 0;
-    if (credentials.effective_uid == metadata.owner)
-        return ((metadata.mode >> 6U) & mode) == mode;
-    if (credentials.effective_gid == metadata.group)
-        return ((metadata.mode >> 3U) & mode) == mode;
-    for (std::uint32_t index = 0; index < credentials.groups.count(); ++index)
-        if (credentials.groups.at(index, credentials.effective_gid) == metadata.group)
-            return ((metadata.mode >> 3U) & mode) == mode;
-    return (metadata.mode & mode) == mode;
+    const auto in_group = [&](std::uint32_t group) {
+        if (credentials.effective_gid == group)
+            return true;
+        for (std::uint32_t index = 0; index < credentials.groups.count();
+            ++index)
+            if (credentials.groups.at(index, credentials.effective_gid) ==
+                group)
+                return true;
+        return false;
+    };
+    const auto shift = credentials.effective_uid == metadata.owner ? 6U
+                       : in_group(metadata.group)                  ? 3U
+                                                                   : 0U;
+    const auto missing = mode & ~(metadata.mode >> shift);
+    if (!missing)
+        return true;
+    const auto security = named_attribute_locked(
+        metadata, bsd::file_security::attribute_name, true);
+    if (!security)
+        return false;
+    std::uint32_t requested = 0;
+    if (missing & R_OK)
+        requested |= acl_right ? acl_right : VnodeAcl::read_data;
+    if (missing & W_OK)
+        requested |= acl_right ? acl_right : VnodeAcl::write_data;
+    if (missing & X_OK)
+        requested |= VnodeAcl::execute;
+    return requested && VnodeAcl::grants(*security, credentials.effective_uid,
+                            in_group, requested);
 }
 
 std::optional<hfs::Metadata> Arm64DarwinKernel::guest_vnode_metadata_locked(
@@ -352,7 +431,7 @@ std::uint32_t Arm64DarwinKernel::check_seatbelt_vnode(const SeatbeltLabel& label
     return bsd::sandbox::evaluate(label, {
         .operation = operation,
         .guest_path = guest,
-        .file_mode = mode ? std::optional { static_cast<std::uint16_t>(*mode & 07777U) }
+        .file_mode = mode ? std::optional { static_cast<std::uint16_t>(*mode) }
                           : std::nullopt,
         .known_missing_vnode = known_missing,
     });
@@ -375,7 +454,7 @@ std::uint32_t Arm64DarwinKernel::check_seatbelt_fd_locked(const SeatbeltLabel& l
         (file.path == "/dev/urandom" &&
             (file.guest_path == "/dev/random" || file.guest_path == "/dev/urandom"))) {
         return check_seatbelt_vnode(label, operation,
-            rootfs_ / std::filesystem::path(file.guest_path).relative_path(), 0666U);
+            rootfs_ / std::filesystem::path(file.guest_path).relative_path(), S_IFCHR | 0666U);
     }
 
     // The saved pathname may name a different vnode after rename or unlink.
@@ -472,18 +551,22 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
     std::uint32_t number, const Arguments& args)
 {
     using namespace darwin::extended_attribute;
-    const bool writing = number == darwin::syscall::set_extended_attribute ||
+    const bool setting = number == darwin::syscall::set_extended_attribute ||
                          number == darwin::syscall::set_extended_attribute_fd;
-    const bool descriptor_form = number == darwin::syscall::set_extended_attribute_fd ||
-                                 number == darwin::syscall::list_extended_attributes_fd;
+    const bool removing =
+        number == darwin::syscall::remove_extended_attribute ||
+        number == darwin::syscall::remove_extended_attribute_fd;
+    const bool writing = setting || removing;
+    // Each path-based xattr operation is followed by its fd variant.
+    const bool descriptor_form = (number & 1U) != 0;
     const bool listing = number == darwin::syscall::list_extended_attributes ||
                          number == darwin::syscall::list_extended_attributes_fd;
-    const auto options = static_cast<std::uint32_t>(args[listing ? 3U : 5U]);
+    const auto options = static_cast<std::uint32_t>(args[listing ? 3U : removing ? 2U : 5U]);
     const auto forbidden = descriptor_form ? no_follow | no_security | no_default
-                         : writing         ? ~(no_follow | create | replace)
+                         : setting         ? ~(no_follow | create | replace)
                                            : ~no_follow;
     if ((options & forbidden) != 0 ||
-        (writing && (options & (create | replace)) == (create | replace)))
+        (setting && (options & (create | replace)) == (create | replace)))
         return ReturnValue::failure(error::invalid_argument);
     const bool follow = (options & no_follow) == 0;
     std::optional<std::string> path;
@@ -511,7 +594,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
                                  *name != bsd::file_security::attribute_name))
             return ReturnValue::failure(error::operation_not_permitted);
     }
-    if (writing && descriptor_form && args[3] != 0 && args[2] == 0)
+    if (setting && descriptor_form && args[3] != 0 && args[2] == 0)
         return ReturnValue::failure(error::invalid_argument);
     const OpenFile* opened = nullptr;
     if (descriptor_form) {
@@ -559,7 +642,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
         return ReturnValue::failure(denied);
     if (writing && (!writable_guest_path(host) || !writable_guest_path(live)))
         return ReturnValue::failure(readonly_filesystem);
-    if (!guest_vnode_allows(*metadata, writing ? W_OK : R_OK))
+    if (!guest_vnode_allows(*metadata, writing ? W_OK : R_OK,
+            writing ? VnodeAcl::write_xattr : VnodeAcl::read_xattr))
         return ReturnValue::failure(error::permission_denied);
 
     if (listing) {
@@ -600,11 +684,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
     if (resource && opened && (linked.empty() || metadata->link_count != 1U))
         return ReturnValue::failure(error::not_supported);
     const auto existing = named_attribute_locked(*metadata, *name, follow);
-    const auto position = static_cast<std::uint32_t>(args[4]);
-    const auto value = args[2];
-    const auto size = args[3];
+    const auto position = removing ? 0U : static_cast<std::uint32_t>(args[4]);
+    const auto value = removing ? 0U : args[2];
+    const auto size = removing ? 0U : args[3];
     const bool size_query =
-        value == 0 || size == UINT64_MAX || size == UINT32_MAX;
+        value == 0 || size == 0 || size == UINT64_MAX || size == UINT32_MAX;
     if (position != 0 && !resource && (writing || !size_query))
         return ReturnValue::failure(error::invalid_argument);
     if (!writing) {
@@ -627,13 +711,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
         return ReturnValue::failure(error::operation_not_permitted);
     if (metadata->object_type == 5U)
         return ReturnValue::failure(error::not_supported);
-    if ((options & create) != 0 && existing)
+    if (setting && (options & create) != 0 && existing)
         return ReturnValue::failure(error::file_exists);
-    if ((options & replace) != 0 && !existing)
+    if ((removing || (options & replace) != 0) && !existing)
         return ReturnValue::failure(error::no_attribute);
     if ((size != 0 && value == 0) || size > maximum_io_size)
         return ReturnValue::failure(error::invalid_argument);
-    if (*name == finder_info_name && size != 32U)
+    if (setting && *name == finder_info_name && size != 32U)
         return ReturnValue::failure(error::result_too_large);
     if (resource && metadata->object_type != 1U)
         return ReturnValue::failure(error::operation_not_permitted);
@@ -641,7 +725,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
     std::vector<std::byte> incoming(static_cast<std::size_t>(size));
     if (!incoming.empty() && !memory_.copy_out(value, incoming))
         return ReturnValue::failure(error::bad_address);
-    if (resource) {
+    if (removing) {
+        // Remove any legacy inline resource fork before unlinking the
+        // sidecar, so it cannot reappear when the file is reopened.
+        if (!hfs::MetadataProvider::persist_named_attribute(
+                *metadata, *name, std::nullopt))
+            return ReturnValue::failure(file_error());
+        if (resource &&
+            ::unlink(hfs::MetadataProvider::resource_sidecar(live).c_str()) !=
+                0 &&
+            errno != ENOENT)
+            return ReturnValue::failure(file_error());
+    } else if (resource) {
         if (position > maximum_io_size || size > maximum_io_size - position)
             return ReturnValue::failure(error::argument_list_too_long);
         auto bytes = existing.value_or(std::vector<std::byte> { });
@@ -682,7 +777,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
     if (!linked.empty()) {
         static_cast<void>(shared_state_->guest_file_generation_registry->publish_descriptor(
             linked, descriptor, GuestFileMutationKind::Metadata));
-        publish_fsevent_locked(bsd::FseventType::SetAttribute, *metadata);
+        publish_fsevent_locked(removing ? bsd::FseventType::RemoveAttribute
+                                        : bsd::FseventType::SetAttribute,
+            *metadata);
     }
     shared_state_->note_io_event_transition();
     return { };
@@ -889,8 +986,21 @@ bool Arm64DarwinKernel::create_file_metadata(const std::filesystem::path& host,
     update.change_time = timestamp;
     update.data_protection_class = protection;
     const auto persisted = hfs::MetadataProvider::persist_override(*metadata, update);
-    if (!persisted && protection)
+    if (!persisted && protection) {
         shared_state_->hfs_metadata_overrides.erase(metadata->host_identity);
+        return false;
+    }
+    constexpr auto name = bsd::file_security::attribute_name;
+    if (const auto parent =
+            guest_vnode_metadata_locked(host.parent_path(), true)) {
+        if (const auto security = named_attribute_locked(*parent, name, true)) {
+            auto acl = VnodeAcl::inherit(*security, type == S_IFDIR);
+            if (acl && !hfs::MetadataProvider::persist_named_attribute(
+                           *metadata, name, acl))
+                shared_state_->hfs_named_attribute_overrides[metadata
+                        ->host_identity][name] = std::move(acl);
+        }
+    }
     return persisted;
 }
 
@@ -1001,18 +1111,20 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     };
     auto where = host;
     Descriptor descriptor;
+    std::shared_ptr<const int> device_descriptor;
     bool filesystem_vnode = false;
-    if (guest == bsd::fsevents_device_path) {
+    const bool packet_filter = pf::minor_for_path(guest.native()).has_value();
+    if (guest == bsd::fsevents_device_path || packet_filter) {
         if (credentials.effective_uid != 0)
             return ReturnValue::failure(error::operation_not_permitted);
         if (exclusive)
             return ReturnValue::failure(error::file_exists);
         if ((guest_flags & open_directory) != 0)
             return ReturnValue::failure(error::not_directory);
-        if (const auto status = check_open(bsd::fsevents_node_mode))
+        if (const auto status = check_open(packet_filter ? packet_filter_mode : bsd::fsevents_node_mode))
             return ReturnValue::failure(status);
         OpenFile opened { shared_state_->advisory_file_locks->open(0, -1), host,
-            std::string(bsd::fsevents_device_path), OpenFileStatusFlags { guest_flags },
+            guest.native(), OpenFileStatusFlags { guest_flags },
             (guest_flags & flags::close_on_exec) != 0 };
         return install_open_file(fd, std::move(opened), false, target_fd < 0);
     } else if (const auto disk = bsd::hfs_disk::partition(guest.native());
@@ -1055,16 +1167,42 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
             return ReturnValue::failure(error::file_exists);
         if (virtual_random && writes)
             return ReturnValue::failure(error::permission_denied);
-        if (const auto status = check_open(0666U))
+        if (const auto status = check_open(S_IFCHR | 0666U))
             return ReturnValue::failure(status);
         where = virtual_null ? "/dev/null" : "/dev/urandom";
-        descriptor.reset(
-            ::open(where.c_str(), host_flags & ~(O_CREAT | O_EXCL | O_TRUNC)));
+        const auto device_flags = host_flags & ~(O_CREAT | O_EXCL | O_TRUNC);
+        // launchd typically redirects three streams per job to /dev/null.
+        // Share only the stateless host handle, never the guest fileglob.
+        if (virtual_null && !(device_flags & (O_DIRECTORY | O_APPEND | O_SYNC | O_DSYNC))) {
+            auto& cached = shared_state_->null_device_descriptors.at(access);
+            device_descriptor = cached.lock();
+            if (!device_descriptor) {
+                descriptor.reset(::open(where.c_str(), device_flags));
+                if (!descriptor)
+                    return ReturnValue::failure(file_error());
+                device_descriptor = std::move(descriptor).share();
+                cached = device_descriptor;
+            }
+        } else {
+            descriptor.reset(::open(where.c_str(), device_flags));
+        }
     } else {
         filesystem_vnode = true;
         const bool writable = writable_guest_path(host);
-        if (writes && !writable)
+        if (writes && !writable) {
+            // A non-creating open must first find the vnode. In particular,
+            // absent device nodes report ENOENT even on a read-only root.
+            if (!creates) {
+                const auto anchor = anchor_path(rootfs_, host);
+                if (!anchor)
+                    return ReturnValue::failure(file_error());
+                struct stat status { };
+                if (::fstatat(anchor->parent.get(), anchor->name.c_str(),
+                        &status, AT_SYMLINK_NOFOLLOW) != 0)
+                    return ReturnValue::failure(file_error());
+            }
             return ReturnValue::failure(readonly_filesystem);
+        }
         std::optional<std::uint32_t> creation_class;
         const bool determine_protection = protection && !raw_encrypted;
         if (determine_protection || assumed_thread_ids_.contains(current_thread_slot_)) {
@@ -1156,7 +1294,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
                 host, true, descriptor.get());
         }
     }
-    if (!descriptor)
+    if (!descriptor && !device_descriptor)
         return ReturnValue::failure(file_error());
 
     // Resolve the vnode identity once while the descriptor and pathname agree.
@@ -1171,6 +1309,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     auto description =
         shared_state_->advisory_file_locks->open(vnode, descriptor.get());
     static_cast<void>(descriptor.release());
+    description->device_descriptor = std::move(device_descriptor);
     OpenFile opened { description, std::move(where),
         guest.generic_string(),
         OpenFileStatusFlags { guest_flags & ~darwin::fcntl_command::single_writer_status },
@@ -1208,6 +1347,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::install_open_file(
         publish_file_fsevent_locked(bsd::FseventType::ContentModified,
             opened.path, true, opened.descriptor());
     }
+    constexpr std::uint32_t close_on_fork = 0x0800'0000U;
+    const bool fork_close = shared_state_->darwin_version >= DarwinGeneration::Ios9 &&
+        (opened.status_flags & close_on_fork) != 0;
+    if (fork_close)
+        opened.status_flags.replace(close_on_fork, 0);
     files_.insert_or_assign(fd, std::move(opened));
     if (retire_kevents)
         forget_kevent_descriptor(fd);
@@ -1215,7 +1359,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::install_open_file(
     sockets_.erase(fd);
     kqueues_.erase(fd);
     descriptor_guards_.erase(fd);
-    extra_descriptor_flags_.erase(fd);
+    if (fork_close)
+        extra_descriptor_flags_.insert_or_assign(fd, DarwinFileGuard::descriptor_close_on_fork);
+    else
+        extra_descriptor_flags_.erase(fd);
     return { .first = static_cast<std::uint64_t>(fd) };
 }
 
@@ -1264,7 +1411,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::flock(
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
-    int fd, std::uint32_t operation, std::uint64_t address)
+    const Cpu64& cpu, int fd, std::uint32_t operation, std::uint64_t address)
 {
     const auto file = files_.find(fd);
     if (file == files_.end() || file->second.description->posix_shared_memory)
@@ -1284,10 +1431,26 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
     };
     static_assert(sizeof(UserFlock) == wire::size &&
                   std::endian::native == std::endian::little);
-    UserFlock request;
-    if (!memory_.copy_out(address, std::as_writable_bytes(std::span { &request, 1 })))
+    // Darwin LP64 flocktimeout appends a 64-bit timespec to the flock.
+    struct UserFlockTimeout {
+        UserFlock lock;
+        std::int64_t seconds;
+        std::int64_t nanoseconds;
+    };
+    static_assert(sizeof(UserFlockTimeout) == wire::size + 16);
+    namespace command = darwin::fcntl_command;
+    const bool ofd = operation >= command::set_ofd_lock && operation <= command::set_ofd_lock_timeout;
+    const bool timed = operation == command::set_record_lock_timeout ||
+        operation == command::set_ofd_lock_timeout;
+    UserFlockTimeout argument { };
+    const auto bytes = std::as_writable_bytes(std::span { &argument, 1 });
+    if (!memory_.copy_out(address, bytes.first(timed ? sizeof(argument) : wire::size)))
         return ReturnValue::failure(error::bad_address);
-    const bool query = operation == darwin::fcntl_command::get_record_lock;
+    auto& request = argument.lock;
+    if (argument.seconds < 0 || argument.nanoseconds < 0 ||
+        argument.nanoseconds >= 1'000'000'000)
+        return ReturnValue::failure(error::invalid_argument);
+    const bool query = operation == command::get_record_lock || operation == command::get_ofd_lock;
     if (request.type != wire::read && request.type != wire::write &&
         (query || request.type != wire::unlock))
         return ReturnValue::failure(error::invalid_argument);
@@ -1331,7 +1494,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
                       static_cast<std::uint64_t>(std::max<std::int64_t>(span, 0));
     const bsd::RecordLockRange range { mode, low,
         span == 0 ? std::nullopt : std::optional { high } };
-    const auto owner = bsd::RecordLockOwner::process(pid());
+    const auto owner = ofd ? bsd::RecordLockOwner::open_description(description->identifier())
+                           : bsd::RecordLockOwner::process(pid());
     const auto& registry = shared_state_->advisory_file_locks;
     if (query) {
         const auto conflict = registry->record_conflict(vnode, owner, range);
@@ -1362,10 +1526,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
         shared_state_->note_io_event_transition();
         return { };
     }
-    if (operation != darwin::fcntl_command::set_record_lock_wait)
+    if (operation == command::set_record_lock || operation == command::set_ofd_lock)
         return ReturnValue::failure(error::would_block);
-    invalidate_wait_sources();
-    record_lock_waits_.emplace(current_thread_slot_, RecordLockWait { description, range });
+    // A zero timespec, like F_SETLKW, waits indefinitely in XNU msleep.
+    std::optional<std::uint64_t> deadline;
+    if (argument.seconds || argument.nanoseconds)
+        deadline = relative_deadline(cpu, static_cast<std::uint64_t>(argument.seconds),
+            static_cast<std::uint32_t>(argument.nanoseconds));
+    invalidate_wait_summary();
+    record_lock_waits_.emplace(current_thread_slot_,
+        RecordLockWait { description, range, owner, deadline });
     thread_blocked_ = true;
     return { };
 }
@@ -1402,23 +1572,28 @@ void Arm64DarwinKernel::collect_ready_file_locks(
         invalidate_wait_sources();
         entry = file_lock_waits_.erase(entry);
     }
-    const auto owner = bsd::RecordLockOwner::process(pid());
     for (auto entry = record_lock_waits_.begin(); entry != record_lock_waits_.end();) {
         const auto& [slot, wait] = *entry;
         if (!shared_state_->advisory_file_locks->try_set_record_lock(
-                wait.description->permanent_file_id(), owner, wait.range)) {
+                wait.description->permanent_file_id(), wait.owner, wait.range)) {
             ++entry;
             continue;
         }
         shared_state_->note_io_event_transition();
         ready.push_back({ slot, 0, false });
-        invalidate_wait_sources();
+        invalidate_wait_summary();
         entry = record_lock_waits_.erase(entry);
     }
 }
 
-Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fchdir(int fd)
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fchdir(
+    int fd, bool per_thread)
 {
+    // __pthread_fchdir(-1) restores the process directory for this thread.
+    if (per_thread && fd == -1)
+        return thread_working_directories_.erase(current_thread_slot_)
+                   ? ReturnValue { }
+                   : ReturnValue::failure(error::bad_file_descriptor);
     const auto credentials = current_posix_identity();
     const auto file = files_.find(fd);
     if (file == files_.end()) {
@@ -1480,7 +1655,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fchdir(int fd)
             return ReturnValue::failure(error::permission_denied);
     }
 
-    working_directory_ = ("/" / relative).lexically_normal();
+    set_working_directory(("/" / relative).lexically_normal(), per_thread);
     return { };
 }
 
@@ -1493,6 +1668,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::disk_ioctl(
         return ReturnValue::failure(error::inappropriate_ioctl);
     if (file->second.guest_path == bsd::fsevents_device_path)
         return fsevents_ioctl(file->second, args);
+    if (pf::minor_for_path(file->second.guest_path)) {
+        if (const auto status = check_seatbelt_vnode(seatbelt_label(), "file-ioctl",
+                file->second.path, packet_filter_mode))
+            return ReturnValue::failure(status);
+        return ReturnValue::failure(packet_filter_ioctl(memory_,
+            shared_state_->packet_filter_device_state, static_cast<std::uint32_t>(args[1]), args[2]));
+    }
     const auto disk = bsd::hfs_disk::partition(file->second.guest_path);
     if (!disk || file->second.path != disk->backing(rootfs_))
         return ReturnValue::failure(error::inappropriate_ioctl);
@@ -1635,7 +1817,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(int fd,
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
     const auto result = file != files_.end()
         ? check_seatbelt_fd_locked(label, "file-write-data", file->second)
-        : check_seatbelt_vnode(label, "file-write-data", rootfs_ / "dev/console", 0666U);
+        : check_seatbelt_vnode(label, "file-write-data", rootfs_ / "dev/console", S_IFCHR | 0666U);
     if (result != 0)
         return ReturnValue::failure(result);
     if (guest_console) {
@@ -1828,8 +2010,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_extended_file_attribute
         const auto requested_uid = static_cast<std::uint32_t>(args[1]);
         const auto requested_gid = static_cast<std::uint32_t>(args[2]);
         const auto requested_mode = static_cast<std::uint32_t>(args[3]);
-        const bool has_uid = requested_uid != UINT32_MAX;
-        const bool has_gid = requested_gid != UINT32_MAX;
+        constexpr auto kauth_id_none =
+            0xffff'ff9bU; // KAUTH_UID_NONE / KAUTH_GID_NONE
+        const bool has_uid =
+            requested_uid != UINT32_MAX && requested_uid != kauth_id_none;
+        const bool has_gid =
+            requested_gid != UINT32_MAX && requested_gid != kauth_id_none;
         const bool set_uid = has_uid && requested_uid != metadata->owner;
         const bool set_gid = has_gid && requested_gid != metadata->group;
         const bool set_mode = requested_mode != UINT32_MAX;
@@ -1849,8 +2035,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_extended_file_attribute
         }
         constexpr auto security_name = bsd::file_security::attribute_name;
         bool set_acl = false;
-        // POSIX mode checks cannot authorize against active Darwin ACEs.
-        // Leave enforcement of that format to a backend that evaluates them.
         std::optional<std::vector<std::byte>> current;
         if (change_acl || (path_form && uid != 0 && (set_mode || has_uid || has_gid)))
             current = named_attribute_locked(*metadata, security_name, true);
@@ -1879,10 +2063,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_extended_file_attribute
             if (set_gid || clears_set_id)
                 mode &= ~06000U;
         }
+        const auto supported = [](const auto& security) {
+            return !security ||
+                   VnodeAcl::visit_grants(*security, [](const auto&) { });
+        };
         if (path_form &&
-            ((set_acl && acl && bsd::file_security::GuestFileSecurity::contains_aces(*acl)) ||
-                (uid != 0 && current &&
-                    bsd::file_security::GuestFileSecurity::contains_aces(*current))))
+            ((set_acl && !supported(acl)) || (uid != 0 && !supported(current))))
             return ReturnValue::failure(error::not_supported);
 
         // Publish mode/owner/group and the ACL as one VFS operation.
@@ -1956,9 +2142,61 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sync_file(
     return result ? ReturnValue::failure(result) : ReturnValue { };
 }
 
-Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
-    std::uint32_t number, const Arguments& args)
+std::uint32_t Arm64DarwinKernel::resolve_at_path(
+    int directory, std::string& path) const
 {
+    constexpr int at_fdcwd = -2;
+    if (path.empty())
+        return error::no_entry;
+    if (path.front() == '/' || directory == at_fdcwd)
+        return 0;
+    const auto entry = files_.find(directory);
+    if (entry == files_.end())
+        return error::bad_file_descriptor;
+    const auto fd = entry->second.descriptor();
+    struct stat status { };
+    if (::fstat(fd, &status) < 0)
+        return file_error();
+    if (!S_ISDIR(status.st_mode))
+        return error::not_directory;
+    const auto base = linked_descriptor_path(fd).lexically_relative(rootfs_);
+    if (base.empty() || *base.begin() == "..")
+        return error::no_entry;
+    path = ("/" / base / path).generic_string();
+    return path.size() >= pathname_size ? error::name_too_long : 0;
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
+    std::uint32_t number, const Arguments& original)
+{
+    auto args = original;
+    std::optional<std::string> relative;
+    bool no_follow = false;
+    if (number == 463 || number == 464 || number == 467 || number == 468 ||
+        number == 475) {
+        relative = memory_.read_c_string(args[1], pathname_size);
+        if (!relative)
+            return ReturnValue::failure(error::bad_address);
+        if (const auto status =
+                resolve_at_path(signed_word(args[0]), *relative))
+            return ReturnValue::failure(status);
+        if (number == 463 || number == 464)
+            return open_path(*relative, static_cast<std::uint32_t>(args[2]),
+                static_cast<std::uint32_t>(args[3]));
+        if (number == 475) {
+            number = 136; // mkdir
+        } else {
+            constexpr std::uint32_t at_symlink_nofollow = 0x20;
+            const auto options =
+                static_cast<std::uint32_t>(args[number == 467 ? 3 : 4]);
+            if (options & ~at_symlink_nofollow)
+                return ReturnValue::failure(error::invalid_argument);
+            no_follow = (options & at_symlink_nofollow) != 0;
+            number = number == 467 ? 15 : 16;
+        }
+        args[1] = original[2];
+        args[2] = original[3];
+    }
     const auto credentials = current_posix_identity();
     const bool descriptor_form = number == 123 || number == 124 || number == 201;
     const bool change_mode = number == 15 || number == 124;
@@ -1982,9 +2220,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
             object, file->second.status_flags, args[1], AddressSpace64::user_page_size));
     }
     const auto path_address = number == 57 ? args[1] : args[0];
-    const auto path = descriptor_form
-                          ? std::optional<std::string> { }
-                          : memory_.read_c_string(path_address, pathname_size);
+    const auto path = descriptor_form ? std::optional<std::string> {}
+        : relative ? std::move(relative) : memory_.read_c_string(path_address, pathname_size);
     if (!descriptor_form && !path)
         return ReturnValue::failure(error::bad_address);
     if (path && path->empty())
@@ -1993,7 +2230,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     const auto registry = shared_state_->guest_file_generation_registry;
     const auto label = seatbelt_label();
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
-    const bool follows = change_mode || (change_owner && !owner_no_follow) ||
+    no_follow |= owner_no_follow;
+    const bool follows = ((change_mode || change_owner) && !no_follow) ||
                          change_times || truncate;
     const auto host = descriptor_form ? file->second.path
                                       : resolve_guest_path(*path, follows);
@@ -2004,14 +2242,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
         if (const auto status = check_assumed_guest_search_locked(*path, follows))
             return ReturnValue::failure(status);
     }
-    if (owner_no_follow || change_times) {
+    if (no_follow || change_times) {
         if (const auto status = check_guest_search_locked(host))
             return ReturnValue::failure(status);
     }
     const bool writable = writable_guest_path(host);
     const auto check_parent = [&](const std::filesystem::path& object, bool removing) {
         const auto parent = guest_vnode_metadata_locked(object.parent_path(), true);
-        if (!parent || !guest_vnode_allows(*parent, W_OK | X_OK))
+        const auto right = removing        ? VnodeAcl::delete_child
+                           : number == 136 ? VnodeAcl::add_subdirectory
+                                           : VnodeAcl::write_data;
+        if (!parent || !guest_vnode_allows(*parent, W_OK | X_OK, right))
             return error::permission_denied;
         if (credentials.effective_uid != 0 && (parent->mode & S_ISVTX) != 0 &&
             credentials.effective_uid != parent->owner && removing) {
@@ -2271,7 +2512,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
                 host, false, opened.get());
             return { };
         default:
-            if (owner_no_follow) {
+            if (no_follow) {
                 if (::fstatat(parent, name, &path_status, AT_SYMLINK_NOFOLLOW) != 0)
                     return ReturnValue::failure(file_error());
                 if (S_ISLNK(path_status.st_mode)) {

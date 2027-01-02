@@ -1019,7 +1019,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                     existing =
                         std::make_shared<KernelSharedState::UnixListener>(
                             KernelSharedState::UnixListener {
-                                process_.pid, registers[0], { }, { }, { } });
+                                .datagram_receiver = {}, .owner_pid = process_.pid, .owner_fd = registers[0],
+                                .pending_endpoints = {}, .options = {} });
                 }
                 existing->options = socket_options_.at(registers[0]);
                 existing->credentials.emplace(

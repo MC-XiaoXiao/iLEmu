@@ -4,10 +4,13 @@
 #include "foundation/address_space64.hpp"
 #include "foundation/darwin_errno.hpp"
 #include "foundation/output.hpp"
+#include "kernel/darwin_kqueue_abi.hpp"
 #include "kernel/darwin_pthread_runtime.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "mach/support.hpp"
+#include "bsd/pthread_priority.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <mutex>
 #include <utility>
@@ -20,6 +23,7 @@ namespace {
 
     constexpr std::uint32_t custom_stack_flag = 0x01000000U;
     constexpr std::uint32_t set_scheduling_flag = 0x02000000U;
+    constexpr std::uint32_t qos_class_flag = 0x08000000U;
     constexpr std::uint32_t scheduling_other = 1U;
     constexpr std::uint64_t arm64_stack_hint = 0x30000000U;
     constexpr std::uint64_t stack_alignment = 16U;
@@ -63,11 +67,230 @@ std::uint64_t Arm64DarwinKernel::current_thread_id() const
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsdthread_register(
     const Arguments& args)
 {
-    const auto pthread_size = static_cast<std::uint32_t>(args[2]);
-    if (pthread_size == 0 || !pthread_runtime_.register_process(
-            { .thread_start = args[0], .workqueue_thread_start = args[1],
-                .pthread_size = pthread_size }))
+    const auto& contract = shared_state_->pthread_contract;
+    DarwinPthreadRegistration registration {
+        .thread_start = args[0], .workqueue_thread_start = args[1],
+        .pthread_size = static_cast<std::uint32_t>(args[2]),
+        .dispatch_queue_offset = static_cast<std::uint32_t>(args[5]) };
+    if (!registration.pthread_size || pthread_runtime_.registration() ||
+        registration.pthread_size > DarwinPthreadRuntime::maximum_pthread_size)
         return ReturnValue::failure(error::invalid_argument);
+    if (contract.registration_data_size && args[3]) {
+        // The registration record uses fixed-width version and priority fields.
+        std::array<std::byte, 28> data { };
+        const auto size = std::min<std::uint64_t>(args[4], contract.registration_data_size);
+        const auto bytes = std::span { data }.first(size);
+        if (!memory_.copy_out(args[3], bytes))
+            return ReturnValue::failure(error::invalid_argument);
+        registration.dispatch_queue_offset = mach_support::read_little_word(data, 8);
+        const auto tsd = mach_support::read_little_word(data, 24);
+        if (size >= 28 && mach_support::read_little_word(data, 0) > 24 &&
+            tsd < registration.pthread_size)
+            registration.tsd_offset = tsd;
+        const XnuThreadId thread { pid(), current_thread_slot_ };
+        const auto* info = scheduler_ ? scheduler_->find_info(thread) : nullptr;
+        auto qos = info ? info->requested_qos : XnuThreadQosPolicy {};
+        if (qos.tier == XnuQosTier::Unspecified)
+            qos = execution_policy().main_thread_qos();
+        mach_support::write_little_word(data, 0, contract.registration_data_size);
+        mach_support::write_little_word(data, 4, 0);
+        mach_support::write_little_word(data, 16, PthreadPriority::qos_bucket(contract, qos.tier) | 0xffU);
+        mach_support::write_little_word(data, 20, 0);
+        if (!memory_.copy_to_user(args[3], bytes))
+            return ReturnValue::failure(error::invalid_argument);
+        if (scheduler_ && !scheduler_->set_requested_qos(thread, qos))
+            return ReturnValue::failure(error::invalid_argument);
+    }
+    if (!pthread_runtime_.register_process(registration))
+        return ReturnValue::failure(error::invalid_argument);
+    constexpr std::uint32_t set_self_feature = 0x8U;
+    return { contract.registration_features |
+             (contract.supports_bsdthread_ctl ? set_self_feature : 0U) };
+}
+
+std::uint32_t Arm64DarwinKernel::set_current_thread_qos(std::uint32_t priority)
+{
+    const auto& contract = shared_state_->pthread_contract;
+    const auto slot = current_thread_slot_;
+    const XnuThreadId thread { pid(), slot };
+    const auto worker = pthread_runtime_.worker(slot);
+    const auto* info = scheduler_ ? scheduler_->find_info(thread) : nullptr;
+    if (!worker && info && info->requested_qos.tier == XnuQosTier::Unspecified)
+        return error::operation_not_permitted;
+    if (worker &&
+        workqueue_kevent_bucket(slot) == darwin::kqueue::event_manager_qos_flag)
+        return error::invalid_argument;
+    const auto qos = PthreadPriority::decode_requested_qos(contract, priority);
+    if (qos.tier == XnuQosTier::Unspecified || !qos.valid() || !scheduler_ ||
+        !scheduler_->set_requested_qos(thread, qos))
+        return error::invalid_argument;
+    if (worker) {
+        const auto decoded =
+            PthreadPriority::decode_dispatch_workqueue_priority(
+                contract, priority);
+        auto& bucket = dispatch_classes_[decoded->thread_class];
+        bucket.queue = decoded->queue;
+        std::erase(dispatch_classes_[worker->thread_class].workers, slot);
+        bucket.workers.push_back(slot);
+        pthread_runtime_.mark_worker_running(
+            slot, decoded->queue, decoded->overcommit, decoded->thread_class);
+        ++wait_summary_revision_;
+    }
+    return 0;
+}
+
+std::uint32_t Arm64DarwinKernel::set_thread_voucher(std::uint32_t name)
+{
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    auto& state = *shared_state_;
+    std::uint32_t next = ipc::null_name;
+    if (name != ipc::null_name) {
+        const auto object = mach_support::resolve_name_with_right(
+            state, pid(), name, ipc::Right::Send);
+        if (!object || !state.mach_vouchers.contains(*object))
+            return error::no_entry;
+        next = *object;
+    }
+    // Keep a reference independent of the caller's port name.
+    const auto slot = current_thread_slot_;
+    const auto old = thread_vouchers_.find(slot);
+    if (old != thread_vouchers_.end()) {
+        if (old->second == next)
+            return 0;
+        mach_support::release_kernel_send_right_locked(state, old->second);
+        thread_vouchers_.erase(old);
+    }
+    if (next != ipc::null_name) {
+        thread_vouchers_.emplace(slot, next);
+        mach_support::retain_kernel_send_right_locked(state, next);
+    }
+    return 0;
+}
+
+void Arm64DarwinKernel::clear_thread_vouchers_locked()
+{
+    for (const auto& [slot, object] : thread_vouchers_)
+        mach_support::release_kernel_send_right_locked(*shared_state_, object);
+    thread_vouchers_.clear();
+}
+
+std::uint32_t Arm64DarwinKernel::bsdthread_set_self(const Arguments& args)
+{
+    constexpr auto set_qos = 1U, set_voucher = 2U, fixed = 4U, timeshare = 8U,
+                   unbind = 0x10U;
+    const auto flags = static_cast<std::uint32_t>(args[3]);
+    if (flags & ~(set_qos | set_voucher | fixed | timeshare | unbind))
+        return error::invalid_argument;
+    const auto slot = current_thread_slot_;
+    const auto worker = pthread_runtime_.worker(slot);
+    std::uint32_t unbind_error = 0, qos_error = 0, voucher_error = 0,
+                  policy_error = 0;
+    // These operations can succeed independently. In particular, libpthread
+    // updates its cached QoS even when installing the voucher failed.
+    if (flags & unbind) {
+        const auto bucket = workqueue_kevent_bucket(slot);
+        if (!worker || bucket == darwin::kqueue::event_manager_qos_flag)
+            unbind_error = error::invalid_argument;
+        else if (!bucket)
+            unbind_error = error::already_in_progress;
+        else
+            release_workqueue_kevents(slot);
+    }
+    if (flags & set_qos)
+        qos_error = set_current_thread_qos(static_cast<std::uint32_t>(args[1]));
+    if (flags & set_voucher)
+        voucher_error = set_thread_voucher(static_cast<std::uint32_t>(args[2]));
+    if (!qos_error && (flags & (fixed | timeshare))) {
+        if (worker)
+            policy_error = error::not_supported;
+        else if (!scheduler_ ||
+                 !scheduler_->set_timeshare({ pid(), slot }, !(flags & fixed)))
+            policy_error = error::invalid_argument;
+    }
+    if (qos_error && voucher_error)
+        return 94U; // EBADMSG
+    if (unbind_error)
+        return unbind_error;
+    if (qos_error)
+        return qos_error;
+    return voucher_error ? voucher_error : policy_error;
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsdthread_control(
+    const Arguments& args)
+{
+    const auto& contract = shared_state_->pthread_contract;
+    if (!contract.supports_bsdthread_ctl)
+        return ReturnValue::failure(error::no_syscall);
+    constexpr auto set_qos = 0x10U, start = 0x40U, end = 0x80U,
+                   reset = 0x200U, dispatch = 0x400U;
+    const auto op = static_cast<std::uint32_t>(args[0]);
+    if (op == 0x100U) // BSDTHREAD_CTL_SET_SELF
+        return ReturnValue::failure(bsdthread_set_self(args));
+    if ((op != set_qos && op != start && op != end && op != reset && op != dispatch) ||
+        (op == reset && (args[1] || args[2] || args[3])) ||
+        (op == dispatch && !contract.dispatch_override_owner_check && args[3]) ||
+        (op == start && !contract.resource_qos_overrides && args[3]) ||
+        (op == end && (args[3] || (!contract.resource_qos_overrides && args[2]))) ||
+        (op == set_qos && args[3]))
+        return ReturnValue::failure(error::invalid_argument);
+
+    auto slot = current_thread_slot_;
+    if (op != reset) {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        const auto object = mach_support::resolve_name_with_right(*shared_state_, pid(),
+            static_cast<std::uint32_t>(args[1]), ipc::Right::Send);
+        const auto owner = object ? mach_support::find_thread_owner(*shared_state_, *object)
+                                  : std::nullopt;
+        if (!owner || owner->first != pid())
+            return ReturnValue::failure(error::no_such_process);
+        slot = owner->second;
+    }
+    const XnuThreadId thread { pid(), slot };
+    if (op == set_qos) {
+        const auto encoded = memory_.read32(args[2]);
+        if (!encoded)
+            return ReturnValue::failure(error::bad_address);
+        if (slot != current_thread_slot_)
+            return ReturnValue::failure(error::operation_not_permitted);
+        return ReturnValue::failure(set_current_thread_qos(*encoded));
+    }
+    if ((op == reset || op == dispatch) && !pthread_runtime_.worker(slot))
+        return ReturnValue::failure(error::operation_not_permitted);
+    if (op == dispatch && args[3]) {
+        const auto owner = memory_.read32(args[3]);
+        if (!owner)
+            return ReturnValue::failure(error::bad_address);
+        if ((*owner | 3U) != args[1])
+            return ReturnValue::failure(70U); // ESTALE
+    }
+    auto anonymous = pthread_runtime_.qos_override(slot);
+    auto resources = pthread_runtime_.resource_qos_overrides(slot);
+    const auto priority = PthreadPriority::qos_override_priority(contract,
+        static_cast<std::uint32_t>(args[2]));
+    if (op == reset) {
+        resources.reset_dispatch();
+        anonymous.clear_peak_if_balanced();
+    } else if (op == dispatch) {
+        resources.boost_dispatch(priority);
+        if (!contract.resource_qos_overrides)
+            anonymous.observe_priority(priority);
+    } else if (contract.resource_qos_overrides) {
+        if (op == start)
+            resources.start(args[3], priority);
+        else
+            resources.end(args[2]);
+    } else if (op == start) {
+        if (!anonymous.start(priority))
+            return ReturnValue::failure(error::no_memory);
+    } else if (!anonymous.end(resources.dispatch_active())) {
+        return ReturnValue::failure(error::bad_address);
+    }
+    if (!scheduler_ || !scheduler_->set_qos_override_priority(thread,
+            std::max(anonymous.priority(), resources.priority())))
+        return ReturnValue::failure(error::no_such_process);
+    pthread_runtime_.set_qos_override(slot, anonymous);
+    pthread_runtime_.set_resource_qos_overrides(slot, std::move(resources));
     return { };
 }
 
@@ -117,6 +340,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsdthread_create(
         return ReturnValue::failure(error::invalid_argument);
 
     const auto flags = static_cast<std::uint32_t>(args[4]);
+    XnuThreadQosPolicy qos {};
+    if (!(flags & set_scheduling_flag) && (flags & qos_class_flag) &&
+        shared_state_->pthread_contract.supports_bsdthread_ctl) {
+        qos = PthreadPriority::decode_requested_qos(
+            shared_state_->pthread_contract, flags & 0x00ffffffU);
+        if (!qos.valid())
+            return ReturnValue::failure(error::invalid_argument);
+    }
     std::uint64_t pthread_address = args[3];
     std::uint64_t stack_pointer = args[2] & ~(stack_alignment - 1U);
     std::optional<PthreadStack> allocation;
@@ -163,6 +394,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsdthread_create(
         start.timeshare = ((flags >> 16U) & 0xffU) == scheduling_other;
         start.priority = static_cast<std::int32_t>(flags & 0xffffU);
     }
+    start.qos = qos;
     signals_.initialize_thread(slot, current_thread_slot_);
     if (const auto parent = assumed_thread_ids_.find(current_thread_slot_);
         parent != assumed_thread_ids_.end())
@@ -219,10 +451,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsdthread_terminate(
     static_cast<void>(shared_state_->psynch_runtime->cancel_wait(
         { pid, current_thread_slot_ }, true));
     cancel_workqueue_idle(current_thread_slot_);
+    release_workqueue_kevents(current_thread_slot_);
+    if (thread_vouchers_.contains(current_thread_slot_))
+        set_thread_voucher(ipc::null_name);
+    for (auto& [address, lock] : user_locks_) {
+        if (lock.owner == current_thread_slot_)
+            drop_ulock_owner(lock);
+    }
     if (const auto worker = pthread_runtime_.worker(current_thread_slot_))
         std::erase(dispatch_classes_[worker->thread_class].workers, current_thread_slot_);
+    pthread_runtime_.reset_qos_overrides(current_thread_slot_);
     pthread_runtime_.remove_worker(current_thread_slot_);
     thread_names_.erase(current_thread_slot_);
+    thread_working_directories_.erase(current_thread_slot_);
     assumed_thread_ids_.erase(current_thread_slot_);
     thread_terminated_ = true;
     if (last_thread)

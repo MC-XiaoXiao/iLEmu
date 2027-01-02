@@ -70,7 +70,7 @@ public:
             std::vector<std::uint32_t> programmable_slots { };
             std::vector<std::optional<std::uint32_t>> extension_slots { };
             std::optional<QuartzCoreBitmap> quartzcore_bitmap { };
-            std::uint64_t bind_view {}, present_view {}, surface_id {};
+            std::uint64_t bind_view {}, present_view {}, surface_id {}, get_version {};
         };
         std::uint64_t create_context_with_shared;
         std::uint64_t destroy_context;

@@ -45,6 +45,8 @@ struct Endpoint {
     [[nodiscard]] std::span<const std::byte> next() const;
     void consume();
     [[nodiscard]] std::uint32_t pending_bytes() const { return queued_bytes_; }
+    [[nodiscard]] std::uint32_t send(std::span<const std::byte> bytes,
+        KernelSharedState& state, bool privileged);
     [[nodiscard]] std::uint32_t send_statistics(
         std::span<const std::byte> request, bool privileged);
     [[nodiscard]] std::uint32_t select_source(

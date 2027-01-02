@@ -14,6 +14,7 @@
 
 namespace ilemu {
 
+class FilePageTransform;
 struct GuestVerifiedCodeFile;
 
 // Sparse AArch64 guest memory. Mapping intervals reserve virtual addresses,
@@ -22,7 +23,8 @@ class AddressSpace64 {
 public:
     static constexpr std::uint64_t page_size = guest_memory_page_size;
     static constexpr std::uint64_t user_page_size = 0x4000;
-    static constexpr std::uint64_t user_address_end = 0x1'a000'0000;
+    static constexpr std::uint64_t shared_region_base = 0x1'8000'0000;
+    static constexpr std::uint64_t user_address_end = 0x1'c000'0000;
     using MappingRegion = VmMap64::MappingRegion;
     struct ImmutableCodeRegion {
         std::uint64_t start, end, file_offset;
@@ -82,6 +84,9 @@ public:
         int source_descriptor = -1, VmMappingAttributes attributes = { },
         std::shared_ptr<const GuestVerifiedCodeFile> verified = { },
         std::shared_ptr<GuestFileGenerationRegistry> live_file_registry = { });
+    // Attach a loader recipe to private data before the first page fault.
+    [[nodiscard]] bool transform_file_mapping(std::uint64_t address,
+        std::shared_ptr<const FilePageTransform> transform);
     [[nodiscard]] std::optional<std::uint64_t> allocate_file(std::uint64_t size,
         MemoryPermission permissions, const std::filesystem::path& path,
         std::uint64_t file_offset, std::uint64_t hint = 0,
@@ -264,6 +269,7 @@ private:
         std::shared_ptr<GuestFileBacking> backing;
         std::shared_ptr<const GuestVerifiedCodeFile> verified { };
         bool shared_vnode { };
+        std::shared_ptr<const FilePageTransform> transform { };
     };
 
     struct MappingState {

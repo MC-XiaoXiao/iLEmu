@@ -47,6 +47,7 @@
 
 #include "iokit/arm64_display.hpp"
 #include "iokit/battery.hpp"
+#include "iokit/binary_serialization.hpp"
 #include "iokit/connect_method.hpp"
 #include "iokit/device_tree.hpp"
 #include "iokit/diagnostic_data.hpp"
@@ -151,8 +152,6 @@ namespace {
         device_mig::io_registry_entry_get_property_recursively_arguments;
     constexpr const auto& notification_type =
         device_mig::io_service_add_notification_arguments[1];
-    constexpr const auto& notification_matching =
-        device_mig::io_service_add_notification_arguments[2];
     constexpr const auto& notification_wake_port =
         device_mig::io_service_add_notification_arguments[3];
     constexpr const auto& notification_reference =
@@ -553,6 +552,8 @@ namespace {
         case KernelSharedState::IOKitUserClientKind::Generic:
         case KernelSharedState::IOKitUserClientKind::Baseband:
             return "generic";
+        case KernelSharedState::IOKitUserClientKind::IpAppender:
+            return "ip-appender";
         case KernelSharedState::IOKitUserClientKind::SerialMultiplexer:
             return "serial-multiplexer";
         case KernelSharedState::IOKitUserClientKind::Display:
@@ -575,6 +576,8 @@ namespace {
             return "mobile-file-integrity";
         case KernelSharedState::IOKitUserClientKind::AppleKeyStore:
             return "apple-key-store";
+        case KernelSharedState::IOKitUserClientKind::AesAccelerator:
+            return "aes-accelerator";
         case KernelSharedState::IOKitUserClientKind::AppleEffaceableStorage:
             return "apple-effaceable-storage";
         case KernelSharedState::IOKitUserClientKind::MultitouchHid:
@@ -606,6 +609,7 @@ namespace {
                 .service_type;
         if (profile == KernelSharedState::IOKitUserClientKind::Generic ||
             profile == KernelSharedState::IOKitUserClientKind::Baseband ||
+            profile == KernelSharedState::IOKitUserClientKind::IpAppender ||
             profile == KernelSharedState::IOKitUserClientKind::NetworkStack ||
             profile ==
                 KernelSharedState::IOKitUserClientKind::SerialMultiplexer ||
@@ -1254,6 +1258,12 @@ namespace {
                 kernel_iokit::mobile_file_integrity::ensure_service_locked(
                     shared_state));
         }
+        if (native_64 && shared_state.key_store &&
+            serialized_matching_string(matching, "IOProviderClass") ==
+                kernel_iokit::keybag::aes_service_class) {
+            services.push_back(kernel_iokit::keybag::ensure_aes_service_locked(
+                shared_state, ensure_platform_expert_service_locked(shared_state)));
+        }
         if (shared_state.apple_key_store_available &&
             kernel_iokit::keybag::matches_service(matching)) {
             const auto platform_expert =
@@ -1337,6 +1347,12 @@ namespace {
 
 } // namespace
 
+std::vector<std::byte> kernel_iokit::matching_xml(std::span<const std::byte> bytes)
+{
+    const auto matching = binary::Decoder(bytes).matching();
+    return matching ? serialize_property(*matching) : std::vector<std::byte> {};
+}
+
 std::deque<std::uint32_t> kernel_iokit::matching_services_locked(
     KernelSharedState& state, std::span<const std::byte> matching,
     std::uint32_t pid)
@@ -1348,13 +1364,16 @@ std::deque<std::uint32_t> kernel_iokit::matching_services_locked(
 
 std::vector<std::byte> kernel_iokit::serialize_registry_property_locked(
     const KernelSharedState& state, std::uint32_t object, std::string_view name,
-    std::string_view plane, std::uint32_t options)
+    std::string_view plane, std::uint32_t options, bool use_binary)
 {
+    const auto encode = [use_binary](const KernelSharedState::IOKitRegistryProperty& value) {
+        return use_binary ? binary::Encoder::encode(value) : serialize_property(value);
+    };
     if (requests_property_keys(state.darwin_version, name)) {
         const auto keys = read_registry_properties_locked(state, object,
             mach_task_identity::initial_io_registry_options_name,
             registry_property_keys);
-        return keys ? serialize_property(*keys) : std::vector<std::byte> { };
+        return keys ? encode(*keys) : std::vector<std::byte> { };
     }
     constexpr std::uint32_t iterate_recursively = 1U;
     constexpr std::uint32_t iterate_parents = 2U;
@@ -1376,7 +1395,7 @@ std::vector<std::byte> kernel_iokit::serialize_registry_property_locked(
         pending.pop_back();
         if (!visited.insert(current).second)
             continue;
-        if (auto value = read_registry_property_locked(state, current, key, serialize_property))
+        if (auto value = read_registry_property_locked(state, current, key, encode))
             return std::move(*value);
         const auto service = state.iokit_services.find(current);
         if ((options & iterate_recursively) == 0 || plane.empty() ||
@@ -1449,12 +1468,13 @@ kernel_iokit::RegistryPropertyBytes kernel_iokit::registry_property_bytes_locked
 
 std::optional<kernel_iokit::SerializedRegistryProperties>
 kernel_iokit::serialize_registry_properties_locked(const KernelSharedState& state,
-    std::uint32_t object, std::uint32_t options_object)
+    std::uint32_t object, std::uint32_t options_object, bool use_binary)
 {
     return read_registry_properties_locked(state, object, options_object,
-        [](const RegistryProperties& properties) {
+        [use_binary](const RegistryProperties& properties) {
             return SerializedRegistryProperties {
-                serialize_properties(properties), properties.size() };
+                use_binary ? binary::Encoder::encode(properties) : serialize_properties(properties),
+                properties.size() };
         });
 }
 
@@ -2901,13 +2921,19 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         switch (*kind) {
         case Kind::None:
         case Kind::CoreSurface:
+        case Kind::AmbientLightHid:
+        case Kind::PowerRoot:
+        case Kind::Baseband:
+        case Kind::NetworkStack:
+        case Kind::AesAccelerator:
+            // These client kinds have no method handler on the 32-bit path.
             break;
         case Kind::Display:
             dispatch(kernel_iokit::display::dispatch_connect_method,
                 shared_state, process);
             break;
-        // Baseband and IP appender services also use Generic.
         case Kind::Generic:
+        case Kind::IpAppender:
         case Kind::SerialMultiplexer:
             dispatch(kernel_iokit::baseband::dispatch_connect_method,
                 shared_state, process);

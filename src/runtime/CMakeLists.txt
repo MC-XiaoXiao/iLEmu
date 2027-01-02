@@ -2,6 +2,11 @@
 
 add_library(ilemu_runtime STATIC
     arm64_gles_bridge.cpp
+    arm64_metal_bridge.cpp
+    arm64_metal_objc.cpp
+    arm64_metal_resources.cpp
+    arm64_metal_commands.cpp
+    arm64_metal_workgroups.cpp
     arm64_host_gles.cpp
     arm64_gles_state.cpp
     arm64_gles_window.cpp
@@ -29,4 +34,5 @@ ilemu_configure_module(ilemu_runtime)
 target_link_libraries(ilemu_runtime
     PUBLIC iLEmu::foundation iLEmu::device_state iLEmu::graphics iLEmu::network
            iLEmu::debug
-    PRIVATE iLEmu::kernel iLEmu::crypto iLEmu::storage iLEmu::bluetooth)
+    PRIVATE iLEmu::kernel iLEmu::crypto iLEmu::storage iLEmu::bluetooth
+            iLEmu::telephony)

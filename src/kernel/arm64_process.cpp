@@ -56,9 +56,9 @@ namespace {
         process.credentials_changed = false;
     }
 
-    std::uint32_t capture_spawn_watchports(
+    std::uint32_t capture_spawn_ports(
         const std::shared_ptr<KernelSharedState>& state, std::uint32_t caller,
-        const Arm64SpawnAttributes& attributes,
+        const Arm64SpawnAttributes& attributes, bool replacing,
         std::shared_ptr<task_mig::SpawnWatchports>& watchports)
     {
         if (!attributes.mac_extensions.empty())
@@ -75,6 +75,19 @@ namespace {
             const std::lock_guard lock { state->mach_mutex };
             const mach_transport::PortCopyin copyin { *state, caller };
             for (const auto& action : attributes.port_actions) {
+                if (replacing && action.kind == Arm64SpawnPortAction::Kind::Special &&
+                    action.which == 4) { // TASK_BOOTSTRAP_PORT
+                    const auto object = action.port_name == xnu::ipc::null_name
+                        ? std::optional { xnu::ipc::null_name }
+                        : mach_support::resolve_name_with_right(*state, caller,
+                              action.port_name, xnu::ipc::Right::Send);
+                    if (!object)
+                        return error::invalid_argument;
+                    if (!held)
+                        held = std::make_shared<task_mig::SpawnWatchports>(state);
+                    held->set_bootstrap_locked(action.port_name, *object);
+                    continue;
+                }
                 if (action.kind != Arm64SpawnPortAction::Kind::Watch)
                     return error::not_supported;
                 if (action.port_name == xnu::ipc::null_name ||
@@ -155,8 +168,8 @@ Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
     const Arm64SpawnAttributes& attributes, bool replacing)
 {
     auto prepared = duplicate_process_files(replacing);
-    if (const auto status = capture_spawn_watchports(
-            shared_state_, pid(), attributes, prepared->watchports))
+    if (const auto status = capture_spawn_ports(
+            shared_state_, pid(), attributes, replacing, prepared->watchports))
         return { nullptr, status };
 
     // File actions use the same descriptor operations as a running kernel.
@@ -347,6 +360,11 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     prepared_exec_files_.reset();
     invalidate_wait_summary();
     kevent_waits_.clear();
+    workqueue_kqueue_.reset();
+    workqueue_idle_threads_.clear();
+    for (auto& [address, lock] : user_locks_)
+        drop_ulock_owner(lock);
+    user_locks_.clear();
     shared_region_.reset();
     clear_semaphore_waits();
     clear_mach_waits();
@@ -372,9 +390,12 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     update_process_image(request);
 
     std::lock_guard lock { shared_state_->mach_mutex };
+    clear_thread_vouchers_locked();
     kernel_iokit::graphics::retire_arm64_devices_locked(*shared_state_, pid());
-    if (watchports)
+    if (watchports) {
+        watchports->apply_bootstrap_locked(*process_);
         watchports->apply_locked(pid());
+    }
     std::vector<std::uint32_t> obsolete;
     const auto& registry = shared_state_->task_thread_port_objects;
     if (const auto task = registry.find(process_->pid);
@@ -444,7 +465,10 @@ Arm64SpawnResult Arm64DarwinKernel::create_child(AddressSpace64& child_memory,
     child.thread_disk_io_policies.clear();
     if (attributes)
         reset_credentials(child, *attributes, shared_state_->darwin_version);
+    std::uint64_t coalition = 0;
     const auto rollback = [&] {
+        if (coalition)
+            shared_state_->coalitions.leave(coalition, shared_state_->clock.now());
         const auto parent_entries = namespace_.entries(process_->pid);
         for (const auto& entry : parent_entries) {
             const auto task =
@@ -471,6 +495,13 @@ Arm64SpawnResult Arm64DarwinKernel::create_child(AddressSpace64& child_memory,
             return { nullptr, error::would_block };
         if (namespace_.contains_task(child_pid))
             return { nullptr, error::would_block };
+        if (shared_state_->darwin_version >= DarwinGeneration::Ios8) {
+            coalition = attributes && attributes->resource_coalition
+                ? attributes->resource_coalition
+                : shared_state_->processes.at(pid()).resource_coalition;
+            if (!shared_state_->coalitions.join(coalition, shared_state_->clock.now()))
+                return { nullptr, error::no_such_process };
+        }
         try {
             if (!mach_task_identity::inherit_child(
                     *shared_state_, *process_, child, true, attributes != nullptr)) {
@@ -489,7 +520,9 @@ Arm64SpawnResult Arm64DarwinKernel::create_child(AddressSpace64& child_memory,
         {
             const std::lock_guard lock { shared_state_->mach_mutex };
             const auto& parent = shared_state_->processes.at(process_->pid);
-            shared_state_->processes.at(child_pid).seatbelt_profile = parent.seatbelt_profile;
+            auto& record = shared_state_->processes.at(child_pid);
+            record.seatbelt_profile = parent.seatbelt_profile;
+            record.resource_coalition = coalition;
         }
         files.exchange_with(*kernel);
         return { std::move(kernel), 0 };
@@ -511,7 +544,7 @@ Arm64SpawnResult Arm64DarwinKernel::fork_process(AddressSpace64& child_memory,
     std::map<std::uint32_t, std::string> names;
     if (name != thread_names_.end())
         names.emplace(0, name->second);
-    auto directory = working_directory_;
+    auto directory = working_directory();
     KernelSharedState::ProcessRecord parent;
     {
         const std::lock_guard lock { shared_state_->mach_mutex };
@@ -679,6 +712,8 @@ void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
     record.arm64_pid_rusage.exit_task = Arm64PidRusage::collect(memory_, statistics);
     record.arm64_pid_rusage.exit_nanoseconds = shared_state_->clock.now();
     record.in_vfork = false;
+    if (record.resource_coalition && !record.exited)
+        shared_state_->coalitions.leave(record.resource_coalition, shared_state_->clock.now());
     record.exited = true;
     record.exit_status = process_->exit_status;
     record.termination_signal = process_->termination_signal;
@@ -702,6 +737,7 @@ void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
         shared_state_->sandbox_extensions->exit_process(process_->pid);
     kernel_iokit::graphics::retire_arm64_devices_locked(*shared_state_, pid());
     shared_state_->cancel_mach_sends_locked(process_->pid);
+    clear_thread_vouchers_locked();
     mach_support::terminate_task_ipc_space_locked(*shared_state_, process_->pid);
     shared_state_->note_io_event_transition();
 }
@@ -709,6 +745,7 @@ void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
 void Arm64DarwinKernel::update_process_image(const Arm64ProcessRequest& request)
 {
     working_directory_ = request.image.working_directory;
+    thread_working_directories_.clear();
     auto type = request.attributes.process_type;
     // Some launchers supply no apptype. Keep an explicit guest policy
     // authoritative, including an adaptive job with watchports.
@@ -722,7 +759,7 @@ void Arm64DarwinKernel::update_process_image(const Arm64ProcessRequest& request)
             type = DarwinProcessType::App;
     }
     process_->execution_policy->set_spawn_policy(
-        type, XnuQosTier::Unspecified, shared_state_->darwin_version);
+        type, request.attributes.qos_clamp, shared_state_->darwin_version);
     if (shared_state_->darwin_version == DarwinGeneration::Ios7 &&
         (type == DarwinProcessType::App || type == DarwinProcessType::TalApp ||
             type == DarwinProcessType::InteractiveDaemon)) {
@@ -738,8 +775,14 @@ void Arm64DarwinKernel::update_process_image(const Arm64ProcessRequest& request)
 
     auto& record = shared_state_->processes.at(process_->pid);
     if (request.start_suspended) {
-        ++record.task_user_stop_count;
-        ++record.task_legacy_stop_count;
+        // Darwin 15 kern_exec starts the image in SSTOP. SIGCONT releases
+        // this internal hold independently of any user task_suspend rights.
+        if (shared_state_->darwin_version >= DarwinGeneration::Ios9) {
+            record.signal_stopped = true;
+        } else {
+            ++record.task_user_stop_count;
+            ++record.task_legacy_stop_count;
+        }
     }
     record.command =
         std::filesystem::path(request.image.path).filename().string();

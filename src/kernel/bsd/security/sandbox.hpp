@@ -32,7 +32,6 @@ enum class CallResult {
     std::uint32_t operation, std::uint32_t argument, bool lane = false);
 
 inline constexpr std::uint32_t check_operation = 2U;
-inline constexpr std::size_t ios7_daemon_profile_size = 1482;
 inline constexpr std::uint32_t compiled_profile_operation = 0U;
 inline constexpr std::uint32_t named_profile_operation = 1U;
 inline constexpr std::uint32_t container_path_operation = 4U;
@@ -53,6 +52,9 @@ enum class Enforcement : std::uint32_t {
     VerifiedExecution = 1U << 6U,
 };
 
+[[nodiscard]] bool is_preferences_manager_locked(const KernelSharedState& state, std::uint32_t pid);
+[[nodiscard]] bool use_compatibility_provider(DarwinVersion version,
+    const std::filesystem::path& rootfs);
 void configure_arm64_enforcement_locked(KernelSharedState& state);
 
 [[nodiscard]] std::uint32_t enforce_locked(const KernelSharedState& state,
@@ -70,7 +72,7 @@ using FilePathQuery = std::function<std::uint32_t(
 [[nodiscard]] std::uint32_t check_arm64(AddressSpace64& memory,
     KernelSharedState& state, std::uint32_t caller, std::uint64_t argument,
     std::span<const AuditToken> authenticated_senders = { },
-    const FilePathQuery& check_file_path = { });
+    const FilePathQuery& check_file_path = { }, const std::filesystem::path& rootfs = {});
 [[nodiscard]] std::uint32_t container_path_arm64(AddressSpace64& memory,
     KernelSharedState& state, std::uint32_t caller, std::uint64_t argument);
 [[nodiscard]] std::uint32_t install_compiled_arm64(AddressSpace64& memory,
@@ -84,12 +86,14 @@ struct FirmwareProfileIdentity {
     std::string_view signing_identifier;
 };
 
-[[nodiscard]] const FirmwareProfileIdentity* ios7_compiled_profile(
-    std::span<const std::byte> declaration);
-[[nodiscard]] const FirmwareProfileIdentity* ios7_named_profile(std::string_view name);
-[[nodiscard]] std::shared_ptr<const SeatbeltProfile> load_ios7_named_profile(
+inline constexpr FirmwareProfileIdentity compiled_daemon_profile {
+    "com.apple.sandboxd", "com.apple.sandboxd"
+};
+[[nodiscard]] const FirmwareProfileIdentity* named_profile_identity(std::string_view name);
+[[nodiscard]] std::shared_ptr<const SeatbeltProfile> load_firmware_profile(
     const std::filesystem::path& rootfs, const PlatformTrustCache& trust,
-    std::string_view name);
+    std::string_view name, DarwinVersion version,
+    std::span<const std::byte> declaration, std::span<const std::byte> entitlements);
 
 } // namespace bsd::sandbox
 } // namespace ilemu

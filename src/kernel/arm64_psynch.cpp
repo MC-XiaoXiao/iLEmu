@@ -8,28 +8,11 @@
 #include "mach/support.hpp"
 
 #include <bit>
-#include <limits>
 
 namespace ilemu {
 namespace {
     constexpr std::uint32_t mutex_object_flag = 0x2000U;
     constexpr std::uint64_t nanoseconds_per_second = 1'000'000'000U;
-
-    std::uint64_t relative_deadline(const Cpu64& cpu, std::uint64_t seconds,
-        std::uint32_t nanoseconds)
-    {
-        const auto now = cpu.counter_ticks();
-        const auto frequency = cpu.counter_frequency();
-        constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
-        const auto fraction =
-            (nanoseconds * std::uint64_t { frequency } +
-                nanoseconds_per_second - 1U) /
-            nanoseconds_per_second;
-        if (fraction > maximum - now ||
-            seconds > (maximum - now - fraction) / frequency)
-            return maximum;
-        return now + seconds * frequency + fraction;
-    }
 } // namespace
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::psynch_call(

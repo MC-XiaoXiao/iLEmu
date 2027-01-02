@@ -36,14 +36,14 @@ void DarwinPthreadQosOverride::clear_peak_if_balanced() noexcept
 }
 
 void DarwinPthreadResourceQosOverrides::start(
-    std::uint32_t resource, std::optional<std::int32_t> priority)
+    std::uint64_t resource, std::optional<std::int32_t> priority)
 {
     auto& donation = resources_[resource];
     ++donation.count;
     donation.priority = std::max(donation.priority, priority);
 }
 
-void DarwinPthreadResourceQosOverrides::end(std::uint32_t resource)
+void DarwinPthreadResourceQosOverrides::end(std::uint64_t resource)
 {
     const auto found = resources_.find(resource);
     // XNU's resource removal is a no-op when no matching override exists.
@@ -59,7 +59,7 @@ void DarwinPthreadResourceQosOverrides::boost_dispatch(
 }
 
 void DarwinPthreadResourceQosOverrides::set_mutex(
-    std::uint32_t resource, std::optional<std::int32_t> priority)
+    std::uint64_t resource, std::optional<std::int32_t> priority)
 {
     if (priority)
         mutexes_.insert_or_assign(resource, *priority);

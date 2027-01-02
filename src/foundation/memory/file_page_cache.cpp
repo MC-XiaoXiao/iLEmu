@@ -26,6 +26,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/types.h>
@@ -2754,13 +2755,13 @@ std::optional<std::shared_ptr<GuestFileBacking>> FilePageCache::open_mapping(
 std::shared_ptr<FileMappingPreparation> FileMappingPreparation::begin(
     std::shared_ptr<FilePageCache> cache, const std::filesystem::path& path,
     std::uint64_t file_offset, std::uint64_t size, int source_descriptor,
-    bool defer_completion, std::uint64_t eof_alignment)
+    bool defer_completion, std::uint64_t eof_alignment, Extent extent)
 {
-    if (!cache)
+    if (!cache || (extent == Extent::LiveVnode && source_descriptor < 0))
         return { };
     auto preparation = cache->prepare_mapping(
         path, file_offset, size, std::nullopt, std::nullopt, { }, { }, { },
-        source_descriptor, defer_completion, eof_alignment);
+        source_descriptor, defer_completion, eof_alignment, extent);
     if (preparation)
         preparation->cache_ = std::move(cache);
     return preparation;
@@ -2803,7 +2804,8 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
     std::shared_ptr<const std::vector<std::byte>> immutable_snapshot,
     std::shared_ptr<const ImmutableFileView> immutable_file_view,
     std::shared_ptr<const GuestFileBacking> reusable_mapping,
-    int source_descriptor, bool defer_completion, std::uint64_t eof_alignment)
+    int source_descriptor, bool defer_completion, std::uint64_t eof_alignment,
+    FileMappingPreparation::Extent extent)
 {
     if (size == 0 || eof_alignment == 0 ||
         file_offset % guest_memory_page_size != 0) {
@@ -2878,14 +2880,17 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
     if (expected_generation && *expected_generation != generation) {
         return { };
     }
-    if (file_offset > file_size) {
-        return { };
-    }
-    const auto available = file_size - file_offset;
-    const auto remainder = available % eof_alignment;
-    const auto padding = remainder == 0 ? 0 : eof_alignment - remainder;
-    if (size > available && size - available > padding) {
-        return { };
+    const auto available =
+        file_offset < file_size ? file_size - file_offset : 0;
+    if (extent == FileMappingPreparation::Extent::LiveVnode) {
+        constexpr std::uint64_t limit = std::numeric_limits<off_t>::max();
+        if (file_offset > limit || size > limit - file_offset)
+            return { };
+    } else {
+        const auto remainder = available % eof_alignment;
+        const auto padding = remainder == 0 ? 0 : eof_alignment - remainder;
+        if (size > available && size - available > padding)
+            return { };
     }
     // An immutable view already carries the exact generation and content
     // identity. Use its content-addressed backing as the page-cache key and
@@ -3103,11 +3108,7 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
             if (!mapping->object_identity) {
                 mapping->object_identity = mapping->io_state;
                 owner = mapping->object_identity;
-            }
-            if (++file_object_insertions_since_prune_ >= 64U) {
-                std::erase_if(file_objects_,
-                    [](const auto& entry) { return entry.second.expired(); });
-                file_object_insertions_since_prune_ = 0;
+                maintain_file_objects_locked();
             }
         }
         return mapping;
@@ -3310,11 +3311,35 @@ std::shared_ptr<const GuestFileIoState> FilePageCache::retain_file_object(int de
     if (identity->file_descriptor < 0)
         return {};
     owner = identity;
-    if (++file_object_insertions_since_prune_ >= 64U) {
-        std::erase_if(file_objects_, [](const auto& entry) { return entry.second.expired(); });
-        file_object_insertions_since_prune_ = 0;
-    }
+    maintain_file_objects_locked();
     return identity;
+}
+
+void FilePageCache::maintain_file_objects_locked()
+{
+    if (++file_object_insertions_since_prune_ < 64U)
+        return;
+    file_object_insertions_since_prune_ = 0;
+
+    // A scan of many small files can leave one pager descriptor per file
+    // in the page LRU after munmap. When vnodes occupy a quarter of the host
+    // descriptor budget, drop private pages held only by the cache. Leave
+    // live mappings, shared writeback and descriptor-free snapshots alone.
+    struct rlimit limit {};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) == 0 &&
+        file_objects_.size() > limit.rlim_cur / 4) {
+        for (auto id = lru_.first; id != no_page;) {
+            const auto& entry = pages_[id];
+            const auto next = entry.newer;
+            if (!entry.key.immutable_snapshot && !entry.key.shared_vnode &&
+                entry.page.use_count() == 1) {
+                unlink_page_locked(lru_, id);
+                erase_indexed_page_locked(id);
+            }
+            id = next;
+        }
+    }
+    std::erase_if(file_objects_, [](const auto& entry) { return entry.second.expired(); });
 }
 
 void FilePageCache::reflect_truncate(const GuestFileGeneration& generation)

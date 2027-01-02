@@ -78,7 +78,10 @@ bool Arm64HostGles::window_call(AddressSpace64& memory, Arm64State& cpu,
         cpu.x[1] = call.format == 0x8d62 ? 0x4c353635U : surface_pixel_format_bgra;
         cpu.x[2] = 0;
     } else if (step == Step::Swap) {
-        cpu.x[1] = 1;
+        // publish_window has already made the IOSurface contents visible.
+        // Bit 0 requests a later producer signal for a detached scanout
+        // layer. There is no outstanding GPU work to signal here.
+        cpu.x[1] = 0;
     }
     cpu.pc = destination;
     cpu.x[30] = gateway_ + table_length * 4U;

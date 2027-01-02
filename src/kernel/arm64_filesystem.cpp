@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "kernel/arm64_darwin_kernel.hpp"
+#include "bsd/filesystem/catalog_reader.hpp"
 #include "bsd/filesystem/fsevents.hpp"
 
 #include "bsd/hfs_disk_device.hpp"
@@ -164,10 +165,10 @@ namespace {
     };
 
     std::uint8_t directory_entry_type(
-        const dirent& entry, std::filesystem::file_type type)
+        const bsd::CatalogReader::Entry& entry, std::filesystem::file_type type)
     {
-        if (entry.d_type != DT_UNKNOWN)
-            return entry.d_type;
+        if (entry.type != DT_UNKNOWN)
+            return entry.type;
 
         using enum std::filesystem::file_type;
         switch (type) {
@@ -480,8 +481,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getdirentries64(
         ::close(enumeration_fd);
         return ReturnValue::failure(error);
     }
-    if (initial != 0)
-        ::seekdir(directory.get(), static_cast<long>(initial));
+    bsd::CatalogReader catalog(directory.get(), static_cast<long>(initial),
+        !writable_guest_path(file->second.path));
 
     const auto capacity = std::min(args[2], maximum_directory_buffer);
     // Reuse storage for ordinary reads, without retaining a guest-sized
@@ -498,17 +499,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getdirentries64(
     std::filesystem::path child, parent;
     while (result.size() < capacity) {
         errno = 0;
-        const auto* entry = ::readdir(directory.get());
+        const auto* entry = catalog.next();
         if (!entry) {
             if (errno != 0)
                 return ReturnValue::failure(host_error());
             break;
         }
-        const auto next_position = ::telldir(directory.get());
+        const auto next_position = catalog.position();
         if (next_position < 0)
             return ReturnValue::failure(host_error());
 
-        const std::string_view name(entry->d_name);
+        const std::string_view name(entry->name);
         const auto& entry_path = [&]() -> const std::filesystem::path& {
             if (name == "." || (name == ".." && at_root))
                 return path;
@@ -778,6 +779,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::unmount_filesystem(
             return ReturnValue::failure(device_busy);
         if ((flags & mount_force) == 0 &&
             (on_mount(working_directory_.generic_string(), target) ||
+                std::ranges::any_of(thread_working_directories_,
+                    [&](const auto& entry) {
+                        return on_mount(entry.second.generic_string(), target);
+                    }) ||
                 std::ranges::any_of(files_, [&](const auto& file) {
                     return on_mount(file.second.guest_path, target);
                 }))) {

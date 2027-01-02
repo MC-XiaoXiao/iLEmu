@@ -5,6 +5,7 @@
 #include "arm64_memory_map.hpp"
 #include "connect_method.hpp"
 #include "device_tree.hpp"
+#include "display/arm64_swap_packet.hpp"
 #include "display/arm64_swap_wait.hpp"
 #include "display/backlight.hpp"
 #include "environment.hpp"
@@ -23,6 +24,7 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <utility>
 
 namespace ilemu::kernel_iokit {
@@ -34,6 +36,14 @@ namespace {
     using Iterator = KernelSharedState::IOKitIterator;
     using mach_support::read_little_word;
     using namespace darwin::mig_wire;
+
+    // LP64 extensions from device.defs (XNU 2782 and later).
+    constexpr std::uint32_t properties_bin = 2878;
+    constexpr std::uint32_t property_bin = 2879;
+    constexpr std::uint32_t matching_service_bin = 2880;
+    constexpr std::uint32_t matching_services_bin = 2881;
+    constexpr std::uint32_t notification_bin = 2884;
+    constexpr std::uint32_t inband_limit = 4096;
 
     void status_reply(KernelSharedState& state, Message& request,
         std::uint32_t id, std::uint32_t error)
@@ -80,6 +90,20 @@ namespace {
         return std::span { message.bytes }.subspan(matching_offset, size);
     }
 
+    // io_struct_inband_t has a count and data, without the offset
+    // or terminating NUL of the legacy MIG c_string argument.
+    std::vector<std::byte> binary_matching(std::span<const std::byte> bytes,
+        std::size_t offset, std::size_t& next)
+    {
+        if (offset + word_size > bytes.size())
+            return {};
+        const auto size = read_little_word(bytes, offset);
+        next = offset + word_size + size;
+        if (!size || size > inband_limit || size % word_size || next > bytes.size())
+            return {};
+        return matching_xml(bytes.subspan(offset + word_size, size));
+    }
+
     // The common transport has copied the LP64 descriptor and compacted its
     // 16-byte wire layout to the 12-byte internal layout.
     std::span<const std::byte> matching_dictionary(
@@ -121,7 +145,15 @@ namespace {
     void match_services(KernelSharedState& state, Message& request,
         std::uint32_t id, bool out_of_line, bool iterator)
     {
-        const auto dictionary = matching_dictionary(request, out_of_line);
+        std::vector<std::byte> converted;
+        auto dictionary = matching_dictionary(request, out_of_line);
+        if (id == matching_service_bin || id == matching_services_bin) {
+            std::size_t next {};
+            converted = binary_matching(request.bytes, message_header_size + ndr_record_size, next);
+            if (is_complex(request) || next != request.bytes.size())
+                return status_reply(state, request, id, darwin::mig::bad_arguments);
+            dictionary = converted;
+        }
         if (dictionary.empty()) {
             status_reply(state, request, id, darwin::mig::bad_arguments);
             return;
@@ -180,19 +212,35 @@ namespace {
             state, request, id, std::span { payload }.first(used_words)));
     }
 
-    void object_get_class(KernelSharedState& state, Message& request,
+    void object_name(KernelSharedState& state, Message& request,
         std::uint32_t id)
     {
         if (request.bytes.size() != message_header_size || is_complex(request))
             return status_reply(state, request, id, darwin::mig::bad_arguments);
 
         const auto object = request.destination;
+        constexpr auto get_name = xnu::mig::device::id(
+            xnu::mig::device::Routine::io_registry_entry_get_name);
         std::string_view name;
-        if (const auto service = state.iokit_services.find(object);
+        if (object == state.iokit_registry_root_object) {
+            name = id == get_name ? "Root" : "IORegistryEntry";
+        } else if (const auto service = state.iokit_services.find(object);
             service != state.iokit_services.end()) {
             name = service->second.class_name;
-        } else if (object == state.iokit_registry_root_object) {
-            name = "IORegistryEntry";
+            if (id == get_name) {
+                // Registry paths encode the entry as name@location. Nodes
+                // without a published name inherit their metaclass name.
+                const std::string_view path = service->second.registry_path;
+                const auto slash = path.rfind('/');
+                if (slash != path.npos) {
+                    const auto leaf = path.substr(slash + 1);
+                    const auto entry = leaf.substr(0, leaf.find('@'));
+                    if (!entry.empty())
+                        name = entry;
+                }
+            }
+        } else if (id == get_name) {
+            return status_reply(state, request, id, iokit_abi::bad_argument);
         } else if (state.iokit_interest_notifications.contains(object)) {
             name = "IOServiceMessageUserNotification";
         } else if (const auto iterator = state.iokit_iterators.find(object);
@@ -205,8 +253,63 @@ namespace {
             return status_reply(state, request, id, iokit_abi::not_found);
         constexpr auto argument =
             xnu::mig::device::io_object_get_class_arguments[1];
+        constexpr auto entry_name =
+            xnu::mig::device::io_registry_entry_get_name_arguments[1];
+        static_assert(argument.reply_offset == entry_name.reply_offset &&
+                      argument.wire_size == entry_name.wire_size);
         string_reply<argument.reply_offset, argument.wire_size>(
             state, request, id, name.substr(0, argument.wire_size - 1U));
+    }
+
+    void registry_create_iterator(KernelSharedState& state, Message& request,
+        std::uint32_t id)
+    {
+        constexpr auto plane_arg =
+            xnu::mig::device::io_registry_create_iterator_arguments[1];
+        const auto bytes = std::span<const std::byte> { request.bytes };
+        const auto plane = notification_argument(
+            bytes, plane_arg.request_count_offset, plane_arg.wire_size);
+        const auto offset = plane_arg.request_offset +
+            ((plane.size() + 3U) & ~std::size_t { 3 });
+        if (is_complex(request) || plane.empty() || bytes.size() != offset + word_size)
+            return status_reply(state, request, id, darwin::mig::bad_arguments);
+        const auto name = argument_string(plane);
+        const auto options = read_little_word(bytes, offset);
+        constexpr std::uint32_t recursive = 1, parents = 2;
+        if ((name != "IOService" && name != "IODeviceTree") ||
+            (options & ~(recursive | parents)))
+            return status_reply(state, request, id, iokit_abi::bad_argument);
+
+        // Snapshot the published tree in depth-first order. The registry
+        // root itself has no parents. Issuing entry ports grants neither
+        // property access nor permission to open the corresponding clients.
+        std::deque<std::uint32_t> entries;
+        if (!(options & parents)) {
+            std::map<std::uint32_t, std::vector<std::uint32_t>> children;
+            const auto root = state.iokit_registry_root_object;
+            for (const auto& [object, service] : state.iokit_services) {
+                const auto path = std::string_view { service.registry_path };
+                const auto separator = path.find(':');
+                const auto entry_plane = separator == path.npos
+                    ? std::string_view { "IOService" } : path.substr(0, separator);
+                if (entry_plane == name && object != root)
+                    children[service.parent_object ? service.parent_object : root].push_back(object);
+            }
+            std::vector<std::uint32_t> pending { root };
+            while (!pending.empty()) {
+                const auto next = pending.back();
+                pending.pop_back();
+                if (next != root) {
+                    entries.push_back(next);
+                    if (!(options & recursive))
+                        continue;
+                }
+                if (const auto it = children.find(next); it != children.end())
+                    pending.insert(pending.end(), it->second.rbegin(), it->second.rend());
+            }
+        }
+        reply_matching_iterator(state, request, id, std::move(entries),
+            std::nullopt, Iterator::Kind::Collection);
     }
 
     void registry_parent_iterator(
@@ -361,7 +464,11 @@ namespace {
         const auto after_type = type_offset + 4U + ((type.size() + 3U) & ~3U);
         auto refs_offset = after_type + 4U;
         std::span<const std::byte> dictionary;
-        if (out_of_line) {
+        std::vector<std::byte> converted;
+        if (id == notification_bin) {
+            converted = binary_matching(bytes, after_type, refs_offset);
+            dictionary = converted;
+        } else if (out_of_line) {
             if (request.ool_payloads.size() != 1 ||
                 bytes.size() < refs_offset ||
                 request.ool_payloads.front().descriptor_offset !=
@@ -374,6 +481,8 @@ namespace {
             dictionary = notification_argument(bytes, after_type + 4U, 512);
             refs_offset += 4U + ((dictionary.size() + 3U) & ~3U);
         }
+        if (refs_offset + word_size > bytes.size())
+            return bad_request();
         const auto refs = read_little_word(bytes, refs_offset);
         if (dictionary.empty() || refs > 8 ||
             refs_offset + 4U + 8U * refs != bytes.size())
@@ -454,14 +563,20 @@ namespace {
                kind == UserClient::AmbientLightHid;
     }
 
+    bool is_baseband_client(UserClient kind)
+    {
+        return kind == UserClient::Baseband || kind == UserClient::IpAppender;
+    }
+
     bool handles_client(const KernelSharedState& state, UserClient kind)
     {
         return kind == UserClient::Display ||
-               kind == UserClient::Baseband ||
+               is_baseband_client(kind) ||
                is_hid_event_client(kind) ||
                kind == UserClient::PowerRoot ||
                kind == UserClient::NetworkStack ||
                kind == UserClient::AppleKeyStore ||
+               kind == UserClient::AesAccelerator ||
                (kind == UserClient::CoreSurface && state.arm64_display) ||
                (kind == UserClient::GraphicsAccelerator &&
                    state.graphics_accelerator ==
@@ -558,7 +673,7 @@ namespace {
             return;
         }
         auto contents = serialize_registry_property_locked(
-            state, request.destination, argument_string(name), plane, options);
+            state, request.destination, argument_string(name), plane, options, id == property_bin);
         if (contents.empty()) {
             status_reply(state, request, id, iokit_abi::not_found);
             return;
@@ -730,11 +845,13 @@ namespace {
             port_reply(state, request, id, 0, iokit_abi::bad_argument);
             return;
         }
-        if (!seatbelt::can_open_locked(state, process.pid, kind)) {
+        if (!seatbelt::can_open_locked(state, process.pid, kind) ||
+            (kind == UserClient::AesAccelerator &&
+                !keybag::can_use_backup_key_locked(state, process.pid))) {
             port_reply(state, request, id, 0, iokit_abi::not_permitted);
             return;
         }
-        if (kind == UserClient::Baseband &&
+        if (is_baseband_client(kind) &&
             !state.baseband_device_state.available()) {
             port_reply(state, request, id, 0, iokit_abi::no_device);
             return;
@@ -765,16 +882,23 @@ namespace {
                 port_reply(state, request, id, 0, iokit_abi::unsupported);
                 return;
             }
+        } else if (is_hid_event_client(kind)) {
+            // IOHIDEventServicePlugIn uses either the default connection
+            // or the 'HIDD' user client for the native event queue.
+            if (type != 0 && type != hid::event_service_client) {
+                port_reply(state, request, id, 0, iokit_abi::bad_argument);
+                return;
+            }
         } else if (type !=
                    (kind == UserClient::Display
                            ? iokit_abi::mobile_framebuffer_service_type
                        : kind == UserClient::PowerRoot
                            ? iokit_abi::power_root_service_type
-                       : kind == UserClient::Baseband
+                       : is_baseband_client(kind)
                            ? baseband::arm64_connection_type
                        : kind == UserClient::NetworkStack
                            ? iokit_abi::network_stack_service_type
-                       : kind == UserClient::AppleKeyStore
+                       : kind == UserClient::AppleKeyStore || kind == UserClient::AesAccelerator
                            ? keybag::arm64_connection_type
                            : iokit_abi::core_surface_root_service_type)) {
             port_reply(state, request, id, 0, iokit_abi::bad_argument);
@@ -869,20 +993,29 @@ namespace {
             return display::MethodResult { iokit_abi::success, { token }, { } };
         }
         case Selector::SwapEnd: {
-            constexpr std::size_t packed_swap_size = 0x138;
+            constexpr auto packed_swap_size = display::scanout_size;
             constexpr std::size_t swap_token_offset = 0x18;
+            // The extended LP64 layout adds timestamp data before the
+            // token and layers. The scanout fields retain their offsets
+            // relative to the end of the packet in both layouts.
+            auto packet = std::span<const std::byte> { request.inband_input };
+            if (state.darwin_version >= DarwinGeneration::Ios8 && packet.size() == 0x1c0)
+                packet = packet.last(packed_swap_size);
+            if (packet.size() == display::extended_three_plane_size)
+                packet = packet.first(display::three_plane_size);
+            const bool three_plane = state.darwin_version >= DarwinGeneration::Ios9 &&
+                packet.size() == display::three_plane_size;
             const auto current =
                 state.iokit_display_connections.find(connection);
             if (request.scalar_input_count != 0 ||
-                request.inband_input.size() != packed_swap_size ||
+                (!three_plane && packet.size() != packed_swap_size) ||
                 current == state.iokit_display_connections.end() ||
                 current->second.pending_swap_token == 0 ||
-                read_little_word(request.inband_input, swap_token_offset) !=
+                read_little_word(packet, swap_token_offset) !=
                     current->second.pending_swap_token)
                 return error(iokit_abi::bad_argument);
             const auto result = state.arm64_display->submit_swap(
-                process.pid, connection, request.inband_input,
-                current->second.signaled_swap_layers);
+                process.pid, connection, packet, current->second.signaled_swap_layers);
             if (result == iokit_abi::success) {
                 current->second.pending_swap_token = 0;
                 current->second.signaled_swap_layers = 0;
@@ -933,12 +1066,12 @@ namespace {
         }
         const auto& input = request->out_of_line_input;
         const auto& output = request->out_of_line_output;
-        if (kind == UserClient::Baseband &&
+        if (is_baseband_client(kind) &&
             (input.address != 0 || output.address != 0)) {
             status_reply(state, message, id, iokit_abi::ipc_error);
             return;
         }
-        if (kind == UserClient::AppleKeyStore &&
+        if ((kind == UserClient::AppleKeyStore || kind == UserClient::AesAccelerator) &&
             (input.address != 0 || input.size != 0 ||
                 output.address != 0 || output.size != 0)) {
             status_reply(state, message, id, iokit_abi::bad_argument);
@@ -949,7 +1082,7 @@ namespace {
         // directions.
         const bool surface_values =
             kind == UserClient::CoreSurface && transferred_surface == 0 &&
-            request->selector >= 11 && request->selector <= 13;
+            request->selector >= 9 && request->selector <= 13;
         const auto maximum =
             surface_values ? Arm64DisplayResources::maximum_value_bytes
                            : iokit_abi::connect_method::maximum_inband_size;
@@ -1007,7 +1140,7 @@ namespace {
             result = display::MethodResult { hid_result.return_code,
                 std::move(hid_result.scalar_output),
                 std::move(hid_result.inband_output) };
-        } else if (kind == UserClient::Baseband) {
+        } else if (is_baseband_client(kind)) {
             auto control = baseband::dispatch_arm64_connect_method_locked(
                 state, process, message.destination, request->selector,
                 scalars, request->inband_input, request->scalar_output_capacity,
@@ -1015,21 +1148,18 @@ namespace {
             result = display::MethodResult { control.return_code,
                 std::move(control.scalar_output),
                 std::move(control.inband_output) };
+        } else if (kind == UserClient::AesAccelerator) {
+            auto method = keybag::dispatch_arm64_aes_method_locked(memory, state, process.pid,
+                request->selector, scalars, request->inband_input,
+                request->scalar_output_capacity, output_capacity);
+            result = display::MethodResult { method.return_code, {}, std::move(method.inband_output) };
         } else if (kind == UserClient::AppleKeyStore) {
-            if (request->selector == keybag::init_user_client_selector ||
-                request->selector == keybag::get_device_lock_state_selector ||
-                request->selector == keybag::copy_keybag_uuid_selector) {
-                auto device_state = keybag::dispatch_device_state_method_locked(
-                    state, request->selector, scalars, request->inband_input,
-                    request->scalar_output_capacity, output_capacity);
-                if (!device_state) {
-                    status_reply(state, message, id, iokit_abi::bad_argument);
-                    return;
-                }
-                result = display::MethodResult { device_state->return_code,
-                    std::move(device_state->scalar_output),
-                    std::move(device_state->inband_output) };
-            }
+            auto method = keybag::dispatch_connect_method_locked(state, process,
+                message.destination, request->selector, scalars, request->inband_input,
+                request->scalar_output_capacity, output_capacity);
+            if (method)
+                result = display::MethodResult { method->return_code,
+                    std::move(method->scalar_output), std::move(method->inband_output) };
         } else if (kind == UserClient::GraphicsAccelerator) {
             const auto type = state.iokit_connections.at(message.destination).type;
             const bool acquires_gpu_resources =
@@ -1104,14 +1234,16 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
 {
     namespace device_mig = xnu::mig::device;
     constexpr std::uint32_t matching_service_ool = 2874;
+    constexpr std::uint32_t io_server_version = 2877;
     constexpr std::uint32_t set_notification_port_lp64 = 2867;
     constexpr std::uint32_t matching_notification_lp64 = 2868;
     constexpr std::uint32_t interest_notification_lp64 = 2869;
     constexpr std::uint32_t matching_notification_ool_lp64 = 2870;
     const auto id = read_little_word(request.bytes, header_identifier_offset);
     const auto object = request.destination;
-    if (id == device_mig::id(device_mig::Routine::io_object_get_class)) {
-        object_get_class(state, request, id);
+    if (id == device_mig::id(device_mig::Routine::io_object_get_class) ||
+        id == device_mig::id(device_mig::Routine::io_registry_entry_get_name)) {
+        object_name(state, request, id);
         return true;
     }
     constexpr auto all_properties =
@@ -1119,20 +1251,24 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     constexpr auto property_bytes =
         device_mig::id(device_mig::Routine::io_registry_entry_get_property_bytes);
     constexpr auto options_object = mach_task_identity::initial_io_registry_options_name;
-    const bool registry_entry = seatbelt::reads_properties(id) &&
+    if (id >= properties_bin && id <= notification_bin &&
+        state.darwin_version < DarwinGeneration::Ios8)
+        return false;
+    const bool read_all = id == all_properties || id == properties_bin;
+    const bool registry_entry = (seatbelt::reads_properties(id) || read_all || id == property_bin) &&
         (state.iokit_services.contains(object) ||
             object == state.iokit_registry_root_object ||
-            ((id == all_properties || id == property_bytes) && object == options_object));
+            ((read_all || id == property_bytes || id == property_bin) && object == options_object));
     const bool connection = state.iokit_connections.contains(object);
     if (registry_entry && !seatbelt::can_read_locked(state, process.pid)) {
         status_reply(state, request, id, iokit_abi::not_permitted);
         return true;
     }
-    if (id == all_properties) {
+    if (read_all) {
         if (request.bytes.size() != message_header_size || is_complex(request)) {
             status_reply(state, request, id, darwin::mig::bad_arguments);
         } else if (auto properties =
-                       serialize_registry_properties_locked(state, object, options_object)) {
+                       serialize_registry_properties_locked(state, object, options_object, id == properties_bin)) {
             property_reply(state, request, id, std::move(properties->bytes));
         } else {
             status_reply(state, request, id, iokit_abi::bad_argument);
@@ -1188,6 +1324,24 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     }
     if (object == mach_task_identity::initial_io_master_name) {
         switch (id) {
+        case device_mig::id(device_mig::Routine::io_registry_create_iterator):
+            registry_create_iterator(state, request, id);
+            return true;
+        case io_server_version: {
+            if (state.darwin_version < DarwinGeneration::Ios8)
+                return false;
+            if (request.bytes.size() != message_header_size || is_complex(request)) {
+                status_reply(state, request, id, darwin::mig::bad_arguments);
+                return true;
+            }
+            // device.defs returns IOKIT_SERVER_VERSION as a packed uint64_t.
+            const auto version = state.darwin_version >= DarwinGeneration::Ios9
+                ? 20150715U : 20140421U;
+            static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(state, request,
+                id, std::array { 0U, 1U, iokit_abi::success, version, 0U }));
+            return true;
+        }
+        case notification_bin:
         case matching_notification_lp64:
         case matching_notification_ool_lp64:
             match_with_notification(state, process, request, id,
@@ -1195,25 +1349,36 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
             return true;
         case static_cast<std::uint32_t>(
             Routine::ServiceGetMatchingServiceAfterVariableOutput):
+        case matching_service_bin:
         case matching_service_ool:
             match_services(
                 state, request, id, id == matching_service_ool, false);
             return true;
+        case matching_services_bin:
         case static_cast<std::uint32_t>(Routine::ServiceGetMatchingServices):
         case device_mig::id(
             device_mig::Routine::io_service_get_matching_services_ool):
             match_services(state, request, id,
-                id != static_cast<std::uint32_t>(
-                          Routine::ServiceGetMatchingServices),
+                id == device_mig::id(device_mig::Routine::io_service_get_matching_services_ool),
                 true);
             return true;
         }
     }
-    if (const auto iterator = state.iokit_iterators.find(object);
-        iterator != state.iokit_iterators.end() &&
-        id == static_cast<std::uint32_t>(Routine::IteratorNext)) {
-        if (request.bytes.size() != message_header_size) {
+    constexpr auto is_valid =
+        device_mig::id(device_mig::Routine::io_iterator_is_valid);
+    if (id == static_cast<std::uint32_t>(Routine::IteratorNext) ||
+        id == is_valid) {
+        const auto iterator = state.iokit_iterators.find(object);
+        if (request.bytes.size() != message_header_size ||
+            is_complex(request)) {
             status_reply(state, request, id, darwin::mig::bad_arguments);
+        } else if (iterator == state.iokit_iterators.end()) {
+            status_reply(state, request, id, iokit_abi::bad_argument);
+        } else if (id == is_valid) {
+            // Each iterator owns its snapshot. Consuming the last element
+            // exhausts it without invalidating the collection.
+            static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(state,
+                request, id, std::array { 0U, 1U, iokit_abi::success, 1U }));
         } else if (iterator->second.pending.empty()) {
             port_reply(state, request, id, 0);
         } else if (port_reply(state, request, id, iterator->second.pending.front())) {
@@ -1277,10 +1442,9 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
         register_interest(state, process, request, id, service_plane);
         return true;
     }
-    if ((id == property || id == recursive_property) &&
-        (service != state.iokit_services.end() ||
-            object == state.iokit_registry_root_object)) {
-        registry_property(state, request, id, id == recursive_property);
+    if ((id == property || id == recursive_property || id == property_bin) &&
+        registry_entry) {
+        registry_property(state, request, id, id != property);
         return true;
     }
     if (service != state.iokit_services.end()) {
@@ -1317,8 +1481,11 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     if (is_hid_event_client(kind) &&
         hid::dispatch_arm64_request_locked(memory, state, process, request, id))
         return true;
-    if (kind == UserClient::Display && id == set_notification_port_lp64) {
-        register_notification_port(state, process, request, id);
+    if (id == set_notification_port_lp64) {
+        if (kind == UserClient::Display)
+            register_notification_port(state, process, request, id);
+        else
+            status_reply(state, request, id, iokit_abi::unsupported);
         return true;
     }
     if (kind == UserClient::GraphicsAccelerator &&
@@ -1337,8 +1504,8 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
         return true;
     }
     if (id == static_cast<std::uint32_t>(Routine::ServiceClose)) {
-        if (kind == UserClient::Baseband || kind == UserClient::NetworkStack ||
-            kind == UserClient::AppleKeyStore) {
+        if (is_baseband_client(kind) || kind == UserClient::NetworkStack ||
+            kind == UserClient::AppleKeyStore || kind == UserClient::AesAccelerator) {
             if (request.bytes.size() != message_header_size ||
                 is_complex(request)) {
                 status_reply(state, request, id, darwin::mig::bad_arguments);

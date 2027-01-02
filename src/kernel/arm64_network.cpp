@@ -36,6 +36,7 @@ namespace {
 
     namespace error = darwin::error;
     namespace socket_abi = darwin::socket;
+    namespace ctl = darwin::kernel_control;
     constexpr std::uint32_t not_socket = 38;
     constexpr std::uint32_t message_too_large = 40;
     constexpr std::uint32_t inappropriate_protocol = 41;
@@ -73,6 +74,39 @@ namespace {
     constexpr std::array<std::byte, 16> unnamed_unix_peer {
         std::byte { 16 }, static_cast<std::byte>(socket_abi::local)
     };
+
+    std::uint32_t connect_control_socket(
+        Arm64SocketDescription& socket, std::vector<std::byte> address)
+    {
+        struct ControlAddress {
+            std::uint8_t length;
+            std::uint8_t family;
+            std::uint16_t system;
+            std::uint32_t identifier;
+            std::uint32_t unit;
+            std::array<std::uint32_t, ctl::socket_address_reserved_count>
+                reserved;
+        } peer;
+        static_assert(sizeof(peer) == ctl::socket_address_size);
+        if (address.size() != sizeof(peer))
+            return error::invalid_argument;
+        std::memcpy(&peer, address.data(), sizeof(peer));
+        if (peer.length != sizeof(peer) ||
+            peer.family != ctl::protocol_family_system ||
+            peer.system != ctl::system_address_control ||
+            std::ranges::any_of(
+                peer.reserved, [](auto word) { return word != 0; }))
+            return error::invalid_argument;
+        if (!bsd::kernel_control::name_for_identifier(peer.identifier))
+            return error::no_entry;
+        const std::lock_guard lock { socket.control->mutex };
+        if (socket.control->peer)
+            return already_connected;
+        socket.control->peer =
+            bsd::kernel_control::Address { peer.identifier, peer.unit };
+        socket.peer_address = std::move(address);
+        return 0;
+    }
 
     void post_apple80211_event_locked(KernelSharedState& shared,
         std::uint32_t code, std::optional<std::uint32_t> status = {})
@@ -256,6 +290,15 @@ std::uint32_t Arm64DarwinKernel::check_socket_endpoint_locked(const NetworkSocke
 std::optional<Arm64DarwinKernel::SocketReady>
 Arm64DarwinKernel::socket_kevent_ready(const NetworkSocket& socket, bool read) const
 {
+    if (const auto& control = socket.control) {
+        const std::lock_guard lock { control->mutex };
+        if (!read)
+            return SocketReady { };
+        if (!control->pending_bytes())
+            return std::nullopt;
+        return SocketReady { control->pending_bytes(), false,
+            control->read_generation };
+    }
     if (socket.system_events) {
         if (!read)
             return std::nullopt;
@@ -268,6 +311,14 @@ Arm64DarwinKernel::socket_kevent_ready(const NetworkSocket& socket, bool read) c
     }
     if (const auto& listener = socket.unix_listener) {
         std::lock_guard lock { shared_state_->socket_mutex };
+        if (socket.type == socket_abi::datagram) {
+            if (!read)
+                return SocketReady {};
+            if (socket.local_datagrams.empty())
+                return std::nullopt;
+            return SocketReady { static_cast<std::int64_t>(socket.local_datagrams.front().size()),
+                false, socket.datagram_generation };
+        }
         if (listener->queue_limit != 0) {
             if (!read || listener->pending_endpoints.empty())
                 return std::nullopt;
@@ -438,6 +489,21 @@ std::optional<Arm64DarwinKernel::ReturnValue> Arm64DarwinKernel::receive_socket_
         }
         return ReturnValue { .first = transferred };
     };
+    if (const auto& control = socket.control) {
+        const std::lock_guard lock { control->mutex };
+        if (!control->peer)
+            return ReturnValue::failure(error::not_connected);
+        const auto bytes = control->next();
+        if (bytes.empty())
+            return std::nullopt;
+        const auto count = std::min(wait.length, bytes.size());
+        if (!memory_.copy_to_user(wait.address, bytes.first(count)))
+            return ReturnValue::failure(error::bad_address);
+        const auto result = copy_source(count, socket.peer_address);
+        if (!result.error && !wait.peek)
+            control->consume();
+        return result;
+    }
     if (socket.system_events) {
         const std::lock_guard lock { shared_state_->socket_mutex };
         auto& subscription = *socket.system_events;
@@ -471,11 +537,10 @@ std::optional<Arm64DarwinKernel::ReturnValue> Arm64DarwinKernel::receive_socket_
         return copy_source(datagram->bytes.size(), datagram->source_address);
     }
 
-    auto& endpoint = *socket.local_endpoint;
     std::lock_guard lock { shared_state_->socket_mutex };
     if (socket.type == socket_abi::datagram) {
         if (socket.local_datagrams.empty())
-            return endpoint.local_read_open() ? std::nullopt
+            return !socket.local_endpoint || socket.local_endpoint->local_read_open() ? std::nullopt
                                               : std::optional(ReturnValue { });
         const auto& packet = socket.local_datagrams.front();
         const auto count = std::min(wait.length, packet.size());
@@ -483,11 +548,15 @@ std::optional<Arm64DarwinKernel::ReturnValue> Arm64DarwinKernel::receive_socket_
             return ReturnValue::failure(error::bad_address);
         if (!wait.peek) {
             socket.local_datagrams.pop_front();
-            ++endpoint.description->lifetime->readiness_generation;
+            if (socket.local_endpoint)
+                ++socket.local_endpoint->description->lifetime->readiness_generation;
+            else if (socket.unix_listener)
+                ++*socket.unix_listener->readiness_generation;
         }
         return copy_source(count, unnamed_unix_peer);
     }
 
+    auto& endpoint = *socket.local_endpoint;
     auto& queue = endpoint.receive_queue();
     const bool eof = !endpoint.local_read_open() || !endpoint.peer_write_open();
     if (wait.peek) {
@@ -537,7 +606,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read_socket(
     if (socket->pipe && (socket->status & darwin::open_flag::access_mode) ==
                             darwin::open_flag::write_only)
         return ReturnValue::failure(error::bad_file_descriptor);
-    if (!socket->local_endpoint && !socket->udp && !socket->host && !socket->system_events)
+    if (!socket->local_endpoint && !socket->udp && !socket->host &&
+        !socket->system_events && !socket->control &&
+        !(socket->unix_listener && socket->type == socket_abi::datagram))
         return ReturnValue::failure(error::not_connected);
     const auto flags = static_cast<std::uint32_t>(args[3]);
     if ((flags & ~(socket_abi::message_peek | socket_abi::message_dont_wait)) != 0)
@@ -628,15 +699,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::send_local_socket(
     if (const auto denied = check_socket_endpoint(socket, "network-outbound", true))
         return ReturnValue::failure(denied);
     const auto count = bytes.size();
-    const auto& endpoint = *socket.local_endpoint;
     std::lock_guard lock { shared_state_->socket_mutex };
-    if (!endpoint.local_write_open())
+    if (socket.local_endpoint && !socket.local_endpoint->local_write_open())
         return ReturnValue::failure(error::broken_pipe);
     if (socket.type == socket_abi::datagram) {
         if (count > local_datagram_maximum)
             return ReturnValue::failure(message_too_large);
         const auto peer = socket.datagram_peer.lock();
-        if (!peer || !endpoint.peer_read_open())
+        if (!peer || (socket.local_endpoint && !socket.local_endpoint->peer_read_open()))
             return ReturnValue::failure(error::not_connected);
         std::size_t pending = 0;
         for (const auto& packet : peer->local_datagrams)
@@ -645,14 +715,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::send_local_socket(
             return ReturnValue::failure(no_buffer_space);
         peer->local_datagrams.push_back(std::move(bytes));
         ++peer->datagram_generation;
+        if (peer->unix_listener)
+            ++*peer->unix_listener->readiness_generation;
     } else {
-        const auto queue = endpoint.send_queue();
+        const auto queue = socket.local_endpoint->send_queue();
         if (!queue)
             return ReturnValue::failure(error::broken_pipe);
         queue->bytes.insert(queue->bytes.end(), bytes.begin(), bytes.end());
     }
-    endpoint.note_sender(process_->pid);
-    ++endpoint.description->lifetime->readiness_generation;
+    if (socket.local_endpoint) {
+        socket.local_endpoint->note_sender(process_->pid);
+        ++socket.local_endpoint->description->lifetime->readiness_generation;
+    }
     shared_state_->note_io_event_transition();
     return { .first = count };
 }
@@ -664,7 +738,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write_socket(
     if (socket.pipe && (socket.status & darwin::open_flag::access_mode) ==
                            darwin::open_flag::read_only)
         return ReturnValue::failure(error::bad_file_descriptor);
-    if (!socket.local_endpoint)
+    if (socket.control) {
+        if (const auto denied =
+                check_socket_endpoint(socket, "network-outbound", true))
+            return ReturnValue::failure(denied);
+        if (const auto failure = socket.control->send(
+                bytes, *shared_state_, process_->effective_uid == 0))
+            return ReturnValue::failure(failure);
+        return { .first = bytes.size() };
+    }
+    if (!socket.local_endpoint && socket.datagram_peer.expired())
         return ReturnValue::failure(socket.family == socket_abi::local
                                        ? error::not_connected
                                        : error::not_supported);
@@ -829,7 +912,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::local_bind_or_connect(
     const auto key = host.generic_string();
 
     if (binding) {
-        if (socket.type != stream)
+        if (socket.type != stream && socket.type != datagram)
             return ReturnValue::failure(error::not_supported);
         if (socket.unix_listener || socket.local_endpoint)
             return ReturnValue::failure(error::invalid_argument);
@@ -861,6 +944,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::local_bind_or_connect(
         listener->options = socket.options;
         listener->address = address;
         listener->queue_limit = 0;
+        if (socket.type == datagram)
+            listener->datagram_receiver = sockets_.at(fd).socket;
         std::lock_guard socket_lock { shared_state_->socket_mutex };
         const auto [node, inserted] = shared_state_->unix_socket_nodes.try_emplace(
             key, process_->effective_uid, process_->effective_gid,
@@ -905,6 +990,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::local_bind_or_connect(
                               ? nullptr : registration->second.lock();
     if (!listener)
         return ReturnValue::failure(connection_refused);
+    if (const auto receiver = listener->datagram_receiver.lock()) {
+        if (socket.type != datagram)
+            return ReturnValue::failure(inappropriate_protocol);
+        socket.datagram_peer = receiver;
+        socket.peer_address = listener->address;
+        socket.peer_guest_path = std::move(canonical);
+        return {};
+    }
     if (socket.type != stream)
         return ReturnValue::failure(inappropriate_protocol);
     if (listener->pending_endpoints.size() >= listener->queue_limit)
@@ -1065,16 +1158,75 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::descriptor_ioctl(
         return disk_ioctl(args);
     if (socket->second.socket->system_events)
         return system_event_ioctl(*socket->second.socket, args);
+    if (socket->second.socket->control)
+        return control_socket_ioctl(*socket->second.socket, args);
 
     const auto& description = *socket->second.socket;
     const auto command = static_cast<std::uint32_t>(args[1]);
     if (description.pipe || (description.family != net::address_family_inet &&
-            description.family != net::address_family_inet6) ||
-        (command != get_media64 && command != get_apple80211_64 &&
-            command != set_apple80211_64))
+            description.family != net::address_family_inet6))
         return ReturnValue::failure(error::inappropriate_ioctl);
 
     const auto address = args[2];
+    constexpr std::uint32_t get_flags = 0xc0206911U; // SIOCGIFFLAGS
+    constexpr std::uint32_t set_flags = 0x80206910U; // SIOCSIFFLAGS
+    constexpr std::uint32_t add_ipv4 = 0x8040691aU; // SIOCAIFADDR
+    constexpr std::uint32_t add_ipv6 = 0x8080691aU; // SIOCAIFADDR_IN6_64
+    if (command == get_flags || command == set_flags || command == add_ipv4 || command == add_ipv6) {
+        // Only mutate the virtual loopback interface. Radio state belongs
+        // to the link backend, including when networking is isolated.
+        if (command != get_flags && (process_->effective_uid != 0 ||
+                check_socket_endpoint(description, "file-ioctl", false) != 0))
+            return ReturnValue::failure(error::operation_not_permitted);
+        std::array<std::byte, 128> request {};
+        const auto length = (command >> 16U) & 0x1fffU;
+        if (!memory_.copy_out(address, std::span { request }.first(length)))
+            return ReturnValue::failure(error::bad_address);
+        const auto* text = reinterpret_cast<const char*>(request.data());
+        const std::string name { text, strnlen(text, interface_name_capacity) };
+        std::unique_lock lock { shared_state_->network_mutex };
+        const auto entry = shared_state_->network_interfaces.find(name);
+        if (entry == shared_state_->network_interfaces.end())
+            return ReturnValue::failure(error::no_such_device_or_address);
+        auto& interface = entry->second;
+        if (command == get_flags) {
+            const auto flags = interface.flags;
+            lock.unlock();
+            return memory_.write16(address + 16, flags)
+                ? ReturnValue {} : ReturnValue::failure(error::bad_address);
+        }
+        if (interface.type != net::interface_type_loopback)
+            return ReturnValue::failure(error::not_supported);
+        if (command == set_flags) {
+            std::uint16_t requested;
+            std::memcpy(&requested, request.data() + 16, sizeof(requested));
+            constexpr auto immutable = net::interface_flags_kernel_managed | net::interface_flag_loopback;
+            interface.flags = static_cast<std::uint16_t>(
+                (interface.flags & immutable) | (requested & ~immutable));
+            return {};
+        }
+        const bool ipv6 = command == add_ipv6;
+        const auto family = ipv6 ? net::address_family_inet6 : net::address_family_inet;
+        if (description.family != family || std::to_integer<unsigned>(request[17]) != family ||
+            std::to_integer<unsigned>(request[16]) != (ipv6 ? 28U : 16U))
+            return ReturnValue::failure(error::invalid_argument);
+        const auto copy_field = [&](auto& destination, std::size_t offset) {
+            std::copy_n(request.data() + offset, destination.size(), destination.begin());
+        };
+        if (ipv6) {
+            copy_field(interface.ipv6_address, 16);
+            copy_field(interface.ipv6_netmask, 72);
+            interface.has_ipv6 = true;
+        } else {
+            copy_field(interface.ipv4_address, 16);
+            copy_field(interface.ipv4_broadcast, 32);
+            copy_field(interface.ipv4_netmask, 48);
+            interface.has_ipv4 = true;
+        }
+        return {};
+    }
+    if (command != get_media64 && command != get_apple80211_64 && command != set_apple80211_64)
+        return ReturnValue::failure(error::inappropriate_ioctl);
     const auto size = command == get_media64 ? media_request_size : apple80211_request_size;
     const auto access = command == set_apple80211_64
         ? MemoryPermission::Read : MemoryPermission::Read | MemoryPermission::Write;
@@ -1094,7 +1246,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::descriptor_ioctl(
         media = interface->second.media_type;
         flags = interface->second.flags;
     }
-    if (device_.identity.board_config != "N51AP" || media != net::media_type_ieee80211)
+    if (!shared_state_->arm64_wifi_state || media != net::media_type_ieee80211)
         return ReturnValue::failure(error::not_supported);
 
     if (command != get_media64) {
@@ -1197,6 +1349,47 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_ioctl(
     return { };
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::control_socket_ioctl(
+    NetworkSocket& socket, const Arguments& args)
+{
+    const auto address = args[2];
+    switch (static_cast<std::uint32_t>(args[1])) {
+    case ctl::ioctl_get_info: {
+        std::array<char, ctl::maximum_name_size> name;
+        if (!memory_.copy_out(address + ctl::control_info_name_offset,
+                std::as_writable_bytes(std::span { name })))
+            return ReturnValue::failure(error::bad_address);
+        const auto end = std::ranges::find(name, '\0');
+        if (end == name.begin() || end == name.end())
+            return ReturnValue::failure(error::invalid_argument);
+        const auto identifier = bsd::kernel_control::identifier_for_name(
+            std::string_view { name.begin(), end });
+        if (!identifier)
+            return ReturnValue::failure(error::no_entry);
+        if (memory_.write32(
+                address + ctl::control_info_identifier_offset, *identifier))
+            return { };
+        break;
+    }
+    case socket_abi::ioctl_pending_bytes: {
+        const std::lock_guard lock { socket.control->mutex };
+        if (memory_.write32(address, socket.control->pending_bytes()))
+            return { };
+        break;
+    }
+    case socket_abi::ioctl_non_block:
+        if (const auto enabled = memory_.read32(address)) {
+            socket.status = (socket.status & ~darwin::open_flag::non_block) |
+                            (*enabled ? darwin::open_flag::non_block : 0U);
+            return { };
+        }
+        break;
+    default:
+        return ReturnValue::failure(error::inappropriate_ioctl);
+    }
+    return ReturnValue::failure(error::bad_address);
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::system_event_ioctl(
     NetworkSocket& socket, const Arguments& args)
 {
@@ -1258,14 +1451,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
         const auto family = static_cast<std::uint32_t>(args[0]);
         const auto type = static_cast<std::uint32_t>(args[1]);
         const auto protocol = static_cast<std::uint32_t>(args[2]);
-        const bool system_events = family == darwin::kernel_control::protocol_family_system &&
-            device_.identity.board_config == "N51AP";
+        const bool system = family == ctl::protocol_family_system;
+        const bool control = system && protocol == ctl::protocol_control;
         const bool ip = family == darwin::network::address_family_inet ||
                         family == darwin::network::address_family_inet6;
-        if (system_events) {
-            if (type != raw)
+        if (system) {
+            if (type != (control ? datagram : raw))
                 return ReturnValue::failure(unsupported_socket_type);
-            if (protocol != darwin::kernel_control::protocol_event)
+            if (!control && protocol != ctl::protocol_event)
                 return ReturnValue::failure(error::protocol_not_supported);
         } else {
             if (!ip && family != local)
@@ -1283,7 +1476,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
         auto socket = std::make_shared<NetworkSocket>();
         socket->family = family;
         socket->type = type;
-        if (system_events) {
+        if (control) {
+            socket->control =
+                std::make_unique<bsd::kernel_control::Endpoint>(type);
+        } else if (system) {
             const std::lock_guard lock { shared_state_->socket_mutex };
             const auto next = shared_state_->next_kernel_event_identifier;
             socket->system_events.emplace(Arm64SocketDescription::SystemEvents {});
@@ -1343,6 +1539,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
         const auto operation = binding ? "network-bind" : "network-outbound";
         if (const auto denied = check_socket_endpoint(socket, operation, false))
             return ReturnValue::failure(denied);
+        if (socket.control)
+            return ReturnValue::failure(
+                binding ? error::operation_not_supported
+                        : connect_control_socket(socket, std::move(address)));
         if (socket.host) {
             if (!binding) {
                 const auto connected = socket.host->connect(address);
@@ -1470,7 +1670,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
     case 32: { // getsockname
         const bool peer = number == 31;
         std::vector<std::byte> address;
-        if (socket.host) {
+        if (socket.control) {
+            if (!peer)
+                return ReturnValue::failure(error::operation_not_supported);
+            const std::lock_guard lock { socket.control->mutex };
+            address = socket.peer_address;
+        } else if (socket.host) {
             auto result = peer ? socket.host->peer_address()
                                : socket.host->local_address();
             if (const auto error_code = host_error(result))
@@ -1511,6 +1716,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
         if (!memory_.copy_out(args[1], bytes) ||
             (!address.empty() && !memory_.copy_out(args[4], address)))
             return ReturnValue::failure(error::bad_address);
+        if (socket.control)
+            return address.empty() ? write_socket(fd, std::move(bytes))
+                                   : ReturnValue::failure(already_connected);
         if (socket.family != local) {
             if (const auto denied = check_socket_endpoint(socket, "network-outbound", true))
                 return ReturnValue::failure(denied);
@@ -1521,7 +1729,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
                 return ReturnValue::failure(error_code);
             return { .first = result.transferred };
         }
-        if (socket.local_endpoint) {
+        if (socket.local_endpoint || (socket.family == local && socket.type == datagram)) {
+            if (!address.empty() && !socket.local_endpoint && socket.datagram_peer.expired()) {
+                // sendto resolves a destination for this datagram only.
+                NetworkSocket sender;
+                sender.family = local;
+                sender.type = datagram;
+                if (address.size() < socket_address_header_size)
+                    return ReturnValue::failure(error::invalid_argument);
+                const auto result = local_bind_or_connect(sender, fd, false, std::move(address));
+                return result.error ? result : send_local_socket(sender, std::move(bytes));
+            }
             if (!address.empty())
                 return ReturnValue::failure(already_connected);
             return send_local_socket(socket, std::move(bytes));

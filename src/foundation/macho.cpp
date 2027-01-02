@@ -7,6 +7,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-1699.22.73/EXTERNAL_HEADERS/mach-o/loader.h
 
 #include "foundation/macho.hpp"
+#include "foundation/dyld_shared_cache.hpp"
 #include "dyld_cache_local_symbols.hpp"
 
 #include <algorithm>
@@ -1173,14 +1174,23 @@ std::optional<std::uint64_t> MachOImage64::find_objc_instance_method(
 
     // On LP64, class_t::data and class_ro_t::baseMethods are both at +32.
     // Follow only file-backed records in this image, before runtime fixups.
+    const auto cache =
+        immutable_file_view_
+            ? DyldSharedCache::generation_for_view(*immutable_file_view_)
+            : nullptr;
+    const auto pointer = [&](std::uint64_t address, std::size_t offset) {
+        return cache ? cache->read_vm_u64(address).value_or(0)
+                     : read_u64(contents, offset);
+    };
     const auto object = vm_file_offset(segments, symbol->value, 40U);
     if (!object)
         return std::nullopt;
-    const auto data = read_u64(contents, *object + 32U) & ~std::uint64_t { 7 };
+    const auto data =
+        pointer(symbol->value + 32U, *object + 32U) & ~std::uint64_t { 7 };
     const auto ro = vm_file_offset(segments, data, 40U);
-    if (!ro || !matches(read_u64(contents, *ro + 24U), class_name))
+    if (!ro || !matches(pointer(data + 24U, *ro + 24U), class_name))
         return std::nullopt;
-    const auto list = read_u64(contents, *ro + 32U);
+    const auto list = pointer(data + 32U, *ro + 32U);
     constexpr std::size_t header_size = 8;
     constexpr std::size_t method_size = 24;
     const auto header = vm_file_offset(segments, list, header_size);
@@ -1194,9 +1204,10 @@ std::optional<std::uint64_t> MachOImage64::find_objc_instance_method(
         return std::nullopt;
     for (std::size_t i = 0; i < count; ++i) {
         const auto entry = *header + header_size + i * method_size;
-        if (!matches(read_u64(contents, entry), selector))
+        const auto address = list + header_size + i * method_size;
+        if (!matches(pointer(address, entry), selector))
             continue;
-        const auto imp = read_u64(contents, entry + 16U);
+        const auto imp = pointer(address + 16U, entry + 16U);
         if (imp % 4 == 0 &&
             std::ranges::any_of(segments, [imp](const auto& segment) {
                 return (segment.initial_protection & 4) != 0 &&

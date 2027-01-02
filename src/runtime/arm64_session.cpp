@@ -6,6 +6,7 @@
 #include "arm64_execution_round.hpp"
 #include "arm64_wait_index.hpp"
 #include "arm64_gles_bridge.hpp"
+#include "arm64_metal_bridge.hpp"
 #include "arm64_host_gles.hpp"
 #include "arm64_perf.hpp"
 #include "arm64_slice_continuation.hpp"
@@ -52,18 +53,22 @@
 #include "sensor_control.hpp"
 #include "session_device_state.hpp"
 #include "storage/lockdown_hle64.hpp"
+#include "telephony/core_telephony_hle64.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
+#include <exception>
 #include <cstdint>
 #include <filesystem>
 #include <iomanip>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <set>
@@ -72,12 +77,95 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace ilemu::runtime_detail {
 namespace {
+
+    // Live frame output is a latest-image sink. Keep GPU readback on the
+    // presentation thread, but never make guest input wait for compression
+    // or disk I/O. A slow encoder can hold at most one pending scanout.
+    class LiveFrameWriter {
+    public:
+        explicit LiveFrameWriter(const std::filesystem::path& path)
+            : presenter_ { path }, worker_ { [this] { run(); } }
+        {
+        }
+
+        ~LiveFrameWriter() { stop(); }
+
+        void submit(const DisplayFrame& frame)
+        {
+            const auto pixels = frame.pixel_span();
+            const auto count = static_cast<std::size_t>(frame.width) * frame.height;
+            DisplayFrame owned { frame.width, frame.height, frame.sequence, {} };
+            if (pixels.size() == count)
+                owned.pixels.assign(pixels.begin(), pixels.end());
+            else if (frame.read_pixels)
+                owned.pixels = frame.read_pixels();
+            if (owned.pixels.size() != count)
+                return;
+            owned.orientation = frame.orientation;
+            owned.backlight_level = frame.backlight_level;
+            {
+                const std::lock_guard lock { mutex_ };
+                if (error_)
+                    std::rethrow_exception(error_);
+                pending_ = std::move(owned);
+            }
+            ready_.notify_one();
+        }
+
+        void finish()
+        {
+            stop();
+            if (error_)
+                std::rethrow_exception(error_);
+        }
+
+    private:
+        void stop()
+        {
+            if (!worker_.joinable())
+                return;
+            {
+                const std::lock_guard lock { mutex_ };
+                stopping_ = true;
+            }
+            ready_.notify_one();
+            worker_.join();
+        }
+
+        void run()
+        {
+            try {
+                for (;;) {
+                    std::unique_lock lock { mutex_ };
+                    ready_.wait(lock, [&] { return stopping_ || pending_; });
+                    if (!pending_)
+                        return;
+                    auto frame = std::move(*pending_);
+                    pending_.reset();
+                    lock.unlock();
+                    presenter_.present(frame);
+                }
+            } catch (...) {
+                const std::lock_guard lock { mutex_ };
+                error_ = std::current_exception();
+            }
+        }
+
+        FrameFilePresenter presenter_;
+        std::mutex mutex_;
+        std::condition_variable ready_;
+        std::optional<DisplayFrame> pending_;
+        std::exception_ptr error_;
+        bool stopping_ {};
+        std::thread worker_;
+    };
 
     DeviceModel arm64_session_device(
         DeviceModel device, std::optional<std::size_t> processors)
@@ -126,13 +214,15 @@ namespace {
         record.code_signing_flags = 0;
         record.code_signing_identity.clear();
         record.code_signature_entitlements.clear();
-        auto& signature = image.code_signature;
-        if (signature && state.platform_trust_cache &&
-            state.platform_trust_cache->contains(signature->hash)) {
+        if (auto& signature = image.trusted_signature) {
             // XNU retains this subset of CodeDirectory policy bits at exec.
             constexpr auto executable_policy_flags = 0x00701300U;
-            record.code_signing_flags =
-                1U | (signature->flags & executable_policy_flags);
+            // CS_PLATFORM_BINARY is a result of platform trust evaluation,
+            // never a status bit supplied by the executable itself.
+            constexpr auto platform_binary = 0x0400'0000U;
+            record.code_signing_flags = 1U | (signature->flags & executable_policy_flags);
+            if (state.darwin_version >= DarwinGeneration::Ios9)
+                record.code_signing_flags |= platform_binary;
             record.code_signing_identity = std::move(signature->identifier);
             record.code_signature_entitlements = std::move(signature->entitlements);
         }
@@ -255,6 +345,7 @@ namespace {
         std::int32_t applied_priority { xnu::scheduler::default_base_priority };
         std::optional<std::size_t> last_processor;
         Arm64GlesBridge gles;
+        Arm64MetalBridge metal;
         std::optional<std::uint32_t> last_gles_thread;
         std::uint64_t observed_wait_revision {};
         std::unique_ptr<UserlandHleRegistry64> public_api;
@@ -353,10 +444,15 @@ namespace {
         std::chrono::steady_clock::time_point continuation_limit(
             std::chrono::steady_clock::time_point round_start) const;
         void install_gles(Arm64Process& process, std::uint32_t slide);
+        void install_metal(Arm64Process&, UserlandHleRegistry64&, std::uint32_t slide);
         void install_public_api(Arm64Process& process, std::uint32_t slide);
         void register_host_io_wake();
         void present_frame();
         void deliver_input(const kernel_iokit::hid::Arm64Input& input);
+        void enqueue_input(const kernel_iokit::hid::Arm64Input& input);
+        void flush_pending_move(std::chrono::steady_clock::time_point now);
+        std::optional<std::chrono::steady_clock::time_point>
+        next_touch_deadline() const;
         void press(SystemButton button);
         std::vector<LiveControlCommand> poll_input(std::chrono::steady_clock::time_point now);
         void control_command(const LiveControlCommand& command);
@@ -372,7 +468,9 @@ namespace {
         std::optional<LockdownPublicFunctions64> public_functions_;
         MemoryRoutineFunctions64 memory_functions_ {};
         std::optional<CoreBluetoothTransport64> bluetooth_transport_;
+        std::shared_ptr<const CoreTelephonyFunctions64> telephony_functions_;
         bool public_functions_probed_ { };
+        std::optional<Arm64MetalBridge::Functions> metal_functions_;
         std::optional<Arm64GlesBridge::Functions> gles_functions_;
         bool gles_profile_probed_ { };
         bool use_host_gles_ { };
@@ -383,9 +481,11 @@ namespace {
         std::uint64_t perf_ui_slices_ {}, perf_boosted_slices_ {};
         std::optional<DisplayFrame> pending_frame_;
         DisplayPresenter* display_presenter_;
-        std::unique_ptr<FrameFilePresenter> frame_file_presenter_;
+        std::unique_ptr<LiveFrameWriter> frame_writer_;
         std::unique_ptr<ControlChannel> control_;
         LiveTouchScheduler touch_scheduler_;
+        std::optional<TouchInput> pending_move_;
+        std::chrono::steady_clock::time_point next_move_report_ { };
         LiveButtonScheduler button_scheduler_;
         bool control_quit_ { };
         const std::uint32_t execution_frequency_;
@@ -467,6 +567,8 @@ namespace {
     {
         scheduler_.synchronize_time(execution_clock_);
         shared_->darwin_kernel_identity = configuration.identity;
+        if (device_.keybag.apple_key_store_available)
+            shared_->key_store = open_session_key_store(options.rootfs);
         shared_->sensors = host.sensors();
         if (!shared_->sensors)
             shared_->sensors = std::make_shared<SensorInput>();
@@ -511,7 +613,7 @@ namespace {
             PlatformTrustCache::from_kernel_file(options.rootfs.parent_path() /
                                                  "firmware" / "kernelcache.macho"));
         auto mapped = load_arm64_process(*memory, options, &*shared_->platform_trust_cache);
-        initialize_arm64_commpage(*memory, device_);
+        initialize_arm64_commpage(*memory, device_, shared_->darwin_version);
         auto process = std::make_unique<Arm64Process>(
             scheduler_, initial_pid, std::move(memory), initial_state(mapped),
             execution_frequency_, lanes_.placement(options.binary));
@@ -579,6 +681,9 @@ namespace {
                 gles_functions_ = Arm64GlesBridge::resolve(*cache, true);
             use_host_gles_ = options_.gles_backend != GlesBackend::Auto;
             if (gles_functions_ && gles_functions_->host) {
+                // Earlier clients negotiate GLI through the stock driver.
+                if (shared_->darwin_version < DarwinGeneration::Ios9)
+                    gles_functions_->host->get_version = 0;
                 if (!use_host_gles_) {
                     try {
                         use_host_gles_ = shared_gles_renderer()->hardware_accelerated();
@@ -598,6 +703,14 @@ namespace {
                 use_host_gles_, &output_, &process.cpu);
     }
 
+    void Arm64Session::install_metal(Arm64Process& process,
+        UserlandHleRegistry64& registry, std::uint32_t slide)
+    {
+        if (metal_functions_)
+            process.metal.install(registry, *process.memory, *metal_functions_,
+                slide, { }, &output_);
+    }
+
     void Arm64Session::install_public_api(
         Arm64Process& process, std::uint32_t slide)
     {
@@ -609,9 +722,13 @@ namespace {
                 options_.rootfs /
                 "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64");
             if (cache) {
+                metal_functions_ = Arm64MetalBridge::resolve(*cache);
                 memory_functions_ = resolve_memory_routines64(*cache);
                 bluetooth_transport_ =
                     resolve_core_bluetooth64(*cache, shared_->darwin_version);
+                if (device_.baseband.device_available &&
+                    device_.baseband.transport == BasebandTransport::Offline)
+                    telephony_functions_ = resolve_core_telephony64(*cache);
                 // Preserve mode leaves all Lockdown queries in firmware.
                 if (public_model_)
                     public_functions_ = resolve_lockdown_public_functions64(*cache);
@@ -619,10 +736,13 @@ namespace {
         }
         auto registry = std::make_unique<UserlandHleRegistry64>(
             *process.memory, process.cpu, process.kernel->pid());
+        install_metal(process, *registry, slide);
         register_memory_routines64(*registry, *process.memory, memory_functions_, slide);
         if (bluetooth_transport_)
             register_bluetooth_manager_hle64(
                 *registry, *bluetooth_transport_, slide);
+        if (telephony_functions_)
+            register_core_telephony_hle64(*registry, *telephony_functions_, slide);
         if (public_functions_)
             register_lockdown_hle64(*registry, public_model_, *public_functions_,
                 slide,
@@ -886,7 +1006,8 @@ namespace {
                 wake.slot, process.cpu, wake.x0, wake.carry);
             static_cast<void>(scheduler_.wake_thread(thread));
         }
-        while (const auto start = process.kernel->take_workqueue_start(scheduler_)) {
+        while (const auto start = process.kernel->take_workqueue_start(
+                   scheduler_, timestamp)) {
             if (start->reuse) {
                 process.threads.restart(*start, process.cpu);
                 if (start->workqueue_importance &&
@@ -976,14 +1097,17 @@ namespace {
         });
         kernel.set_thread_cpu_limit_handler(
             [this, &process](std::uint32_t slot, std::uint32_t percent,
-                std::uint32_t interval_ns) {
+                std::uint64_t interval_ns) {
                 const XnuThreadId thread { process.kernel->pid(), slot };
                 if (!scheduler_.contains(thread))
                     return false;
+                if (percent == 0) {
+                    cpu_limits_.erase(thread);
+                    return true;
+                }
                 const auto period = VirtualClock::scale_ticks(interval_ns,
                     nanoseconds_per_second, execution_frequency_, true);
-                const auto allowance_ns = static_cast<std::uint64_t>(interval_ns) *
-                    percent / 100U;
+                const auto allowance_ns = interval_ns * percent / 100U;
                 const auto allowance = VirtualClock::scale_ticks(
                     allowance_ns, nanoseconds_per_second, execution_frequency_);
                 try {
@@ -1147,10 +1271,9 @@ namespace {
         const Arm64Timer present { Arm64Phase::Present };
         const bool refresh = pending_frame_->panel_refresh;
         if (options_.frame_output) {
-            if (!frame_file_presenter_)
-                frame_file_presenter_ = std::make_unique<FrameFilePresenter>(
-                    *options_.frame_output);
-            frame_file_presenter_->present(*pending_frame_);
+            if (!frame_writer_)
+                frame_writer_ = std::make_unique<LiveFrameWriter>(*options_.frame_output);
+            frame_writer_->submit(*pending_frame_);
         }
         if (display_presenter_)
             display_presenter_->present(std::move(*pending_frame_));
@@ -1161,13 +1284,69 @@ namespace {
 
     void Arm64Session::deliver_input(const kernel_iokit::hid::Arm64Input& input)
     {
-        bool queued = false;
-        const auto timestamp = counter_ticks();
-        for (auto& [pid, process] : processes_) {
-            queued = kernel_iokit::hid::enqueue_arm64_input(
-                         *process->memory, *shared_, pid, input, timestamp) ||
-                     queued;
+        // Host motion can outpace the panel and fill the client's event
+        // queue before it reads the release. Keep the newest position in
+        // each interval, without coalescing across contacts or transitions.
+        if (const auto* touch = std::get_if<TouchInput>(&input);
+            realtime_pacer_ && touch && touch->phase == TouchPhase::Move) {
+            const auto now = std::chrono::steady_clock::now();
+            if (pending_move_ && pending_move_->contact_id != touch->contact_id)
+                flush_pending_move(now);
+            pending_move_ = *touch;
+            if (!pending_move_->host_sample_time)
+                pending_move_->host_sample_time = now;
+            if (now >= next_move_report_)
+                flush_pending_move(now);
+            return;
         }
+        if (pending_move_)
+            flush_pending_move(std::chrono::steady_clock::now());
+        next_move_report_ = { };
+        enqueue_input(input);
+    }
+
+    void Arm64Session::flush_pending_move(
+        std::chrono::steady_clock::time_point now)
+    {
+        const auto move = *pending_move_;
+        pending_move_.reset();
+        const auto sample = realtime_pacer_->device_time_at(now);
+        std::uint64_t next;
+        {
+            std::lock_guard lock { shared_->mach_mutex };
+            next = shared_->next_panel_pulse(sample);
+            // An edge report may go to both the app and a system recognizer.
+            // While their reader is behind, combine one extra panel interval.
+            // Keep reporting motion even if the wake remains unread.
+            if (kernel_iokit::hid::arm64_touch_backlogged_locked(
+                    *shared_, move.contact_id))
+                next += shared_->display_period_ns;
+        }
+        next_move_report_ = realtime_pacer_->host_deadline_for(next);
+        enqueue_input(move);
+    }
+
+    std::optional<std::chrono::steady_clock::time_point>
+    Arm64Session::next_touch_deadline() const
+    {
+        const auto scheduled = touch_scheduler_.next_deadline();
+        if (pending_move_ && (!scheduled || next_move_report_ < *scheduled))
+            return next_move_report_;
+        return scheduled;
+    }
+
+    void Arm64Session::enqueue_input(const kernel_iokit::hid::Arm64Input& input)
+    {
+        auto timestamp = counter_ticks();
+        if (const auto* touch = std::get_if<TouchInput>(&input);
+            realtime_pacer_ && touch && touch->host_sample_time) {
+            // Keep the original velocity when a sample waited for a pulse.
+            timestamp = VirtualClock::scale_ticks(
+                realtime_pacer_->device_time_at(*touch->host_sample_time),
+                nanoseconds_per_second, counter_frequency);
+        }
+        const bool queued =
+            kernel_iokit::hid::enqueue_arm64_input(*shared_, input, timestamp);
         output_.marker(queued
                            ? "[input] queued to ARM64 HID"
                            : "[input] no ARM64 HID queue accepted the event");
@@ -1351,6 +1530,9 @@ namespace {
 
     std::vector<LiveControlCommand> Arm64Session::poll_input(std::chrono::steady_clock::time_point now)
     {
+        if (pending_move_ && now >= next_move_report_)
+            flush_pending_move(now);
+
         bool control_only = false;
         if (realtime_pacer_) {
             const bool busy = scheduler_.runnable_count() != 0 ||
@@ -1420,7 +1602,7 @@ namespace {
         const auto wait_start = probe ? std::chrono::steady_clock::now() : now;
         const bool file_wait = file_sync_.pending();
         if (!guest_deadline && !control_open && !display_presenter_ &&
-            touch_scheduler_.empty() && button_scheduler_.empty() &&
+            !next_touch_deadline() && button_scheduler_.empty() &&
             !graphics_wait && !file_wait &&
             !std::ranges::any_of(processes_, [](const auto& entry) {
                 return entry.second->kernel->has_pending_host_socket_io();
@@ -1434,7 +1616,7 @@ namespace {
             if (waits_.host_count)
                 deadline = std::min(deadline, *next_wait_poll_);
         }
-        if (const auto touch = touch_scheduler_.next_deadline())
+        if (const auto touch = next_touch_deadline())
             deadline = std::min(deadline, *touch);
         if (const auto button = button_scheduler_.next_deadline())
             deadline = std::min(deadline, *button);
@@ -1694,6 +1876,7 @@ namespace {
             }
             child.kernel = std::move(inherited.kernel);
             child.dyld_image_info = parent.dyld_image_info;
+            child.metal.inherit(parent.metal, *child.memory);
             child.gles = parent.gles;
             child.gles.inherit_call(caller.thread, &child.cpu, vfork ? nullptr : child.memory.get());
             if (parent.public_api) {
@@ -1775,7 +1958,8 @@ namespace {
             memory = std::make_unique<AddressSpace64>();
             mapped = load_arm64_process(*memory, options_.rootfs, request.image,
                 std::addressof(*shared_->platform_trust_cache));
-            initialize_arm64_commpage(*memory, device_);
+            initialize_arm64_commpage(
+                *memory, device_, shared_->darwin_version);
             // Allocate a cold slab while the original image is still intact.
             if (request.replace)
                 placement = lanes_.placement(request.image.path);
@@ -1798,6 +1982,7 @@ namespace {
         waits_.update(caller.process, {}, std::nullopt);
         parent.observed_wait_revision = parent.kernel->wait_summary_revision();
         parent.public_api.reset();
+        parent.metal.reset();
         parent.public_read_sources.clear();
         parent.gles.flush_shared_publications();
         parent.gles.reset(parent.cpu);
@@ -1875,7 +2060,7 @@ namespace {
             limit = std::min(limit, next_fair_check_);
         if (next_broad_probe_ > round_start && waits_.changed(*shared_))
             limit = std::min(limit, next_broad_probe_);
-        if (const auto touch = touch_scheduler_.next_deadline())
+        if (const auto touch = next_touch_deadline())
             limit = std::min(limit, *touch);
         if (const auto button = button_scheduler_.next_deadline())
             limit = std::min(limit, *button);
@@ -2202,6 +2387,9 @@ namespace {
             const bool handled = immediate != 0x80U &&
                 ((immediate == UserlandHleRegistry64::call_svc && process.public_api &&
                      process.public_api->dispatch(immediate, slot, tried_leaf)) ||
+                    (immediate == Arm64MetalBridge::gateway_svc &&
+                        process.metal.dispatch(state, slot, pid,
+                            *shared_->arm64_display, kernel.gpu_denied())) ||
                     process.gles.dispatch(*process.memory, state, immediate, pid,
                         slot, *shared_->arm64_display, kernel.gpu_denied(), shared_.get()));
             if (!handled) {
@@ -2310,6 +2498,7 @@ namespace {
                 file_sync_.abandon_thread(pid, slot);
             if (ledger != cpu_limits_.end())
                 cpu_limits_.erase(ledger);
+            process.metal.forget_thread(slot);
             process.gles.forget_thread(slot);
             if (process.last_gles_thread == slot)
                 process.last_gles_thread.reset();
@@ -2317,7 +2506,7 @@ namespace {
                 process.public_api->forget_thread(slot);
             process.threads.retire(slot, cpu);
         } else if (ledger != cpu_limits_.end() && slice_started_at >= ledger->second.installed_at) {
-            // A sysctl that installed the ledger ended this slice, after its work.
+            // The call installing the ledger ended this slice, after its work.
             ledger->second.charged += consumed;
         }
         if (progress.shutdown)
@@ -2506,6 +2695,8 @@ namespace {
         }
 
         present_frame();
+        if (frame_writer_)
+            frame_writer_->finish();
         if (display_presenter_)
             display_presenter_->flush_presentation();
         std::string_view stop_reason = "host-request";
@@ -2540,6 +2731,10 @@ void run_arm64_session(const BootOptions& options,
     const DarwinConfiguration& configuration, SessionHost& host, Output& output)
 {
     auto device = arm64_session_device(options.device, options.cores);
+    device.input.system_gestures.unlock_interaction =
+        configuration.unlock_interaction;
+    if (options.baseband_input)
+        device.baseband.transport = BasebandTransport::Virtual;
     if (options.display_geometry) {
         const auto previous = device.screen.panel;
         device.screen.panel = *options.display_geometry;

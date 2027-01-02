@@ -5,8 +5,10 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <mutex>
+#include <vector>
 
 namespace ilemu {
 
@@ -26,6 +28,8 @@ public:
 private:
     std::filesystem::path path_;
     std::mutex mutex_;
+    std::vector<std::uint32_t> last_png_pixels_;
+    std::uint32_t last_png_width_ {};
     std::atomic_bool enabled_ { true };
 };
 

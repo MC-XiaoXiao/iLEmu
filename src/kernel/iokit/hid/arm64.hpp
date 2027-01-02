@@ -9,6 +9,7 @@
 
 namespace ilemu::kernel_iokit::hid {
 
+inline constexpr std::uint32_t event_service_client = 0x48494444U; // 'HIDD'
 inline constexpr std::string_view n51_button_service_class = "AppleM68Buttons";
 
 std::uint32_t ensure_arm64_service_locked(
@@ -22,5 +23,7 @@ MethodResult arm64_method_locked(KernelSharedState& state,
     std::uint32_t scalar_output_capacity);
 void close_arm64_connection_locked(
     AddressSpace64& memory, KernelSharedState& state, std::uint32_t connection);
+void note_arm64_queue_wake_locked(
+    KernelSharedState& state, std::uint32_t sender, std::uint32_t destination);
 
 } // namespace ilemu::kernel_iokit::hid
