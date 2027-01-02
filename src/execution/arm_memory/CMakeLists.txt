@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 add_library(ilemu_arm_memory STATIC transfer.cpp dual_transfer.cpp exclusive.cpp exchange.cpp multiple.cpp vector_transfer.cpp)
 add_library(iLEmu::arm_memory ALIAS ilemu_arm_memory)
 target_link_libraries(ilemu_arm_memory PUBLIC iLEmu::execution iLEmu::arm)

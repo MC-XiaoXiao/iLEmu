@@ -1,3 +1,7 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 # Android dependencies are built for the NDK target, never discovered through
 # the build machine's pkg-config database. Keep archives pinned and verified.
 include(FetchContent)
@@ -43,6 +47,7 @@ set_target_properties(OpenSSL::Crypto PROPERTIES
     INTERFACE_LINK_LIBRARIES "${CMAKE_DL_LIBS}")
 add_dependencies(OpenSSL::Crypto android_openssl)
 
+# Build libplist as a shared library so LGPL-2.1 relinking stays clean and replaceable.
 ExternalProject_Add(android_plist
     URL https://github.com/libimobiledevice/libplist/releases/download/2.8.0/libplist-2.8.0.tar.bz2
     URL_HASH SHA256=b1f59f7634c58b2481325a23ff4e3bf51574a42d868cbe466d2b39b04550752a
@@ -52,17 +57,18 @@ ExternalProject_Add(android_plist
         "CC=${_android_tools}/aarch64-linux-android${ANDROID_PLATFORM_LEVEL}-clang"
         "CXX=${_android_tools}/aarch64-linux-android${ANDROID_PLATFORM_LEVEL}-clang++"
         "AR=${CMAKE_AR}" "RANLIB=${CMAKE_RANLIB}"
-        "CFLAGS=-O2 -fPIC" "CXXFLAGS=-O2 -fPIC" "PKG_CONFIG=false"
+        "CFLAGS=-O2 -fPIC" "CXXFLAGS=-O2 -fPIC"
+        "LDFLAGS=-Wl,-z,max-page-size=16384" "PKG_CONFIG=false"
         <SOURCE_DIR>/configure --host=aarch64-linux-android
-        "--prefix=${_android_prefix}" --disable-shared --enable-static
+        "--prefix=${_android_prefix}" --enable-shared --disable-static
         --without-cython --without-tools --without-tests
     BUILD_COMMAND "${ILEMU_MAKE}" "-j${ILEMU_DEPENDENCY_JOBS}"
     INSTALL_COMMAND "${ILEMU_MAKE}" install
-    BUILD_BYPRODUCTS "${_android_prefix}/lib/libplist-2.0.a"
+    BUILD_BYPRODUCTS "${_android_prefix}/lib/libplist-2.0.so"
     LOG_CONFIGURE TRUE LOG_BUILD TRUE LOG_INSTALL TRUE)
-add_library(iLEmu::plist STATIC IMPORTED GLOBAL)
+add_library(iLEmu::plist SHARED IMPORTED GLOBAL)
 set_target_properties(iLEmu::plist PROPERTIES
-    IMPORTED_LOCATION "${_android_prefix}/lib/libplist-2.0.a"
+    IMPORTED_LOCATION "${_android_prefix}/lib/libplist-2.0.so"
     INTERFACE_INCLUDE_DIRECTORIES "${_android_prefix}/include")
 add_dependencies(iLEmu::plist android_plist)
 

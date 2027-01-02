@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 find_package(Threads REQUIRED)
 
 add_library(ilemu_native_a32 STATIC executor.cpp runner_client.cpp)

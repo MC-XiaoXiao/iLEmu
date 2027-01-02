@@ -1,4 +1,6 @@
-Firmware preparation uses separate unmodified codecs from dmg2img (a3e4134), hfsfuse (f5b3b80), bzip2 1.0.8, lzfse (e634ca5), and libarchive 3.8.9. hfsfuse hfstar is adapted to carry guest HFS metadata as user xattrs; the patch is included in android/cmake/patches. Sources and checksums are pinned in android/cmake/firmware-tools.cmake.
+Firmware preparation runs separate standalone helper executables (libfirmware_dmg.so, libfirmware_decrypt.so, libfirmware_hfstar.so) built from pinned upstream sources: dmg2img (a3e4134, GPL), hfsfuse (f5b3b80, MIT / NetBSD BSD-2-Clause / APSL-2.0 LZVN / utf8proc / uthash), bzip2 1.0.8, lzfse (e634ca5, BSD-3-Clause), and libarchive 3.8.9 (BSD-2-Clause).
+hfsfuse hfstar is adapted to carry guest HFS metadata as user xattrs; the patch is included in android/cmake/patches/hfstar-guest-metadata.patch.
+Exact upstream archives and SHA-256 checksums are pinned in android/cmake/firmware-tools.cmake. Corresponding source code and build scripts for GPL-covered firmware_dmg are distributed with the iLEmu source repository and releases.
 
 Source repositories:
 https://github.com/Lekensteyn/dmg2img
@@ -6,3 +8,4 @@ https://github.com/0x09/hfsfuse
 https://sourceware.org/bzip2/
 https://github.com/lzfse/lzfse
 https://github.com/libarchive/libarchive
+https://github.com/MC-XiaoXiao/iLEmu

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 package com.xxiao.ilemu.ui
 
 /** Front-view coordinates use enclosure width as their unit, independently of touch targets. */

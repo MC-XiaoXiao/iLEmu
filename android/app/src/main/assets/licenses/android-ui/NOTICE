@@ -1,0 +1,12 @@
+Android UI and runtime components licensed under the Apache License, Version 2.0; see APACHE-2.0.txt:
+
+- AndroidX (AppCompat, Core KTX, Activity Compose, DocumentFile)
+  Copyright (c) The Android Open Source Project
+- Jetpack Compose (UI, Foundation, Material 3)
+  Copyright (c) The Android Open Source Project
+- Material Components for Android & Material Symbols icons
+  Copyright (c) Google LLC
+- OkDownload 1.0.7 (okdownload, sqlite)
+  Copyright (c) 2017 LingoChamp Inc.
+  Note: android/app/src/main/java/com/liulishuo/okdownload/core/file/FirmwareFileStrategy.java
+  subclasses and adapts OkDownload's MultiPointOutputStream sync/flush behavior.

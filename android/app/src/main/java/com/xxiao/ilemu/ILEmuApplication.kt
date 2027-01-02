@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 package com.xxiao.ilemu
 
 import android.app.Application

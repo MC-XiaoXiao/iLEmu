@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 set(_ilemu_softfloat_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../../external/softfloat")
 if(NOT TARGET ilemu_softfloat)
     add_subdirectory("${_ilemu_softfloat_dir}" "${CMAKE_CURRENT_BINARY_DIR}/softfloat")

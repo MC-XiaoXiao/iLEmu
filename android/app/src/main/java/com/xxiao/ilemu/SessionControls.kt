@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 package com.xxiao.ilemu
 
 /** Shared physical switch state for the bezel and the session menu. */

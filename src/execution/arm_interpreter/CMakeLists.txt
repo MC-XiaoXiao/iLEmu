@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 add_library(ilemu_arm_interpreter STATIC interpreter.cpp simd.cpp simd_reverse.cpp simd_shift.cpp simd_conversion.cpp simd_integer.cpp)
 add_library(iLEmu::arm_interpreter ALIAS ilemu_arm_interpreter)
 target_compile_features(ilemu_arm_interpreter PUBLIC cxx_std_20)

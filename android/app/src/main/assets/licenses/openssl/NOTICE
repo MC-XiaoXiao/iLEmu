@@ -1,0 +1,6 @@
+OpenSSL 3.5.7
+Copyright (c) 1998-2026 The OpenSSL Project Authors.
+Licensed under the Apache License, Version 2.0; see LICENSE.txt.
+Unmodified upstream source: https://github.com/openssl/openssl/releases/download/openssl-3.5.7/openssl-3.5.7.tar.gz
+SHA256: a8c0d28a529ca480f9f36cf5792e2cd21984552a3c8e4aa11a24aa31aeac98e8
+NDK build configuration: android/cmake/dependencies.cmake

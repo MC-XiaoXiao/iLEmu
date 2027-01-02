@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 add_library(ilemu_arm64 STATIC
     compiler/address_register_plan.cpp
     compiler/address_segments.cpp

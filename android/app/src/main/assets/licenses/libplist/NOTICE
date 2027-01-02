@@ -1,0 +1,7 @@
+libplist 2.8.0
+Copyright (c) 2008-2026 libimobiledevice contributors.
+Licensed under LGPL version 2.1 or later; see COPYING.LESSER.
+Unmodified upstream source: https://github.com/libimobiledevice/libplist/releases/download/2.8.0/libplist-2.8.0.tar.bz2
+SHA256: b1f59f7634c58b2481325a23ff4e3bf51574a42d868cbe466d2b39b04550752a
+NDK build configuration: android/cmake/dependencies.cmake
+libplist is dynamically linked (libplist-2.0.so); GPL command-line tools are disabled.

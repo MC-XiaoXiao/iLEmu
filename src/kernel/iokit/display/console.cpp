@@ -4,57 +4,93 @@
 
 #include "kernel/display_console.hpp"
 
-#include "console_progress_image.hpp"
 #include "foundation/darwin_version.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <limits>
-#include <span>
 
 namespace ilemu {
 
-struct ConsoleProgressImageProfile {
-    std::uint32_t frames;
-    std::span<const unsigned char> image_1x;
-    std::span<const unsigned char> image_2x;
-    bool rotate_on_wrap;
-};
-
-// XNU pexpert/pe_images.h and osfmk/console/video_console.c: the default
-// alpha gear runs at 1000 / kGearFPS milliseconds per frame. The ARM screen
-// release path resets dx/dy to zero, so reacquiring centers it on the panel.
-// GearImage.bin is the unchanged gGearPict from XNU-1504.3.12
-// pexpert/pexpert/GearImage.h (APSL-2.0; external/xnu-console/APPLE_LICENSE).
-// It is byte-identical to the progress image in the examined native kernel.
 namespace {
-    constexpr std::uint32_t gear_width = 32;
-    constexpr std::uint32_t gear_height = 32;
-    constexpr std::uint32_t gear_frames = 24;
-    constexpr std::uint64_t gear_interval = (1000U / 24U) * 1'000'000ULL;
-    static_assert(sizeof(console_progress_image) ==
-                  gear_width * gear_height * gear_frames);
-    constexpr ConsoleProgressImageProfile scaled_alpha_gear { gear_frames,
-        console_progress_image, { }, false };
-    // XNU-2050's pexpert supplies six samples and an authored Retina bitmap.
-    // Keep resource selection separate from console ownership and scheduling.
-    constexpr ConsoleProgressImageProfile native_scale_alpha_gear { 6,
-        console_progress_native_1x, console_progress_native_2x, true };
-    static_assert(
-        sizeof(console_progress_native_1x) == gear_width * gear_height * 6);
-    static_assert(
-        sizeof(console_progress_native_2x) == gear_width * gear_height * 6 * 4);
-}
+    constexpr std::uint32_t spinner_logical_size = 32;
+    constexpr std::uint32_t spinner_spokes = 12;
+    constexpr std::uint32_t spinner_frames = 24;
+    constexpr std::uint64_t spinner_interval_ns = (1000U / 24U) * 1'000'000ULL;
+
+    struct SpokeDirection {
+        double x;
+        double y;
+    };
+
+    // 12 clockwise spokes starting at 12 o'clock (30-degree steps).
+    constexpr double half_sqrt3 = 0.86602540378443864676;
+    constexpr std::array<SpokeDirection, spinner_spokes> spoke_directions { {
+        { 0.0, -1.0 },
+        { 0.5, -half_sqrt3 },
+        { half_sqrt3, -0.5 },
+        { 1.0, 0.0 },
+        { half_sqrt3, 0.5 },
+        { 0.5, half_sqrt3 },
+        { 0.0, 1.0 },
+        { -0.5, half_sqrt3 },
+        { -half_sqrt3, 0.5 },
+        { -1.0, 0.0 },
+        { -half_sqrt3, -0.5 },
+        { -0.5, -half_sqrt3 },
+    } };
+
+    // Procedural clean-room 12-spoke progress spinner on a 32x32 logical grid.
+    std::uint32_t sample_spinner_gray(
+        double logical_x, double logical_y, double aa_scale, double head_spoke)
+    {
+        constexpr double half_extent = static_cast<double>(spinner_logical_size) * 0.5;
+        constexpr double inner_radius = 6.5;
+        constexpr double outer_radius = 13.5;
+        constexpr double half_width = 1.15;
+        constexpr double seg_start = inner_radius + half_width;
+        constexpr double seg_end = outer_radius - half_width;
+        constexpr double min_r = inner_radius - 1.5;
+        constexpr double max_r = outer_radius + 1.5;
+
+        const double px = logical_x - half_extent;
+        const double py = logical_y - half_extent;
+        const double r_sq = px * px + py * py;
+        if (r_sq < min_r * min_r || r_sq > max_r * max_r)
+            return 0U;
+
+        double intensity = 0.0;
+        for (std::uint32_t spoke = 0; spoke < spinner_spokes; ++spoke) {
+            const auto& dir = spoke_directions[spoke];
+            const double proj = std::clamp(px * dir.x + py * dir.y, seg_start, seg_end);
+            const double dx = px - proj * dir.x;
+            const double dy = py - proj * dir.y;
+            const double dist = std::sqrt(dx * dx + dy * dy) - half_width;
+            const double coverage = std::clamp(0.5 - dist * aa_scale, 0.0, 1.0);
+            if (coverage <= 0.0)
+                continue;
+            double lag = head_spoke - static_cast<double>(spoke);
+            if (lag < 0.0)
+                lag += static_cast<double>(spinner_spokes);
+            const double brightness = 0.22 + 0.78 * std::exp(-lag * 0.28);
+            intensity = std::max(intensity, coverage * brightness);
+        }
+
+        const double clamped = std::clamp(intensity * 255.0, 0.0, 255.0);
+        return static_cast<std::uint32_t>(std::lround(clamped));
+    }
+} // namespace
 
 void DisplayConsole::configure(DarwinVersion version)
 {
-    profile_ = version >= DarwinGeneration::Ios6 ? &native_scale_alpha_gear
-                                                 : &scaled_alpha_gear;
+    native_scale_ = version >= DarwinGeneration::Ios6;
 }
 
 void DisplayConsole::open(std::uint32_t connection)
 {
     clients_.insert(connection);
-    deadline_.reset(); // kPEReleaseScreen cancels the progress callout.
+    deadline_.reset();
 }
 
 void DisplayConsole::frame_presented()
@@ -68,7 +104,7 @@ void DisplayConsole::close(std::uint32_t connection, std::uint64_t now)
         !guest_has_presented_)
         return;
     started_at_ = now;
-    deadline_ = now; // kPEAcquireScreen uses a zero-delay callout on ARM.
+    deadline_ = now;
 }
 
 std::optional<std::uint64_t> DisplayConsole::next_deadline() const
@@ -83,62 +119,38 @@ std::optional<std::vector<std::uint32_t>> DisplayConsole::take_frame(
     if (!deadline_ || now < *deadline_ || !panel.valid())
         return std::nullopt;
     const auto elapsed = now - started_at_;
-    const auto until_next = gear_interval - elapsed % gear_interval;
+    const auto until_next = spinner_interval_ns - elapsed % spinner_interval_ns;
     deadline_ = now > std::numeric_limits<std::uint64_t>::max() - until_next
                     ? std::numeric_limits<std::uint64_t>::max()
                     : now + until_next;
     if (!powered_on)
         return std::nullopt;
-    // pexpert expands the kernel bitmap by the panel's integral pixel scale.
+
     const auto scale = logical.valid()
                            ? std::max(1U, std::min(panel.width / logical.width,
                                               panel.height / logical.height))
                            : 1U;
-    const auto width = gear_width * scale;
-    const auto height = gear_height * scale;
+    const auto width = spinner_logical_size * scale;
+    const auto height = spinner_logical_size * scale;
     if (width > panel.width || height > panel.height)
         return std::nullopt;
-    const auto& profile = profile_ ? *profile_ : scaled_alpha_gear;
-    const auto source_scale = scale >= 2 && !profile.image_2x.empty() ? 2U : 1U;
-    const auto image = source_scale == 2 ? profile.image_2x : profile.image_1x;
-    const auto phase = elapsed / gear_interval + 1U;
-    const auto frame = phase % profile.frames;
-    // XNU-2050 vc_progress_task increments vc_progress_angle at each wrap.
-    // The six samples describe a quarter turn, not a complete animation.
-    const auto rotation =
-        profile.rotate_on_wrap ? (phase / profile.frames) % 4U : 0U;
-    const auto source_width = gear_width * source_scale;
+
+    const auto render_scale = native_scale_ ? scale : 1U;
+    const auto frame = (elapsed / spinner_interval_ns + 1U) % spinner_frames;
+    const double head_spoke = static_cast<double>(frame) * 0.5;
+    const double aa_scale = static_cast<double>(render_scale);
+    const double inv_render_scale = 1.0 / aa_scale;
+
     const auto left = (panel.width - width) / 2U;
     const auto top = (panel.height - height) / 2U;
     std::vector<std::uint32_t> pixels(panel.pixel_count(), 0xff000000U);
     for (std::uint32_t y = 0; y < height; ++y) {
+        const auto sy = y * render_scale / scale;
+        const double logical_y = (static_cast<double>(sy) + 0.5) * inv_render_scale;
         for (std::uint32_t x = 0; x < width; ++x) {
-            const auto source_x = x * source_scale / scale;
-            const auto source_y = y * source_scale / scale;
-            auto sample_x = source_x;
-            auto sample_y = source_y;
-            // The inverse sampling transform is vc_rotate_matr[kDataRotate].
-            switch (rotation) {
-            case 1:
-                sample_x = source_y;
-                sample_y = source_width - 1U - source_x;
-                break;
-            case 2:
-                sample_x = source_width - 1U - source_x;
-                sample_y = source_width - 1U - source_y;
-                break;
-            case 3:
-                sample_x = source_width - 1U - source_y;
-                sample_y = source_x;
-                break;
-            default:
-                break;
-            }
-            const auto alpha = static_cast<std::uint32_t>(
-                image[frame * source_width * source_width +
-                      sample_y * source_width + sample_x]);
-            // CONFIG_VC_PROGRESS_WHITE's alpha blend over the black console.
-            const auto gray = 255U - alpha;
+            const auto sx = x * render_scale / scale;
+            const double logical_x = (static_cast<double>(sx) + 0.5) * inv_render_scale;
+            const auto gray = sample_spinner_gray(logical_x, logical_y, aa_scale, head_spoke);
             pixels[(top + y) * panel.width + left + x] =
                 0xff000000U | gray * 0x00010101U;
         }

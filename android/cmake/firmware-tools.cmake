@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 # Host-side firmware tools, pinned to audited upstream sources. These run as
 # separate Android processes; guest/runtime code does not depend on them.
 include(FetchContent)

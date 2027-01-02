@@ -14,9 +14,8 @@
 namespace ilemu {
 
 class DarwinVersion;
-struct ConsoleProgressImageProfile;
 
-// The mobile framebuffer returns the panel to XNU's graphical console when
+// The mobile framebuffer returns the panel to the graphical console when
 // its last type-zero user client closes after the initial scanout handoff.
 // Callers serialize with mach_mutex.
 class DisplayConsole {
@@ -32,7 +31,7 @@ public:
         bool powered_on);
 
 private:
-    const ConsoleProgressImageProfile* profile_ { };
+    bool native_scale_ { };
     std::set<std::uint32_t> clients_;
     bool guest_has_presented_ { };
     std::uint64_t started_at_ { };
