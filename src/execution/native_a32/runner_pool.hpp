@@ -90,6 +90,12 @@ public:
 
     const std::shared_ptr<RunnerReaper> reaper = std::make_shared<RunnerReaper>();
 
+    bool replacement_pending()
+    {
+        std::lock_guard lock(mutex_);
+        return count_ || warming_ || resetting_ || !pending_.empty();
+    }
+
 private:
     using Clock = std::chrono::steady_clock;
     static constexpr auto burst_window = std::chrono::seconds { 8 };
@@ -111,12 +117,14 @@ private:
             if (!pending_.empty()) {
                 auto session = std::move(pending_.front());
                 pending_.pop_front();
+                ++resetting_;
                 const auto generation = trim_generation_;
                 lock.unlock();
                 const bool reset = session->host_process_id() && session->reset_for_exec();
                 if (reset)
                     session->trim_idle();
                 lock.lock();
+                --resetting_;
                 std::unique_ptr<RunnerSession> excess;
                 if (reset && !stopping_ && generation == trim_generation_) {
                     if (count_ == ready_.size())
@@ -135,7 +143,7 @@ private:
                 lock.unlock();
                 excess.reset();
                 lock.lock();
-            } else if (count_ + warming_ < target_ && retry_) {
+            } else if (count_ + warming_ < target_ && retry_ && !RunnerReaper::at_capacity()) {
                 ++warming_;
                 lock.unlock();
                 std::unique_ptr<RunnerSession> spare;
@@ -171,7 +179,7 @@ private:
     std::array<std::unique_ptr<RunnerSession>, 6> ready_;
     std::deque<std::unique_ptr<NativeMemorySession>> pending_;
     std::size_t trim_generation_ = 0;
-    std::size_t warming_ = 0, count_ = 0, target_ = ready_.size();
+    std::size_t warming_ = 0, resetting_ = 0, count_ = 0, target_ = ready_.size();
     Clock::time_point idle_at_ = Clock::now() + burst_window;
     std::atomic_bool stopping_ = false;
     bool retry_ = true;

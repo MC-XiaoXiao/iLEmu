@@ -68,6 +68,8 @@ void NativeA32Executor::prepare(InstructionSource& source, const std::function<b
         }
     };
     auto candidate = native_a32::open_initial_runner(runner_, image, retry, startup, runner_pool_.get()).session;
+    if (!candidate)
+        return; // Speculative preparation must not displace a live VM.
     if (candidate->host_image_loads().empty()) {
         candidate->runner.set_startup_control(&startup);
         candidate->load_private_layout();
@@ -833,6 +835,15 @@ RunResult NativeA32Executor::run_turn(CpuThreadState& thread, InstructionSource&
                     });
                 } catch (const native_a32::InitialRunnerInterrupted& stopped_startup) {
                     return stopped(stopped_startup.reason, thread.registers[15]);
+                }
+                if (!session) {
+                    // Never wait for a different VM while holding this lease.
+                    // The control owner can recycle a stopped helper between turns.
+                    auto* dispatch = NativeDispatchScope::current();
+                    if (!dispatch)
+                        throw NativeA32Error("native-a32 runner capacity exhausted");
+                    dispatch->needs_runner = !runner_pool_ || !runner_pool_->replacement_pending();
+                    return stopped(StopReason::HostDeadline, thread.registers[15]);
                 }
                 if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
                     return stopped(reason, thread.registers[15]);

@@ -4448,6 +4448,8 @@ void EmulatorSession::run()
         lanes.finish_suspend_quiesces(runtime_index);
         lanes.try_collect();
         commit_ready();
+        if (native_a32)
+            native_process_runtime.service_runner_pressure(runtimes, scheduler);
         if (!async_execution) {
             execution_requests.clear();
             prepared_slices.clear();

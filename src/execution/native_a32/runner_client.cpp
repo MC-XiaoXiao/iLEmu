@@ -708,7 +708,14 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
     if (exchange_)
         environment[environment_count] = v4 ? exchange_environment : control_environment;
     pid_t child = -1;
-    const auto launch = [&] { return spawn.launch(child, executable.c_str(), args, environment); };
+    const auto launch = [&] {
+        if (!RunnerReaper::reserve())
+            throw RunnerReaper::CapacityReached {};
+        const auto result = spawn.launch(child, executable.c_str(), args, environment);
+        if (result != 0)
+            RunnerReaper::release();
+        return result;
+    };
 #if defined(__ANDROID__)
     error = ExchangeScope::spawn_helper_runner(launch);
 #else
@@ -2018,9 +2025,11 @@ void RunnerClient::stop() noexcept
         std::terminate();
     if (!exited || (exited == pid && !WIFEXITED(status) && !WIFSIGNALED(status))) {
         kill(pid, SIGKILL);
-        if (!reaper_ || !reaper_->enqueue(pid, retired_pins_))
-            RunnerReaper::wait(pid);
+        if (reaper_ && reaper_->enqueue(pid, retired_pins_))
+            return;
+        RunnerReaper::wait(pid);
     }
+    RunnerReaper::release();
 }
 
 void RunnerClient::check_startup() const

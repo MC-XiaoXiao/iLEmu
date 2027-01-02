@@ -142,6 +142,10 @@ public:
     }
 
     bool has_dirty_pages() const noexcept { return !dirty_pages_.empty(); }
+    bool can_recycle() const noexcept override
+    {
+        return !retired && !active_carriers && !has_dirty_pages();
+    }
     bool journal_full() const { return dirty_pages_.size() >= ILEMU_A32_MAX_DIRTY_PAGES; }
 
     explicit RunnerSession(const std::filesystem::path& executable,

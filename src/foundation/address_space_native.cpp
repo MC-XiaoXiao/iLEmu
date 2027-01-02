@@ -1303,6 +1303,31 @@ void AddressSpace::reclaim_canonical_storage(std::size_t min_run)
     }
 }
 
+bool AddressSpace::has_idle_native_runner() const
+{
+    const auto lock = read_lock();
+    return !native_active_lanes_ && !native_layout_staging_exec_ &&
+        native_memory_session_ && native_memory_session_->can_recycle();
+}
+
+bool AddressSpace::release_idle_native_runner()
+{
+    std::unique_ptr<execution::NativeMemorySession> session;
+    {
+        ExclusiveAccess access { *this };
+        if (!has_idle_native_runner())
+            return false;
+        // Only the helper's mirrors go away. The VM still owns its pages,
+        // including the canonical storage mapped directly into the helper.
+        session = std::move(native_memory_session_);
+        native_write_tracked_pages_.clear();
+        native_canonical_tracked_pages_.clear();
+        native_canonical_dirty_all_.store(true, std::memory_order_relaxed);
+    }
+    retire_native_session(std::move(session));
+    return true;
+}
+
 std::size_t AddressSpace::trim_idle_native_memory()
 {
     ExclusiveAccess access { *this };

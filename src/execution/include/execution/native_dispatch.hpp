@@ -90,6 +90,7 @@ struct NativeDispatch {
     unsigned svc_exits = 0;
     unsigned register_calls = 0;
     bool watchdog_expired = false;
+    bool needs_runner = false;
     NativeTurnTiming* timing = nullptr;
     KernelEntry entry;
 };

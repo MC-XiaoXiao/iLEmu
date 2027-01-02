@@ -629,6 +629,7 @@ public:
     void account_calls(CompatibilityKernel& kernel, GuestExecutionRequest& request)
     {
         auto& dispatch = *request.native_dispatch;
+        needs_runner_ |= dispatch.needs_runner;
         auto& entry = dispatch.entry;
         if (const auto count = entry.unix_calls + entry.fast_traps) {
             kernel.charge_thread_entry(entry);
@@ -653,6 +654,36 @@ public:
         if (!request.native_dispatch->same_vm)
             request.native_dispatch->slot = 0;
         coordinator.execute_direct_on_control_owner(request, service_host);
+    }
+
+    // A failed claim is a cooperative yield, not a guest process exit. Only
+    // the control owner can see every outstanding lane and preparation task.
+    void service_runner_pressure(std::span<const std::unique_ptr<Runtime>> runtimes,
+        const XnuScheduler& scheduler)
+    {
+        if (!std::exchange(needs_runner_, false))
+            return;
+        // Prefer sleeping tasks, then the least recently dispatched VM.
+        Runtime* victim = nullptr;
+        std::pair<bool, std::chrono::steady_clock::time_point> oldest;
+        for (const auto& task : runtimes) {
+            if (task->worker_processors || task->pending_exec || task->execution_prepare_task ||
+                task->kernel->process().exited)
+                continue;
+            const auto rank = std::pair {
+                scheduler.process_runnable_count(task->kernel->process().pid) != 0,
+                task->last_native_run.value_or(std::chrono::steady_clock::time_point::min())
+            };
+            if ((victim && rank >= oldest) || !task->memory->has_idle_native_runner())
+                continue;
+            victim = task.get();
+            oldest = rank;
+        }
+        if (victim && victim->memory->release_idle_native_runner()) {
+            // A later claim resumes the same image. Only exec starts a new one.
+            victim->last_native_runner_pid = 0;
+            victim->last_native_run.reset();
+        }
     }
 
     // The caller must arrange a private pager/assist retry for false.
@@ -870,6 +901,7 @@ private:
     }
 
     Output& output_;
+    bool needs_runner_ = false;
     std::vector<std::optional<XnuThreadId>> processor_threads_;
     std::vector<execution::NativeTurnTiming> timings_;
     const std::size_t host_concurrency_;

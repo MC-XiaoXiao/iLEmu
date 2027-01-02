@@ -121,6 +121,9 @@ public:
     virtual native_a32::RunnerSession* a32_session() noexcept { return nullptr; }
     virtual ~NativeMemorySession() = default;
     virtual void trim_idle() {}
+    // Only a stopped helper with all guest writes published can be taken
+    // away from a live address space and reset for another task.
+    virtual bool can_recycle() const noexcept { return false; }
     virtual std::span<const NativeHostLoad> host_image_loads() const noexcept { return {}; }
     [[nodiscard]] virtual bool supports_anywhere_probe() const noexcept { return false; }
     // Check only a proposed ordinary anywhere allocation. No guest bytes or

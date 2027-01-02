@@ -114,6 +114,8 @@ public:
     void set_native_release_store(std::uint32_t entry,
         const FirmwareRoutine& routine, std::uint32_t offset);
     std::size_t trim_idle_native_memory();
+    [[nodiscard]] bool has_idle_native_runner() const;
+    bool release_idle_native_runner();
     [[nodiscard]] std::uint64_t native_shared_read_mask() const noexcept { return native_shared_read_mask_.load(); }
     [[nodiscard]] std::uint64_t native_shared_write_mask() const noexcept { return native_shared_write_mask_.load(); }
     [[nodiscard]] bool native_has_writable_aliases() const noexcept { return native_shared_write_mask() != 0; }

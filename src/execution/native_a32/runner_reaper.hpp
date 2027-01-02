@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <condition_variable>
 #include <memory>
@@ -10,6 +11,10 @@
 #include <thread>
 #include <utility>
 
+#if defined(__ANDROID__)
+#include <android/api-level.h>
+#endif
+
 namespace ilemu::execution::native_a32 {
 
 // One bounded queue per executor factory. A stopped child can still hold
@@ -17,6 +22,33 @@ namespace ilemu::execution::native_a32 {
 // separately from the ownership of those slots.
 class RunnerReaper {
 public:
+    struct CapacityReached {};
+
+    // Android 12+ counts all app children, including warm helpers, against
+    // a shared phantom-process limit (normally 32). Leave some headroom.
+    static bool at_capacity() noexcept
+    {
+        return limit_ && children_.load(std::memory_order_relaxed) >= limit_;
+    }
+
+    static bool reserve() noexcept
+    {
+        if (!limit_)
+            return true;
+        auto count = children_.load(std::memory_order_relaxed);
+        while (count < limit_) {
+            if (children_.compare_exchange_weak(count, count + 1, std::memory_order_relaxed))
+                return true;
+        }
+        return false;
+    }
+
+    static void release() noexcept
+    {
+        if (limit_)
+            children_.fetch_sub(1, std::memory_order_relaxed);
+    }
+
     RunnerReaper() : worker_([this] { drain(); }) {}
     ~RunnerReaper()
     {
@@ -56,6 +88,13 @@ public:
     }
 
 private:
+#if defined(__ANDROID__)
+    static inline const unsigned limit_ = android_get_device_api_level() >= 31 ? 28U : 0U;
+#else
+    static constexpr unsigned limit_ = 0;
+#endif
+    static inline std::atomic<unsigned> children_ {};
+
     void drain()
     {
         std::unique_lock lock(mutex_);
@@ -66,6 +105,7 @@ private:
             auto child = std::move(queue_[head_]);
             lock.unlock();
             wait(child.pid);
+            release();
             child.pins.reset();
             lock.lock();
             head_ = (head_ + 1) % queue_.size();
