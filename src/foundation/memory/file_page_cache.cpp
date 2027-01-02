@@ -1612,32 +1612,35 @@ void GuestFileGenerationRegistry::set_snapshot_locked(
 void GuestFileGenerationRegistry::erase_subtree_entries_locked(
     const std::string& normalized_path, GuestFileMutationKind mutation)
 {
-    const std::filesystem::path subtree { normalized_path };
-    for (auto iterator = entries_.begin(); iterator != entries_.end();) {
-        const std::filesystem::path candidate { iterator->first };
-        const auto relative = candidate.lexically_relative(subtree);
-        const bool inside =
-            candidate == subtree || (!relative.empty() && relative != "." &&
-                                        relative.begin() != relative.end() &&
-                                        *relative.begin() != "..");
-        if (!inside) {
-            ++iterator;
-            continue;
-        }
+    // Normalized keys are ordered by pathname. Visit the exact root
+    // separately: siblings (e.g. "foo-bar") can sort before "foo/".
+    auto root = std::string_view { normalized_path };
+    while (root.size() > 1 && root.back() == '/')
+        root.remove_suffix(1);
+    const auto invalidate = [&](EntryMap::iterator iterator) {
         const auto path = iterator->first;
         if (iterator->second.watch.expired()) {
-            erase_entry_locked(iterator++);
+            erase_entry_locked(iterator);
         } else if (mutation != GuestFileMutationKind::SubtreeCreate) {
             // Preserve the terminal event even if a hard link to the same
             // inode is installed at this path before the next knote probe.
-            set_snapshot_locked(iterator++, { next_revision_++, std::nullopt,
+            set_snapshot_locked(iterator, { next_revision_++, std::nullopt,
                 mutation, std::nullopt });
         } else {
             // Retain the handle and aliases until the new namespace is probed.
-            invalidate_watch_locked((iterator++)->second);
+            invalidate_watch_locked(iterator->second);
         }
         invalidate_global_identity(path);
+    };
+    std::string prefix { root };
+    if (root != "/") {
+        if (const auto exact = entries_.find(root); exact != entries_.end())
+            invalidate(exact);
+        prefix += '/';
     }
+    for (auto it = entries_.lower_bound(prefix);
+        it != entries_.end() && it->first.starts_with(prefix);)
+        invalidate(it++);
 }
 
 void GuestFileGenerationRegistry::evict_entries_locked()

@@ -85,7 +85,8 @@ bool CompatibilityKernel::dispatch_mach_vm_copy_message(
 
     // Read into an independent buffer before overwriting the destination.
     // This preserves XNU vm_map_copyin/vm_map_copy_overwrite overlap semantics.
-    if (!memory_.copy_in(*destination, *bytes))
+    if (!memory_.try_copy_in_private_snapshot(*destination, *bytes) &&
+        !memory_.copy_in(*destination, *bytes))
         return finish(kern_invalid_address);
 
     output_.write(

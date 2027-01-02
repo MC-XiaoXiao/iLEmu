@@ -3861,9 +3861,10 @@ bool UserlandHleRegistry::deliver_deferred_guest_function(
     const auto svc_entry = saved_registers[15] - svc_size;
     const auto return_gate =
         install_continuation(cpu, svc_entry | (interrupted_thumb ? 1U : 0U),
-            [saved_registers, saved_cpsr, saved_extension_registers, saved_fpscr,
+            [this, saved_registers, saved_cpsr, saved_extension_registers, saved_fpscr,
                 completion = std::move(deferred.completion)](
                 UserlandHleCall& completed) mutable {
+                const bool idle = deferred_guest_calls_.empty();
                 if (completion)
                     completion(completed);
                 completed.cpu().registers() = saved_registers;
@@ -3871,6 +3872,20 @@ bool UserlandHleRegistry::deliver_deferred_guest_function(
                 completed.cpu().extension_registers() =
                     saved_extension_registers;
                 completed.cpu().set_fpscr(saved_fpscr);
+
+                // A continuation belongs to this same interrupted receive.
+                // When there is exactly one new step, enter it with the saved
+                // state directly. Replaying the SVC between every pair of HID
+                // helpers would immediately trap back into this dispatcher.
+                if (idle && deferred_guest_calls_.size() == 1 &&
+                    !deferred_guest_calls_.front().wait_for_receive_boundary &&
+                    !completed.pending_ready_ && !completed.tail_call_address_ &&
+                    memory_.supports_native_anywhere_search() &&
+                    deliver_deferred_guest_function(completed.cpu(), completed.process_id(), 0x80U)) {
+                    const auto thumb = (completed.cpu().cpsr() & arm_thumb_state_bit) != 0;
+                    completed.tail_call_address_ = completed.cpu().registers()[15] |
+                        static_cast<std::uint32_t>(thumb);
+                }
             });
     if (!return_gate) {
         deferred_guest_calls_.push_front(std::move(deferred));

@@ -204,6 +204,28 @@ namespace {
         }
     }
 
+    constexpr bool is_packed_color16(std::uint32_t format)
+    {
+        return surface_is_packed_555(format) || format == surface_pixel_format_la08;
+    }
+
+    constexpr std::uint32_t decode_color16(std::uint32_t format, std::uint16_t packed)
+    {
+        if (format == surface_pixel_format_la08)
+            return ((std::uint32_t { packed } >> 8U) << 24U) | ((packed & 0xffU) * 0x010101U);
+        return surface_decode_packed_555(format, packed);
+    }
+
+    constexpr std::uint16_t encode_color16(std::uint32_t format, std::uint32_t pixel)
+    {
+        if (format == surface_pixel_format_la08) {
+            const auto luma = (77U * ((pixel >> 16U) & 0xffU) +
+                150U * ((pixel >> 8U) & 0xffU) + 29U * (pixel & 0xffU) + 128U) >> 8U;
+            return static_cast<std::uint16_t>(((pixel >> 16U) & 0xff00U) | luma);
+        }
+        return surface_encode_packed_555(format, pixel);
+    }
+
     std::uint32_t decode_32bit_pixel(
         std::uint32_t pixel_format, const std::byte* source)
     {
@@ -1625,7 +1647,7 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
     AddressSpace& memory, std::uint32_t id) const
 {
     const auto backing = find(id);
-    if (!backing || (!surface_is_packed_555(backing->pixel_format) &&
+    if (!backing || (!is_packed_color16(backing->pixel_format) &&
                         !surface_is_32bit(backing->pixel_format) &&
                         !surface_is_yuv422(backing->pixel_format) &&
                         !surface_is_nv12(backing->pixel_format)))
@@ -1849,8 +1871,8 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_guest_argb(
         return result;
     }
     const auto yuv = surface_is_yuv422(backing.pixel_format);
-    const auto packed_555 = surface_is_packed_555(backing.pixel_format);
-    if (!surface_is_32bit(backing.pixel_format) && !packed_555 && !yuv)
+    const auto packed_color = is_packed_color16(backing.pixel_format);
+    if (!surface_is_32bit(backing.pixel_format) && !packed_color && !yuv)
         return std::nullopt;
     if (yuv && (backing.width & 1U) != 0U)
         return std::nullopt;
@@ -1884,7 +1906,7 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_guest_argb(
                 source->data() + row_offset, destination, backing.pixel_format);
             continue;
         }
-        if (packed_555) {
+        if (packed_color) {
             for (std::uint32_t x = 0; x < backing.width; ++x) {
                 const auto offset =
                     static_cast<std::size_t>(y) * backing.bytes_per_row +
@@ -1895,7 +1917,7 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_guest_argb(
                         std::to_integer<std::uint16_t>((*source)[offset + 1U])
                         << 8U));
                 pixels[static_cast<std::size_t>(y) * backing.width + x] =
-                    surface_decode_packed_555(backing.pixel_format, packed);
+                    decode_color16(backing.pixel_format, packed);
             }
             continue;
         }
@@ -1926,8 +1948,8 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_guest_argb_region(
 {
     if (surface_is_twiddled_1555(backing))
         return read_twiddled_1555(memory, backing, rectangle);
-    const auto packed_555 = surface_is_packed_555(backing.pixel_format);
-    if (!surface_is_32bit(backing.pixel_format) && !packed_555)
+    const auto packed_color = is_packed_color16(backing.pixel_format);
+    if (!surface_is_32bit(backing.pixel_format) && !packed_color)
         return std::nullopt;
     const auto pixel_size = surface_bytes_per_pixel(backing.pixel_format);
     if (rectangle.x < 0 || rectangle.y < 0 || rectangle.width == 0 ||
@@ -1997,7 +2019,7 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_guest_argb_region(
                 static_cast<std::size_t>(row_bytes));
         if (!bytes)
             return std::nullopt;
-        if (packed_555) {
+        if (packed_color) {
             for (std::uint32_t x = 0; x < rectangle.width; ++x) {
                 const auto byte = static_cast<std::size_t>(x) * pixel_size;
                 const auto packed = static_cast<std::uint16_t>(
@@ -2006,7 +2028,7 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_guest_argb_region(
                         std::to_integer<std::uint16_t>((*bytes)[byte + 1U])
                         << 8U));
                 pixels[static_cast<std::size_t>(row) * rectangle.width + x] =
-                    surface_decode_packed_555(backing.pixel_format, packed);
+                    decode_color16(backing.pixel_format, packed);
             }
             continue;
         }
@@ -2032,7 +2054,7 @@ std::optional<bool> SurfaceStore::cpu_sync_required(
         if (!local)
             return std::nullopt;
         const auto format = local->metadata.pixel_format;
-        if ((!surface_is_32bit(format) && !surface_is_packed_555(format)) ||
+        if ((!surface_is_32bit(format) && !is_packed_color16(format)) ||
             (options.avoid_sync && !options.read_only))
             return false;
         surface = local->publication->host_surface;
@@ -2144,9 +2166,9 @@ bool SurfaceStore::complete_cpu_readback(AddressSpace& memory,
             if ((*pixels)[index] != captured.frame.pixels[index])
                 continue;
             baseline[index] =
-                surface_is_packed_555(backing->pixel_format)
-                    ? surface_decode_packed_555(backing->pixel_format,
-                          surface_encode_packed_555(
+                is_packed_color16(backing->pixel_format)
+                    ? decode_color16(backing->pixel_format,
+                          encode_color16(
                               backing->pixel_format, (*pixels)[index]))
                     : (*pixels)[index];
         }
@@ -2199,7 +2221,7 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
         sync_state = local->publication->sync_state;
     }
     if (!backing || (!surface_is_32bit(backing->pixel_format) &&
-                        !surface_is_packed_555(backing->pixel_format)))
+                        !is_packed_color16(backing->pixel_format)))
         return backing ? CpuImportResult::Completed : CpuImportResult::Failed;
     if (surface) {
         const auto reader = surface->reader();
@@ -2917,7 +2939,7 @@ bool SurfaceStore::write_argb(AddressSpace& memory, std::uint32_t id,
     std::span<const std::uint32_t> pixels) const
 {
     const auto backing = find(id);
-    if (!backing || (!surface_is_packed_555(backing->pixel_format) &&
+    if (!backing || (!is_packed_color16(backing->pixel_format) &&
                         !surface_is_32bit(backing->pixel_format) &&
                         !surface_is_yuv422(backing->pixel_format) &&
                         !surface_is_nv12(backing->pixel_format))) {
@@ -2955,14 +2977,14 @@ bool SurfaceStore::write_argb(AddressSpace& memory, std::uint32_t id,
     }
 
     if (const auto surface = host_surface(id)) {
-        if (surface_is_packed_555(backing->pixel_format)) {
+        if (is_packed_color16(backing->pixel_format)) {
             auto mapping =
                 surface->map_cpu(true, PerfCpuMapReason::CoreSurface);
             std::transform(pixels.begin(), pixels.end(),
                 mapping.frame().pixels.begin(),
                 [format = backing->pixel_format](std::uint32_t pixel) {
-                    return surface_decode_packed_555(
-                        format, surface_encode_packed_555(format, pixel));
+                    return decode_color16(
+                        format, encode_color16(format, pixel));
                 });
         } else {
             surface->replace_cpu(pixels);
@@ -3250,7 +3272,7 @@ bool SurfaceStore::update_guest_snapshot(const Backing& backing,
         sync_state->matching_cpu_generation = 0;
     auto& snapshot = sync_state->snapshot();
     const bool packed =
-        encode_pixels && surface_is_packed_555(backing.pixel_format);
+        encode_pixels && is_packed_color16(backing.pixel_format);
     if (!packed && pixels.size() == pixel_count) {
         snapshot.assign(pixels.begin(), pixels.end());
         sync_state->compact_snapshot();
@@ -3270,8 +3292,8 @@ bool SurfaceStore::update_guest_snapshot(const Backing& backing,
         const auto source = static_cast<std::size_t>(row) * rectangle.width;
         if (packed) {
             for (std::size_t x = 0; x < rectangle.width; ++x)
-                snapshot[offset + x] = surface_decode_packed_555(
-                    backing.pixel_format, surface_encode_packed_555(
+                snapshot[offset + x] = decode_color16(
+                    backing.pixel_format, encode_color16(
                         backing.pixel_format, pixels[source + x]));
         } else {
             std::copy_n(pixels.begin() + static_cast<std::ptrdiff_t>(source),
@@ -3286,8 +3308,8 @@ bool SurfaceStore::write_argb_region_to_guest(AddressSpace& memory,
     const Backing& backing, HostRectangle rectangle,
     std::span<const std::uint32_t> pixels) const
 {
-    const auto packed_555 = surface_is_packed_555(backing.pixel_format);
-    if (!surface_is_32bit(backing.pixel_format) && !packed_555)
+    const auto packed_color = is_packed_color16(backing.pixel_format);
+    if (!surface_is_32bit(backing.pixel_format) && !packed_color)
         return false;
     const auto pixel_size = surface_bytes_per_pixel(backing.pixel_format);
     const auto pixel_count =
@@ -3342,7 +3364,7 @@ bool SurfaceStore::write_argb_region_to_guest(AddressSpace& memory,
         }
     }
     std::vector<std::byte> encoded_row;
-    if (packed_555 || backing.pixel_format == surface_pixel_format_rgba ||
+    if (packed_color || backing.pixel_format == surface_pixel_format_rgba ||
         std::endian::native != std::endian::little)
         encoded_row.resize(static_cast<std::size_t>(row_bytes));
     for (std::uint32_t y = 0; y < rectangle.height; ++y) {
@@ -3352,10 +3374,10 @@ bool SurfaceStore::write_argb_region_to_guest(AddressSpace& memory,
                                static_cast<std::uint32_t>(rectangle.x),
                 rectangle.width);
         std::span<const std::byte> bytes;
-        if (packed_555) {
+        if (packed_color) {
             for (std::uint32_t x = 0; x < rectangle.width; ++x) {
                 const auto packed =
-                    surface_encode_packed_555(backing.pixel_format, row[x]);
+                    encode_color16(backing.pixel_format, row[x]);
                 const auto offset = static_cast<std::size_t>(x) * pixel_size;
                 encoded_row[offset] = static_cast<std::byte>(packed & 0xffU);
                 encoded_row[offset + 1U] =

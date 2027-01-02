@@ -48,6 +48,46 @@ namespace {
         return { iokit_abi::success, { } };
     }
 
+    MethodResult dispatch_control_method(KernelSharedState::IOKitConnection& connection,
+        std::uint32_t selector, std::span<const std::uint64_t> scalar_input,
+        std::span<const std::byte> inband_input, std::uint32_t scalar_output_capacity,
+        std::uint32_t inband_output_capacity, bool logical_reset)
+    {
+        if (inband_output_capacity != 0)
+            return { iokit_abi::bad_argument, { } };
+
+        if (selector == static_cast<std::uint32_t>(BasebandSelector::IdentifyClient)) {
+            // AppleBasebandN51 copies a 64-byte label into this user client and
+            // forces the last byte to NUL. The label carries no authority.
+            if (!scalar_input.empty() ||
+                inband_input.size() != client_label_size ||
+                scalar_output_capacity != 0) {
+                return { iokit_abi::bad_argument, { } };
+            }
+            const auto label =
+                inband_input.first(client_label_size - 1);
+            const auto end = std::ranges::find(label, std::byte { });
+            connection.baseband_client_label.assign(
+                reinterpret_cast<const char*>(label.data()),
+                static_cast<std::size_t>(end - label.begin()));
+            return { iokit_abi::success, { } };
+        }
+        if (selector == static_cast<std::uint32_t>(BasebandSelector::GetReset)) {
+            if (!scalar_input.empty() || !inband_input.empty() ||
+                scalar_output_capacity != 1) {
+                return { iokit_abi::bad_argument, { } };
+            }
+            // The 32-bit controller has a logical reset line. Power commands
+            // complete synchronously, so no reset remains asserted when queried.
+            if (logical_reset)
+                return { iokit_abi::success, { 0U } };
+            // The arm64 controller instead requests a physical GPIO reading.
+            return { iokit_abi::offline, { } };
+        }
+        return dispatch_power_method(
+            selector, scalar_input, inband_input, scalar_output_capacity);
+    }
+
 } // namespace
 
 std::optional<ServiceKind> matching_service(
@@ -124,9 +164,12 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
             inband_input, scalar_output_capacity, inband_output_capacity);
     }
 
-    if (service->second.class_name == service_class)
-        return dispatch_power_method(
-            selector, scalar_input, inband_input, scalar_output_capacity);
+    if (service->second.class_name == service_class) {
+        if (!state.baseband_device_state.available())
+            return MethodResult { iokit_abi::no_device, { } };
+        return dispatch_control_method(connection->second, selector, scalar_input,
+            inband_input, scalar_output_capacity, inband_output_capacity, true);
+    }
 
     if (service->second.user_client_kind !=
         KernelSharedState::IOKitUserClientKind::SerialMultiplexer) {
@@ -207,8 +250,6 @@ MethodResult dispatch_arm64_connect_method_locked(KernelSharedState& state,
     std::uint32_t scalar_output_capacity,
     std::uint32_t inband_output_capacity)
 {
-    constexpr std::uint32_t get_reset = 4;
-    constexpr std::uint32_t identify_client = 20;
     const auto connection = state.iokit_connections.find(connection_object);
     if (connection == state.iokit_connections.end() ||
         connection->second.owner_pid != process.pid ||
@@ -218,35 +259,8 @@ MethodResult dispatch_arm64_connect_method_locked(KernelSharedState& state,
     }
     if (!state.baseband_device_state.available())
         return { iokit_abi::no_device, { } };
-    if (inband_output_capacity != 0)
-        return { iokit_abi::bad_argument, { } };
-
-    if (selector == identify_client) {
-        // AppleBasebandN51 copies a 64-byte label into this user client and
-        // forces the last byte to NUL. The label carries no authority.
-        if (!scalar_input.empty() ||
-            inband_input.size() != arm64_client_label_size ||
-            scalar_output_capacity != 0) {
-            return { iokit_abi::bad_argument, { } };
-        }
-        const auto label =
-            inband_input.first(arm64_client_label_size - 1);
-        const auto end = std::ranges::find(label, std::byte { });
-        connection->second.baseband_client_label.assign(
-            reinterpret_cast<const char*>(label.data()),
-            static_cast<std::size_t>(end - label.begin()));
-        return { iokit_abi::success, { } };
-    }
-    if (selector == get_reset) {
-        if (!scalar_input.empty() || !inband_input.empty() ||
-            scalar_output_capacity != 1) {
-            return { iokit_abi::bad_argument, { } };
-        }
-        // The transport has no physical reset line from which to read GPIO.
-        return { iokit_abi::offline, { } };
-    }
-    return dispatch_power_method(
-        selector, scalar_input, inband_input, scalar_output_capacity);
+    return dispatch_control_method(connection->second, selector, scalar_input,
+        inband_input, scalar_output_capacity, inband_output_capacity, false);
 }
 
 } // namespace ilemu::kernel_iokit::baseband

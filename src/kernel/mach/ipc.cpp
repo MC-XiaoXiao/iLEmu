@@ -216,8 +216,8 @@ namespace {
         const auto task_generation = changes.task(sender);
         using WaitObject = KernelSharedState::MachWaitProviderCache::Object;
         const auto inspect = [&](std::uint32_t object, WaitObject* cached) {
-            const auto* port = state.mach_port_objects.find(object);
-            if (!port || !port->send_once_rights || port->receive_owner != sender)
+            const auto* port = state.mach_port_objects.find_send_once(object);
+            if (!port || port->receive_owner != sender)
                 return;
             // A hit already validated the receiving space's generation.
             // Never admit a token-bearing object before checking its right.

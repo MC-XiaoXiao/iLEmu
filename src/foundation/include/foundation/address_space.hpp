@@ -425,6 +425,10 @@ public:
     // ordinary copy-in semantics. As with copy_in, callers invalidate code.
     bool copy_in_immutable_page(std::uint32_t address,
         std::span<const std::byte> data);
+    // Install a large VM copy into untouched anonymous pages. A declined
+    // copy leaves the destination unchanged for the ordinary copy-in path.
+    bool try_copy_in_private_snapshot(std::uint32_t address,
+        std::span<const std::byte> data);
     // Applies a preflighted set of writes under one address-space lock. File
     // backed pages are detached at most once per touched page and executable
     // generation/JIT write bookkeeping is coalesced across the batch.

@@ -126,9 +126,12 @@ public:
         std::optional<Clock::time_point> ui_ready_at;
         bool ui_ready {};
 
-        void observe(Clock::time_point now, bool presented, std::uint64_t submissions)
+        void observe(Clock::time_point now, bool presented, std::uint64_t submissions, bool display_on)
         {
-            if (!ui_ready && presented && submissions >= 15) {
+            // A quiet lock screen can put the panel to sleep before the
+            // usual burst of startup frames. No more swaps are due until
+            // wake. Keep the real guest-present and settling gates in both cases.
+            if (!ui_ready && presented && (!display_on || submissions >= 15)) {
                 ui_ready_at = now;
                 ui_ready = true;
             }

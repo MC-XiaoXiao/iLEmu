@@ -1661,8 +1661,8 @@ struct KernelSharedState {
         // candidates live on release, destruction and receive-right loss.
         void make_send_once(std::uint32_t object)
         {
-            auto* port = find(object);
-            if (port && ++port->send_once_rights == 1U)
+            const auto* port = PortObjectTable::make_send_once(object);
+            if (port && port->send_once_rights == 1U)
                 ++changes.task(port->receive_owner);
         }
         [[nodiscard]] bool set_receive_owner(std::uint32_t object, std::uint32_t owner)

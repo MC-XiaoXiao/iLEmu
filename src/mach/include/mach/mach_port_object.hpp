@@ -255,18 +255,32 @@ public:
     // Hold mach_mutex. MAKE creates one token; MOVE and namespace copyout
     // preserve it. Only destination consumption releases it. Dead ports no
     // longer have observable status and their tokens may finish cleanup later.
-    void make_send_once(PortObjectId object)
+    PortObject* make_send_once(PortObjectId object)
     {
-        if (auto* found = find(object))
-            ++found->send_once_rights;
+        auto* found = find(object);
+        if (found && ++found->send_once_rights == 1U)
+            mark_send_once(object, true);
+        return found;
     }
 
     void release_send_once(PortObjectId object)
     {
         if (auto* found = find(object)) {
             assert(found->send_once_rights != 0U);
-            --found->send_once_rights;
+            if (!--found->send_once_rights)
+                mark_send_once(object, false);
         }
+    }
+
+    // A receive set can contain hundreds of cold ports. Reject members
+    // without reply tokens before fetching their individual port records.
+    [[nodiscard]] const PortObject* find_send_once(PortObjectId object) const
+    {
+        const auto id = synthetic_index(object);
+        if (!(object & 0xffU) && id < dense_limit && !send_once_[id])
+            return nullptr;
+        const auto* port = find(object);
+        return port && port->send_once_rights ? port : nullptr;
     }
 
     [[nodiscard]] std::optional<std::uint32_t> sequence_number(
@@ -359,8 +373,10 @@ public:
         if (!slot)
             return false;
         slot->importance->deactivate();
-        if (const auto id = synthetic_index(object); id < dense_limit)
+        if (const auto id = synthetic_index(object); id < dense_limit) {
             dense_[id] = nullptr;
+            send_once_.reset(id);
+        }
         slot.reset();
         --direct_size_;
         chunk->occupied[index % page_size] = false;
@@ -381,6 +397,14 @@ private:
     }
     static constexpr std::size_t dense_limit = 128 * 1024;
     std::vector<PortObject*> dense_;
+    std::bitset<dense_limit> send_once_;
+
+    void mark_send_once(PortObjectId object, bool present) noexcept
+    {
+        const auto id = synthetic_index(object);
+        if (!(object & 0xffU) && id < dense_limit)
+            send_once_[id] = present;
+    }
 
     // KernelSharedState::allocate_mach_object starts at 0x10000 and
     // advances by 0x100. Pack that entire sequence after the fixed boot

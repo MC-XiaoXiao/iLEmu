@@ -49,6 +49,9 @@ inline constexpr std::uint32_t surface_pixel_format_bgra =
     surface_fourcc('B', 'G', 'R', 'A');
 inline constexpr std::uint32_t surface_pixel_format_rgba =
     surface_fourcc('R', 'G', 'B', 'A');
+// Two channels per texel in increasing address order, luminance then alpha.
+inline constexpr std::uint32_t surface_pixel_format_la08 =
+    surface_fourcc('L', 'A', '0', '8');
 inline constexpr std::uint32_t surface_pixel_format_rgb555 =
     surface_fourcc('R', 'G', '1', '5');
 // Public CoreSurface client images use 'L555' for the same little-endian,
@@ -139,8 +142,7 @@ constexpr std::uint32_t surface_bytes_per_pixel(std::uint32_t pixel_format)
 {
     if (surface_is_32bit(pixel_format))
         return 4U;
-    if (surface_is_rgb555(pixel_format) ||
-        pixel_format == surface_pixel_format_argb1555 ||
+    if (surface_is_packed_555(pixel_format) || pixel_format == surface_pixel_format_la08 ||
         surface_is_yuv422(pixel_format)) {
         return 2U;
     }

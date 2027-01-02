@@ -682,6 +682,13 @@ void EmulatorSession::run()
         return control_stop_requested || host.stop_requested();
     };
     LiveButtonScheduler live_button_scheduler;
+    struct PendingHomeWake {
+        std::optional<std::uint64_t> awaiting_frame_after;
+        std::chrono::steady_clock::time_point deadline;
+        std::chrono::milliseconds delay;
+        std::chrono::milliseconds hold;
+    };
+    std::optional<PendingHomeWake> pending_home_wake;
     LiveTouchScheduler live_touch_scheduler;
     struct TransitionAttribution {
         std::mutex mutex;
@@ -703,6 +710,13 @@ void EmulatorSession::run()
     } transition_attribution;
     std::optional<std::string> pending_touch_input_completion;
     std::optional<std::string> pending_button_input_completion;
+    const auto cancel_pending_unlock = [&](SystemButton button) {
+        if (pending_home_wake && (button == SystemButton::Home || button == SystemButton::Lock)) {
+            pending_home_wake.reset();
+            if (pending_button_input_completion == "unlock")
+                pending_button_input_completion.reset();
+        }
+    };
     if (options.windowed) {
         display_presenter = host.create_display(device);
         if (!display_presenter)
@@ -2997,6 +3011,8 @@ void EmulatorSession::run()
             if (deadline && (!host_control_deadline || *deadline < *host_control_deadline))
                 host_control_deadline = deadline;
         };
+        if (pending_home_wake)
+            include(pending_home_wake->deadline);
         include(live_touch_scheduler.next_deadline());
         if (touch_replay)
             include(touch_replay->next_deadline());
@@ -4914,6 +4930,7 @@ void EmulatorSession::run()
                 }
                 for (const auto& input : display_presenter->take_button_events()) {
                     host_phase_ran = true;
+                    cancel_pending_unlock(input.button);
                     note_interactive_host_activity();
                     initial_runtime->kernel->enqueue_system_button(input);
                     if (input.phase == SystemButtonPhase::Up)
@@ -4938,7 +4955,7 @@ void EmulatorSession::run()
         const bool input_due = !native_a32 || !fast_refill || ui_refill || !host_control_deadline ||
             *host_control_deadline <= next_async_housekeeping();
         if (input_due && (touch_replay || !live_touch_scheduler.empty() || !live_button_scheduler.empty() ||
-                pending_touch_input_completion || pending_button_input_completion)) {
+                pending_home_wake || pending_touch_input_completion || pending_button_input_completion)) {
             if (touch_replay && !touch_replay->empty()) {
                 for (const auto& input : touch_replay->poll()) {
                     host_phase_ran = true;
@@ -4957,6 +4974,27 @@ void EmulatorSession::run()
                 mark_transition_input_complete(*pending_touch_input_completion);
                 pending_touch_input_completion.reset();
             }
+            if (pending_home_wake) {
+                auto& wake = *pending_home_wake;
+                // On a cold launch the first guest swap can arrive seconds
+                // after the wake request. Start the settle delay only once
+                // both the panel and a new guest frame are available.
+                if (loop_host_now >= wake.deadline) {
+                    if (wake.awaiting_frame_after) {
+                        output.marker("[control] unlock cancelled: display wake timed out");
+                    } else if (initial_runtime->kernel->display_powered_on()) {
+                        live_button_scheduler.schedule_press(SystemButton::Home, {}, wake.hold);
+                    }
+                    pending_home_wake.reset();
+                    host_phase_ran = true;
+                } else if (wake.awaiting_frame_after &&
+                           presented_before_poll != *wake.awaiting_frame_after &&
+                           initial_runtime->kernel->display_powered_on()) {
+                    wake.awaiting_frame_after.reset();
+                    wake.deadline = loop_host_now + wake.delay;
+                    host_phase_ran = true;
+                }
+            }
             live_button_scheduler.poll(scheduled_buttons);
             for (const auto& input : scheduled_buttons) {
                 host_phase_ran = true;
@@ -4964,7 +5002,7 @@ void EmulatorSession::run()
                 initial_runtime->kernel->enqueue_system_button(input);
                 output.marker("[control] scheduled button event queued");
             }
-            if (pending_button_input_completion && live_button_scheduler.empty()) {
+            if (pending_button_input_completion && !pending_home_wake && live_button_scheduler.empty()) {
                 host_phase_ran = true;
                 mark_transition_input_complete(*pending_button_input_completion);
                 pending_button_input_completion.reset();
@@ -5046,6 +5084,7 @@ void EmulatorSession::run()
                         }
                         break;
                     case LiveControlCommandKind::Button:
+                        cancel_pending_unlock(command.system_button.button);
                         note_interactive_host_activity();
                         initial_runtime->kernel->enqueue_system_button(
                             command.system_button);
@@ -5053,6 +5092,7 @@ void EmulatorSession::run()
                         mark_transition_input_complete("button");
                         break;
                     case LiveControlCommandKind::ButtonHold:
+                        cancel_pending_unlock(command.system_button.button);
                         note_interactive_host_activity();
                         initial_runtime->kernel->enqueue_system_button(
                             SystemButtonInput { command.system_button.button,
@@ -5069,6 +5109,7 @@ void EmulatorSession::run()
                         }
                         break;
                     case LiveControlCommandKind::ButtonClicks:
+                        cancel_pending_unlock(command.system_button.button);
                         note_interactive_host_activity();
                         live_button_scheduler.schedule_clicks(
                             command.system_button.button, command.button_click_count);
@@ -5078,20 +5119,22 @@ void EmulatorSession::run()
                         break;
                     case LiveControlCommandKind::UnlockHome: {
                         note_interactive_host_activity();
-                        // The panel can still be powered during the lock
-                        // transition. Complete the physical wake and delayed
-                        // unlock sequence independently of that display state.
+                        const auto sequence = display_state->presented_frames();
+                        const bool waking = !initial_runtime->kernel->display_powered_on();
                         initial_runtime->kernel->enqueue_system_button(
                             { SystemButton::Home, SystemButtonPhase::Down });
                         initial_runtime->kernel->enqueue_system_button(
                             { SystemButton::Home, SystemButtonPhase::Up });
-                        live_button_scheduler.schedule_press(SystemButton::Home,
-                            command.button_delay, command.button_hold);
+                        pending_home_wake = PendingHomeWake {
+                            waking ? std::optional { sequence } : std::nullopt,
+                            loop_host_now + (waking ? std::chrono::seconds { 30 } : command.button_delay),
+                            command.button_delay, command.button_hold };
                         pending_button_input_completion = "unlock";
                         output.marker("[control] unlock=press-home wake=1");
                         break;
                     }
                     case LiveControlCommandKind::Home:
+                        cancel_pending_unlock(SystemButton::Home);
                         note_interactive_host_activity();
                         initial_runtime->kernel->enqueue_system_button(
                             SystemButtonInput {
@@ -5103,6 +5146,7 @@ void EmulatorSession::run()
                         mark_transition_input_complete("home");
                         break;
                     case LiveControlCommandKind::Lock:
+                        cancel_pending_unlock(SystemButton::Lock);
                         note_interactive_host_activity();
                         initial_runtime->kernel->enqueue_system_button(
                             SystemButtonInput {
@@ -6499,7 +6543,8 @@ void EmulatorSession::run()
         // than the XNU dispatch preference.
         const bool recent_input = interaction_generation != 0U &&
             dispatch_now - last_input_dispatch < std::chrono::milliseconds { 600 };
-        const bool scheduled_input = !live_touch_scheduler.empty() || !live_button_scheduler.empty();
+        const bool scheduled_input = !live_touch_scheduler.empty() || !live_button_scheduler.empty() ||
+            pending_home_wake.has_value();
         const auto active_submission = [&](std::chrono::steady_clock::time_point now) {
             return !native_a32 || NativeResidencyPolicy::active_display_submission(now,
                 last_display_submission, last_interactive_host_activity,
@@ -6539,7 +6584,7 @@ void EmulatorSession::run()
         if (!guest_frame_presented && observed_display_submissions != 0)
             guest_frame_presented = !display_state->showing_boot_logo();
         if (native_a32 && !native_boot.ui_ready && guest_frame_presented) {
-            native_boot.observe(frame_now, guest_frame_presented, observed_display_submissions);
+            native_boot.observe(frame_now, guest_frame_presented, observed_display_submissions, display_on);
             if (native_boot.ui_ready)
                 next_native_trim = next_native_detach =
                     *native_boot.ui_ready_at + NativeProcessRuntime::BootState::settle_interval;

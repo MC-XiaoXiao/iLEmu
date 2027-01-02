@@ -1079,7 +1079,11 @@ bool AddressSpace::map_anonymous(std::uint32_t address, std::uint32_t size,
         }
     }
     map_range_locked(first, end, permissions, attributes);
-    if (mode == AnonymousMappingMode::Anywhere && native_memory_session_)
+    // Mach anywhere allocations also use Exclusive after choosing their
+    // address. Preserve the original bounds before adjacent regions merge.
+    if (native_memory_session_ && (mode == AnonymousMappingMode::Anywhere ||
+            (mode == AnonymousMappingMode::Exclusive &&
+                permissions == (MemoryPermission::Read | MemoryPermission::Write))))
         native_memory_session_->anonymous_allocation(first, end);
     return true;
 }

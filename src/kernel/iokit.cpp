@@ -2913,8 +2913,8 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
             dispatch(kernel_iokit::display::dispatch_connect_method,
                 shared_state, process);
             break;
-        // Baseband and IP appender services also use Generic.
-        case Kind::Generic:
+        case Kind::Baseband:
+        case Kind::Generic: // AppleIPAppender
         case Kind::SerialMultiplexer:
             dispatch(kernel_iokit::baseband::dispatch_connect_method,
                 shared_state, process);

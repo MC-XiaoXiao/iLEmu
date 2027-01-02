@@ -101,14 +101,13 @@ public:
         if (!interactive_mode_ || !polling_ || reserved == prime_reserved_ || !CPU_COUNT(&owner_))
             return;
         prime_reserved_ = reserved;
-        // Boot keeps Prime busy. Once the UI is live, core_ctl can isolate
-        // it between frames, so keep a fast peer available even across locks.
         if (reserved)
             exited_boot_ = true;
-        if (avoid_prime_only() && prime_pinned())
+        if (prefer_peer() && !peer_pinned() && !try_pin_peer()) {
             share_fast_cores();
-        else
-            publish_masks();
+            return;
+        }
+        publish_masks();
     }
 
     static bool background_throttled() noexcept
@@ -193,8 +192,12 @@ public:
         // intended CPU. Check the mask itself, amortized across handoffs.
         if (!CPU_COUNT(&owner_))
             return;
-        // Recover after a temporary cpuset restriction. try_pin_prime() skips
-        // straight to the pair on isolatable Prime cores after boot.
+        // Recover after a temporary cpuset restriction. A control owner
+        // bound to an isolated core must still have a runnable fallback.
+        if (prefer_peer() && !peer_pinned() && try_pin_peer()) {
+            publish_masks();
+            return;
+        }
         if (clusters_.can_reserve_prime() && CPU_EQUAL(&owner_, &clusters_.fast) &&
             (try_pin_prime() || pin(clusters_.prime_pair()))) {
             publish_masks();
@@ -203,7 +206,13 @@ public:
         cpu_set_t current {};
         if (sched_getaffinity(0, sizeof(current), &current) || !CPU_EQUAL(&current, &owner_)) {
             // Prime may have gone offline since the initial reservation.
-            if (!pin(owner_) && !CPU_EQUAL(&owner_, &clusters_.fast))
+            if (pin(owner_))
+                return;
+            if (prime_pinned())
+                prime_pin_failed_ = true;
+            if (prefer_peer() && try_pin_peer())
+                publish_masks();
+            else if (!CPU_EQUAL(&owner_, &clusters_.fast))
                 share_fast_cores();
         }
     }
@@ -227,6 +236,36 @@ private:
     bool avoid_prime_only() const noexcept
     {
         return exited_boot_ && clusters_.prime_core_ctl_isolatable;
+    }
+
+    // Direct execution alternates between the controller and the guest
+    // carrier. Give them one verified CPU so the transport parks the sender
+    // instead of polling on a second core. A unique Prime may disappear
+    // between frames on core_ctl systems. Prefer it during boot while it lasts.
+    bool prefer_peer() const noexcept
+    {
+        return has_little_ && CPU_COUNT(&clusters_.fast) >= 3 &&
+            (prime_pin_failed_ || (exited_boot_ &&
+                (clusters_.prime_core_ctl_isolatable || CPU_COUNT(&clusters_.prime) > 1)));
+    }
+
+    bool peer_pinned() const noexcept
+    {
+        return CPU_COUNT(&owner_) == 1 && !prime_pinned();
+    }
+
+    bool try_pin_peer() noexcept
+    {
+        const auto peers = clusters_.helper_mask();
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (!CPU_ISSET(cpu, &peers))
+                continue;
+            cpu_set_t target {};
+            CPU_SET(cpu, &target);
+            if (pin(target))
+                return true;
+        }
+        return false;
     }
 
     bool prime_pinned() const noexcept
@@ -259,6 +298,12 @@ private:
 
     void publish_masks() const noexcept
     {
+        if (peer_pinned() && prefer_peer()) {
+            auto workers = clusters_.helper_mask();
+            CPU_XOR(&workers, &workers, &owner_);
+            AndroidWorkerAffinity::publish({ workers, clusters_.little, workers, owner_ });
+            return;
+        }
         const auto helpers = clusters_.helper_mask();
         const bool paired = clusters_.can_reserve_prime() && CPU_COUNT(&owner_) == 2 &&
             (CPU_COUNT(&clusters_.fast) == 4 || avoid_prime_only());
@@ -279,7 +324,7 @@ private:
         original_ = allowed;
         has_little_ = CPU_COUNT(&clusters_.little) > 0;
         background_isolated_.store(false, std::memory_order_relaxed);
-        if (try_pin_prime())
+        if (try_pin_prime() || (prefer_peer() && try_pin_peer()))
             publish_masks();
         else
             share_fast_cores();
