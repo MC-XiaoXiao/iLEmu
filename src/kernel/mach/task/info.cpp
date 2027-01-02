@@ -172,12 +172,30 @@ std::optional<std::uint32_t> Information::dispatch_arm64_locked(
     if (target == state.processes.end() || target->second.exited)
         return send(Result { darwin::mach::invalid_argument });
 
-    // A task name grants only these aggregate counters.
     const auto flavor = read_little_word(bytes, 32U);
+    const auto capacity = read_little_word(bytes, 36U);
+    if (flavor == audit_token_flavor || flavor == security_token_flavor) {
+        // XNU accepts a task-name right for identity queries. FrontBoard
+        // uses the name right carried in a request to identify its client.
+        const auto count = word_count(state.darwin_version, flavor, capacity);
+        if (capacity < count)
+            return send(Result { darwin::mach::invalid_argument });
+        Result result;
+        result.words[3] = static_cast<std::uint32_t>(count);
+        result.count = 4U + count;
+        if (flavor == audit_token_flavor) {
+            const auto token = target->second.audit_token(pid);
+            std::copy(token.begin(), token.end(), result.words.begin() + 4);
+        } else {
+            result.words[4] = target->second.effective_uid;
+            result.words[5] = target->second.effective_gid;
+        }
+        return send(result);
+    }
     const bool active_threads = flavor == thread_times_flavor;
     const auto count = active_threads ? thread_times_word_count
         : flavor == basic_64_2_flavor ? basic_64_2_word_count : 0U;
-    if (count == 0U || read_little_word(bytes, 36U) < count || !scheduler)
+    if (count == 0U || capacity < count || !scheduler)
         return send(Result { darwin::mach::invalid_argument });
     const auto statistics = scheduler->task_statistics(pid, active_threads);
     if (!statistics)

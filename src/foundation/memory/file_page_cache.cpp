@@ -2757,13 +2757,13 @@ std::optional<std::shared_ptr<GuestFileBacking>> FilePageCache::open_mapping(
 std::shared_ptr<FileMappingPreparation> FileMappingPreparation::begin(
     std::shared_ptr<FilePageCache> cache, const std::filesystem::path& path,
     std::uint64_t file_offset, std::uint64_t size, int source_descriptor,
-    bool defer_completion, std::uint64_t eof_alignment)
+    bool defer_completion, std::uint64_t eof_alignment, Extent extent)
 {
-    if (!cache)
+    if (!cache || (extent == Extent::LiveVnode && source_descriptor < 0))
         return { };
     auto preparation = cache->prepare_mapping(
         path, file_offset, size, std::nullopt, std::nullopt, { }, { }, { },
-        source_descriptor, defer_completion, eof_alignment);
+        source_descriptor, defer_completion, eof_alignment, extent);
     if (preparation)
         preparation->cache_ = std::move(cache);
     return preparation;
@@ -2806,7 +2806,8 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
     std::shared_ptr<const std::vector<std::byte>> immutable_snapshot,
     std::shared_ptr<const ImmutableFileView> immutable_file_view,
     std::shared_ptr<const GuestFileBacking> reusable_mapping,
-    int source_descriptor, bool defer_completion, std::uint64_t eof_alignment)
+    int source_descriptor, bool defer_completion, std::uint64_t eof_alignment,
+    FileMappingPreparation::Extent extent)
 {
     if (size == 0 || eof_alignment == 0 ||
         file_offset % guest_memory_page_size != 0) {
@@ -2881,14 +2882,17 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
     if (expected_generation && *expected_generation != generation) {
         return { };
     }
-    if (file_offset > file_size) {
-        return { };
-    }
-    const auto available = file_size - file_offset;
-    const auto remainder = available % eof_alignment;
-    const auto padding = remainder == 0 ? 0 : eof_alignment - remainder;
-    if (size > available && size - available > padding) {
-        return { };
+    const auto available =
+        file_offset < file_size ? file_size - file_offset : 0;
+    if (extent == FileMappingPreparation::Extent::LiveVnode) {
+        constexpr std::uint64_t limit = std::numeric_limits<off_t>::max();
+        if (file_offset > limit || size > limit - file_offset)
+            return { };
+    } else {
+        const auto remainder = available % eof_alignment;
+        const auto padding = remainder == 0 ? 0 : eof_alignment - remainder;
+        if (size > available && size - available > padding)
+            return { };
     }
     // An immutable view already carries the exact generation and content
     // identity. Use its content-addressed backing as the page-cache key and

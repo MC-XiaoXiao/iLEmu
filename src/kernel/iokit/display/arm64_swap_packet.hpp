@@ -13,6 +13,8 @@ namespace ilemu::kernel_iokit::display {
 // have not moved. The fourth plane is absent, not an alias of source.x.
 inline constexpr std::size_t scanout_size = 0x138;
 inline constexpr std::size_t three_plane_size = 0x1a8;
+// Extra per-frame metadata follows the same three layer descriptors.
+inline constexpr std::size_t extended_three_plane_size = 0x220;
 using ScanoutPacket = std::array<std::byte, scanout_size>;
 
 inline ScanoutPacket expand_three_plane_swap(

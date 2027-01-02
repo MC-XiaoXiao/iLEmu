@@ -53,6 +53,9 @@ namespace ilemu::kernel_iokit::seatbelt {
     case Client::Baseband:
         client_class = baseband::user_client_class;
         break;
+    case Client::IpAppender:
+        client_class = "AppleIPAppenderUserClient";
+        break;
     case Client::NetworkStack:
         client_class = "IONetworkStackUserClient";
         break;

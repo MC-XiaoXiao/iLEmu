@@ -98,11 +98,18 @@ class Decoder {
 public:
     explicit Decoder(std::span<const std::byte> bytes) : bytes_(bytes) {}
 
-    std::optional<Property> matching()
+    std::optional<Property> decode()
     {
         Property root;
-        if (word() != signature || !read(root, true, 0) ||
-            root.kind != Kind::Dictionary || !bytes_.empty())
+        if (word() != signature || !read(root, true, 0) || !bytes_.empty())
+            return std::nullopt;
+        return root;
+    }
+
+    std::optional<Property> matching()
+    {
+        auto root = decode();
+        if (!root || root->kind != Kind::Dictionary)
             return std::nullopt;
         return root;
     }

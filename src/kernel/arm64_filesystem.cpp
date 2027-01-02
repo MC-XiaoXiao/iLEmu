@@ -781,6 +781,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::unmount_filesystem(
             return ReturnValue::failure(device_busy);
         if ((flags & mount_force) == 0 &&
             (on_mount(working_directory_.generic_string(), target) ||
+                std::ranges::any_of(thread_working_directories_,
+                    [&](const auto& entry) {
+                        return on_mount(entry.second.generic_string(), target);
+                    }) ||
                 std::ranges::any_of(files_, [&](const auto& file) {
                     return on_mount(file.second.guest_path, target);
                 }))) {

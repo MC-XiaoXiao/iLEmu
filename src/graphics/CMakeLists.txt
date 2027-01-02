@@ -7,6 +7,7 @@ add_library(ilemu_graphics STATIC
     metal/metal_ir.cpp
     metal/msl_frontend.cpp
     metal/air_module.cpp
+    metal/air_control_flow.cpp
     metal/llvm_bitstream.cpp
     metal/metallib_reader.cpp
     metal/spirv_builder.cpp

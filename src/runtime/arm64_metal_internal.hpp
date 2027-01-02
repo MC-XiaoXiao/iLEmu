@@ -90,8 +90,10 @@ struct Surface : Arm64DisplayResources::ScanoutSource,
     SurfaceStore::SharedPages pages;
     std::shared_ptr<Arm64DisplayResources::NativeImage> image;
     std::optional<Word> generation;
+    std::weak_ptr<Arm64DisplayResources::DeferredSurface> publication;
     std::shared_ptr<Arm64DisplayResources::NativeImage> prepare_scanout(
         const SurfaceStore&) override;
+    bool settle_seed() override;
     void upload();
     void publish(Arm64DisplayResources&);
 };
@@ -140,6 +142,8 @@ struct Object {
     std::shared_ptr<HostMetalDevice> host;
     MetalHandle handle { };
     Word owner { }, label { };
+    Word submission_queue { }, completion_queue { };
+    Word purgeable { 2 };
     AddressSpace64* allocation { };
     Word contents { }, length { }, deallocator { };
     MetalTexture texture;
@@ -185,11 +189,14 @@ struct Arm64MetalBridge::Impl {
     AddressSpace64& memory;
     Functions fn;
     Word gate { }, strings { }, used { }, nsobject { }, device { };
+    Word limits_address { };
     std::array<Word, metal_runtime::Count> classes { };
     std::map<std::string, Word, std::less<>> names, selectors;
     std::shared_ptr<GlesRenderer> renderer;
     std::shared_ptr<HostMetalDevice> host;
     Arm64DisplayResources* display { };
+    Output* output { };
+    bool reported_render { };
     uint32_t pid { };
     bool denied { }, registered { };
     std::optional<uint32_t> initializing;

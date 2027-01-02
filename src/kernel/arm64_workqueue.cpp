@@ -18,6 +18,7 @@ namespace ilemu {
 namespace {
 
     constexpr std::uint32_t thread_return = 4U;
+    constexpr std::uint32_t thread_kevent_return = 0x40U;
     constexpr std::uint32_t query_dispatch_spi = 0x10U;
     constexpr std::uint32_t request_dispatch_threads = 0x20U;
     constexpr std::uint32_t dispatch_spi = 0x00040000U;
@@ -74,13 +75,22 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::workqueue_return(
     if (!pthread_runtime_.workqueue_open())
         return ReturnValue::failure(invalid_argument);
 
-    if (operation == thread_return) {
+    if (operation == thread_return || operation == thread_kevent_return) {
         const auto worker = pthread_runtime_.worker(current_thread_slot_);
-        if (!worker)
+        if (!worker || worker->idle)
             return ReturnValue::failure(invalid_argument);
+        if (operation == thread_kevent_return && args[2]) {
+            // libdispatch returns the rearm list in place. On error the
+            // worker stays bound so it can inspect the change receipts.
+            constexpr std::uint32_t workq_errors = 0x20U | 2U;
+            const auto result = kevent(cpu,
+                { UINT32_MAX, args[1], args[2], args[1], args[2], 0, 0,
+                    workq_errors },
+                374);
+            if (result.error || result.first)
+                return result;
+        }
         {
-            if (worker->idle)
-                return ReturnValue::failure(invalid_argument);
             // Darwin 13 uses the idle count before insertion. Use the
             // earliest expiry when timer coalescing is not modelled.
             constexpr std::uint64_t idle_interval_us = 5'000'000;
@@ -121,6 +131,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::workqueue_return(
             pthread_runtime_.set_resource_qos_overrides(current_thread_slot_, std::move(resources));
         }
         signals_.reset_workqueue_thread(current_thread_slot_);
+        if (thread_vouchers_.contains(current_thread_slot_))
+            set_thread_voucher(0);
+        release_workqueue_kevents(current_thread_slot_);
         ++wait_summary_revision_;
         std::erase(dispatch_classes_[worker->thread_class].workers, current_thread_slot_);
         pthread_runtime_.park_worker(current_thread_slot_);
@@ -190,9 +203,9 @@ void Arm64DarwinKernel::cancel_workqueue_idle(std::uint32_t slot)
 }
 
 std::optional<Arm64ThreadStart> Arm64DarwinKernel::take_workqueue_start(
-    const XnuScheduler& scheduler)
+    const XnuScheduler& scheduler, std::uint64_t now)
 {
-    if (!pthread_runtime_.has_pending_workitems())
+    if (!workqueue_kqueue_ && !pthread_runtime_.has_pending_workitems())
         return std::nullopt;
     {
         // The session polls workqueues even while a task is stopped. Leave
@@ -201,7 +214,11 @@ std::optional<Arm64ThreadStart> Arm64DarwinKernel::take_workqueue_start(
         const auto& task = shared_state_->processes.at(pid());
         if (exited() || task.task_user_stop_count != 0 || task.signal_stopped)
             return std::nullopt;
+        if (workqueue_kqueue_ && pthread_runtime_.workqueue_open())
+            request_workqueue_kevents_locked(now);
     }
+    if (!pthread_runtime_.has_pending_workitems())
+        return std::nullopt;
 
     // Only constrained requests can be blocked by class concurrency. If
     // even counting every assigned worker cannot saturate a class, its
@@ -316,7 +333,7 @@ std::optional<Arm64ThreadStart> Arm64DarwinKernel::take_workqueue_start(
     auto& bucket = dispatch_classes_[item->thread_class];
     // Both newly allocated and idle slots are absent from the active list.
     bucket.workers.push_back(slot);
-    if (item->overcommit)
+    if (item->overcommit || item->event_manager)
         --overcommit_requests_;
     else
         --bucket.constrained_requests;
@@ -331,6 +348,8 @@ std::optional<Arm64ThreadStart> Arm64DarwinKernel::take_workqueue_start(
     start.state.x[4] = dispatch_spi | item->thread_class |
                        (item->overcommit ? overcommit : 0U) |
                        (reuse ? thread_reuse : 0U);
+    if (item->delivery == DarwinWorkqueueDelivery::Kevent)
+        deliver_workqueue_kevents(start, *item, now);
     if (!reuse && output_.verbose()) {
         output_.line("[pthread] arm64 workqueue create pid=" +
             std::to_string(pid()) + " slot=" + std::to_string(slot));

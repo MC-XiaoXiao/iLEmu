@@ -362,6 +362,11 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     prepared_exec_files_.reset();
     invalidate_wait_summary();
     kevent_waits_.clear();
+    workqueue_kqueue_.reset();
+    workqueue_idle_threads_.clear();
+    for (auto& [address, lock] : user_locks_)
+        drop_ulock_owner(lock);
+    user_locks_.clear();
     shared_region_.reset();
     clear_semaphore_waits();
     clear_mach_waits();
@@ -387,6 +392,7 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     update_process_image(request);
 
     std::lock_guard lock { shared_state_->mach_mutex };
+    clear_thread_vouchers_locked();
     kernel_iokit::graphics::retire_arm64_devices_locked(*shared_state_, pid());
     if (watchports) {
         watchports->apply_bootstrap_locked(*process_);
@@ -540,7 +546,7 @@ Arm64SpawnResult Arm64DarwinKernel::fork_process(AddressSpace64& child_memory,
     std::map<std::uint32_t, std::string> names;
     if (name != thread_names_.end())
         names.emplace(0, name->second);
-    auto directory = working_directory_;
+    auto directory = working_directory();
     KernelSharedState::ProcessRecord parent;
     {
         const std::lock_guard lock { shared_state_->mach_mutex };
@@ -733,6 +739,7 @@ void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
         shared_state_->sandbox_extensions->exit_process(process_->pid);
     kernel_iokit::graphics::retire_arm64_devices_locked(*shared_state_, pid());
     shared_state_->cancel_mach_sends_locked(process_->pid);
+    clear_thread_vouchers_locked();
     mach_support::terminate_task_ipc_space_locked(*shared_state_, process_->pid);
     shared_state_->note_io_event_transition();
 }
@@ -740,6 +747,7 @@ void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
 void Arm64DarwinKernel::update_process_image(const Arm64ProcessRequest& request)
 {
     working_directory_ = request.image.working_directory;
+    thread_working_directories_.clear();
     auto type = request.attributes.process_type;
     // Some launchers supply no apptype. Keep an explicit guest policy
     // authoritative, including an adaptive job with watchports.

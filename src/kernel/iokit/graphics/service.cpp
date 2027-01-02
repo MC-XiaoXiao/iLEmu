@@ -119,13 +119,25 @@ namespace {
         return write_reply(memory, address, reply);
     }
 
-    bool contains(std::span<const std::byte> bytes, std::string_view value)
+    constexpr std::string_view agx_service_class = "AGXAccelerator";
+
+    bool contains_class(
+        std::span<const std::byte> bytes, std::string_view value)
     {
-        return std::search(bytes.begin(), bytes.end(), value.begin(),
-                   value.end(), [](std::byte byte, char character) {
-                       return std::to_integer<unsigned char>(byte) ==
-                              static_cast<unsigned char>(character);
-                   }) != bytes.end();
+        // Binary LP64 dictionaries are normalized to XML before matching.
+        // Match complete values, including the family and its exact subclass.
+        const std::string_view text {
+            reinterpret_cast<const char*>(bytes.data()), bytes.size()
+        };
+        for (auto pos = text.find(value); pos != text.npos;
+            pos = text.find(value, pos + 1)) {
+            if (pos && text[pos - 1] != '>' && text[pos - 1] != '\0')
+                continue;
+            const auto end = pos + value.size();
+            if (end == text.size() || text[end] == '\0' || text[end] == '<')
+                return true;
+        }
+        return false;
     }
 
     bool is_graphics_connection_locked(const KernelSharedState& state,
@@ -397,8 +409,10 @@ namespace {
 
 bool matches_service(std::span<const std::byte> matching, bool native_agx)
 {
-    return contains(matching, service_class) ||
-           (native_agx && contains(matching, agx_g6430_service_class));
+    return contains_class(matching, service_class) ||
+           (native_agx &&
+               (contains_class(matching, agx_service_class) ||
+                   contains_class(matching, agx_g6430_service_class)));
 }
 
 std::uint32_t ensure_service_locked(KernelSharedState& state,
@@ -429,6 +443,7 @@ std::uint32_t ensure_service_locked(KernelSharedState& state,
         // N51 prelinked AGX personality, IOMatchCategory IOAcceleratorES.
         // The bundle and this service class select the stock device driver.
         conforms_to.emplace_back(service_class);
+        conforms_to.emplace_back(agx_service_class);
         properties.emplace(
             "CFBundleIdentifier", string_property("com.apple.AGX"));
         properties.emplace("IOClass", string_property(class_name));

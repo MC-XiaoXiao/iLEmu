@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "arm64_metal_internal.hpp"
+#include <algorithm>
 
 namespace ilemu {
 using namespace metal_runtime;
@@ -10,6 +11,35 @@ namespace {
         "MTLFunction", "MTLRenderPipelineState", "MTLComputePipelineState",
         "MTLSamplerState", "MTLDepthStencilState" };
     static_assert(std::size(protocols) == Count);
+
+    MTLDeviceLimits device_limits(const MetalCapabilities& caps)
+    {
+        MTLDeviceLimits limits { };
+        limits.color_attachments = std::min(caps.max_color_attachments, 8u);
+        limits.vertex_attributes = 31;
+        limits.vertex = limits.fragment =
+            limits.compute = { caps.max_buffer_bindings,
+                caps.max_texture_bindings, caps.max_sampler_bindings, 4096 };
+        limits.interpolants = 16;
+        limits.interpolated_components = 4 * limits.interpolants;
+        limits.threads_per_group = caps.max_threads_per_group;
+        limits.local_memory_slots = 31;
+        limits.threadgroup_memory = 16 * 1024;
+        limits.threadgroup_alignment = 16;
+        limits.line_width = limits.point_size = 1;
+        limits.buffer_length = 256u << 20;
+        limits.constant_alignment = std::max(16u, caps.buffer_alignment);
+        limits.no_copy_alignment = AddressSpace64::user_page_size;
+        limits.width_2d = limits.height_2d = caps.max_texture_size;
+        limits.layers = 1;
+        // Linear texture uploads are staged. Only IOSurface rows must
+        // also meet the display allocator's pitch requirement.
+        limits.linear_alignment = limits.device_alignment =
+            limits.readonly_device_alignment = 4;
+        limits.surface_alignment = limits.readonly_surface_alignment = 64;
+        limits.framebuffer_bits = 128 * limits.color_attachments;
+        return limits;
+    }
 }
 std::span<const Method> metal_runtime::methods()
 {
@@ -30,7 +60,21 @@ std::span<const Method> metal_runtime::methods()
         m.insert(m.end(),
             {
                 { Device, "name", "@@:" },
+                { Device, "compilerPropagatesThreadPriority:", "v@:B" },
+                { Device, "limits", "r^v@:" },
+                { Device, "maxColorAttachments", "Q@:" },
+                { Device, "maxFragmentTextures", "Q@:" },
+                { Device, "maxFragmentSamplers", "Q@:" },
+                { Device, "maxTextureWidth2D", "Q@:" },
+                { Device, "maxTextureHeight2D", "Q@:" },
+                { Device, "minConstantBufferAlignmentBytes", "Q@:" },
+                { Device, "linearTextureAlignmentBytes", "Q@:" },
+                { Device, "iosurfaceTextureAlignmentBytes", "Q@:" },
+                { Device, "iosurfaceReadOnlyTextureAlignmentBytes", "Q@:" },
+                { Device, "deviceLinearTextureAlignmentBytes", "Q@:" },
+                { Device, "deviceLinearReadOnlyTextureAlignmentBytes", "Q@:" },
                 { Device, "supportsFeatureSet:", "B@:Q" },
+                { Device, "deviceOrFeatureProfileSupportsFeatureSet:", "B@:Q" },
                 { Device, "newCommandQueue", "@@:" },
                 { Device, "newCommandQueueWithMaxCommandBufferCount:", "@@:Q" },
                 { Device, "newBufferWithLength:options:", "@@:QQ" },
@@ -57,6 +101,12 @@ std::span<const Method> metal_runtime::methods()
                 { ComputeState, "maxTotalThreadsPerThreadgroup", "Q@:" },
                 { Buffer, "contents", "^v@:" },
                 { Buffer, "length", "Q@:" },
+                { Buffer, "newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:",
+                    "@@:@QQQ" },
+                { Buffer,
+                    "newTextureWithDescriptor:offset:bytesPerRow:", "@@:@QQ" },
+                { Buffer, "setPurgeableState:", "Q@:Q" },
+                { Texture, "setPurgeableState:", "Q@:Q" },
                 { Texture, "pixelFormat", "Q@:" },
                 { Texture, "width", "Q@:" },
                 { Texture, "height", "Q@:" },
@@ -66,6 +116,9 @@ std::span<const Method> metal_runtime::methods()
                 { Texture, "textureType", "Q@:" },
                 { Texture, "mipmapLevelCount", "Q@:" },
                 { Texture, "iosurface", "^v@:" },
+                { Texture, "buffer", "@@:" },
+                { Texture, "bufferOffset", "Q@:" },
+                { Texture, "bufferBytesPerRow", "Q@:" },
                 { Texture, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:",
                     "v@:{MTLRegion={MTLOrigin=QQQ}{MTLSize=QQQ}}Q^vQ" },
                 { Texture,
@@ -79,7 +132,12 @@ std::span<const Method> metal_runtime::methods()
                     "slice:",
                     "v@:^vQQ{MTLRegion={MTLOrigin=QQQ}{MTLSize=QQQ}}QQ" },
                 { Queue, "commandBuffer", "@@:" },
+                { Queue, "setBackgroundGPUPriority:", "B@:Q" },
+                { Queue, "setGPUPriority:", "B@:Q" },
+                { Queue, "setCompletionQueue:", "v@:@" },
+                { Queue, "setSubmissionQueue:", "v@:@" },
                 { Queue, "commandBufferWithUnretainedReferences", "@@:" },
+                { Queue, "insertDebugCaptureBoundary", "v@:" },
                 { Commands, "commandQueue", "@@:" },
                 { Commands, "renderCommandEncoderWithDescriptor:", "@@:@" },
                 { Commands, "blitCommandEncoder", "@@:" },
@@ -99,8 +157,11 @@ std::span<const Method> metal_runtime::methods()
                 { Render, "setViewport:", "v@:{MTLViewport=dddddd}" },
                 { Render, "setScissorRect:", "v@:{MTLScissorRect=QQQQ}" },
                 { Render, "setCullMode:", "v@:Q" },
+                { Render, "setDepthBias:slopeScale:clamp:", "v@:fff" },
+                { Render, "setTriangleFillMode:", "v@:Q" },
                 { Render, "setFrontFacingWinding:", "v@:Q" },
                 { Render, "setStencilReferenceValue:", "v@:I" },
+                { Render, "setBlendColorRed:green:blue:alpha:", "v@:ffff" },
                 { Render, "drawPrimitives:vertexStart:vertexCount:", "v@:QQQ" },
                 { Render,
                     "drawPrimitives:vertexStart:vertexCount:instanceCount:",
@@ -162,6 +223,8 @@ std::span<const Method> metal_runtime::methods()
                 { Render, "setFragmentBytes:length:atIndex:", "v@:^vQQ" },
                 { Render, "setFragmentBufferOffset:atIndex:", "v@:QQ" },
                 { Render, "setFragmentTexture:atIndex:", "v@:@Q" },
+                { Render, "setFragmentTexture:atTextureIndex:samplerState:atSamplerIndex:",
+                    "v@:@Q@Q" },
                 { Render, "setFragmentSamplerState:atIndex:", "v@:@Q" },
                 { Render, "setFragmentBuffers:offsets:withRange:",
                     "v@:^@^Q{_NSRange=QQ}" },
@@ -317,6 +380,7 @@ Task Arm64MetalBridge::Impl::dealloc(Frame& f, Word id, Obj obj)
         if (obj->deallocator)
             co_await invoke(f, obj->deallocator, obj->contents, obj->length);
         for (Word retained : { obj->owner, obj->label, obj->deallocator,
+                 obj->submission_queue, obj->completion_queue,
                  obj->iosurface, obj->submission ? obj->submission->error : 0 })
             if (retained)
                 co_await call(f, fn.release, retained);
@@ -358,11 +422,71 @@ Task Arm64MetalBridge::Impl::run(Frame& f, size_t slot)
             f, kind == Device ? renderer->name() : Name(o->function.name));
     if (name == "functionType")
         co_return 1 + static_cast<unsigned>(o->function.stage);
-    if (name == "supportsFeatureSet:")
+    if (kind == Device && !name.starts_with("new")) {
+        // Compilation runs synchronously on the invoking thread.
+        if (name == "compilerPropagatesThreadPriority:")
+            co_return 0;
+        const auto limits = device_limits(host->capabilities());
+        if (name == "limits") {
+            if (!limits_address) {
+                constexpr auto page = AddressSpace64::user_page_size;
+                const auto ptr =
+                    memory
+                        .allocate(page,
+                            MemoryPermission::Read | MemoryPermission::Write)
+                        .value_or(0);
+                write(memory, ptr, limits);
+                check(memory.protect(ptr, page, MemoryPermission::Read));
+                limits_address = ptr;
+            }
+            co_return limits_address;
+        }
+        if (name == "maxColorAttachments")
+            co_return limits.color_attachments;
+        if (name == "maxFragmentTextures")
+            co_return limits.fragment.textures;
+        if (name == "maxFragmentSamplers")
+            co_return limits.fragment.samplers;
+        if (name == "maxTextureWidth2D" || name == "maxTextureHeight2D")
+            co_return limits.width_2d;
+        if (name == "minConstantBufferAlignmentBytes")
+            co_return limits.constant_alignment;
+        if (name == "linearTextureAlignmentBytes")
+            co_return limits.linear_alignment;
+        if (name == "iosurfaceTextureAlignmentBytes" ||
+            name == "iosurfaceReadOnlyTextureAlignmentBytes")
+            co_return limits.surface_alignment;
+        if (name == "deviceLinearTextureAlignmentBytes" ||
+            name == "deviceLinearReadOnlyTextureAlignmentBytes")
+            co_return limits.device_alignment;
+    }
+    if (name == "setPurgeableState:") {
+        if (x[2] < 2 || x[2] > 4)
+            co_return o->purgeable;
+        co_return std::exchange(o->purgeable, x[2]);
+    }
+    if (kind == Queue && name.starts_with("set")) {
+        // The host queue has a fixed priority. Report unsupported requests
+        // instead of claiming that a command buffer was reprioritized.
+        if (name.ends_with("GPUPriority:"))
+            co_return 0;
+        auto& queue = name == "setSubmissionQueue:" ? o->submission_queue
+                                                    : o->completion_queue;
+        if (x[2])
+            co_await call(f, fn.retain, x[2]);
+        if (auto old = std::exchange(queue, x[2]))
+            co_await call(f, fn.release, old);
+        co_return 0;
+    }
+    if (name == "supportsFeatureSet:" ||
+        name == "deviceOrFeatureProfileSupportsFeatureSet:")
         co_return !denied && x[2] == 0 && host->capabilities().supports_compute;
+    // A capture boundary has no effect outside an active GPU capture.
+    if (name == "insertDebugCaptureBoundary")
+        co_return 0;
     if (kind == ComputeState)
         co_return host->capabilities().max_threads_per_group;
-    if (kind == Buffer)
+    if (kind == Buffer && !name.starts_with("new"))
         co_return name == "contents" ? o->contents : o->length;
     if (kind == Texture) {
         if (name == "width")
@@ -377,6 +501,12 @@ Task Arm64MetalBridge::Impl::run(Frame& f, size_t slot)
             co_return 2;
         if (name == "iosurface")
             co_return o->iosurface;
+        if (name == "buffer")
+            co_return o->texture.linear ? o->owner : 0;
+        if (name == "bufferOffset")
+            co_return o->texture.linear ? o->texture.linear->offset : 0;
+        if (name == "bufferBytesPerRow")
+            co_return o->texture.linear ? o->texture.linear->pitch : 0;
         if (name.find(':') == Name::npos)
             co_return 1;
         if (!denied)

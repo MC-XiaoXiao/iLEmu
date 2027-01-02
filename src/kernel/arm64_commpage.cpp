@@ -5,6 +5,7 @@
 #include "kernel/arm64_commpage.hpp"
 
 #include "foundation/address_space64.hpp"
+#include "foundation/darwin_version.hpp"
 #include "foundation/device_model.hpp"
 
 #include <algorithm>
@@ -16,10 +17,14 @@
 
 namespace ilemu {
 
-void initialize_arm64_commpage(AddressSpace64& memory, const DeviceModel& device)
+void initialize_arm64_commpage(
+    AddressSpace64& memory, const DeviceModel& device, DarwinVersion version)
 {
-    // LP64 libsystem and libdispatch use this high address directly.
-    constexpr std::uint64_t address = 0xffff'ff80'001f'c000ULL;
+    // The LP64 commpage moved with Darwin 16's kernel address layout.
+    // dyld reads the VM page shifts here before loading libSystem.
+    const auto address = version >= DarwinGeneration::Ios10
+                             ? 0xffff'fff0'001f'c000ULL
+                             : 0xffff'ff80'001f'c000ULL;
     constexpr auto size = AddressSpace64::user_page_size;
     constexpr auto arm64_page_shift = static_cast<std::uint8_t>(std::countr_zero(size));
     constexpr auto kernel_page_shift = static_cast<std::uint8_t>(

@@ -97,9 +97,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sandbox_extension(
             return ReturnValue::failure(error::bad_address);
         if (!requested_path->starts_with('/'))
             return ReturnValue::failure(error::invalid_argument);
-        // The stock TCC daemon requests file extensions for both of these
+        // The stock TCC daemon requests file extensions for these
         // services. Its loaded profile still decides each class and vnode.
         if (*extension_class != "com.apple.tcc.kTCCServiceAddressBook" &&
+            *extension_class != "com.apple.tcc.kTCCServiceMediaLibrary" &&
             *extension_class != "com.apple.tcc.kTCCServicePhotos")
             return ReturnValue::failure(error::no_syscall);
 

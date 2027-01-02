@@ -12,6 +12,7 @@
 #include "foundation/output.hpp"
 #include "graphics/gles_rasterizer.hpp"
 #include "graphics/gles_renderer.hpp"
+#include "graphics/gles_vertex_format.hpp"
 #include "kernel/arm64_display_resources.hpp"
 
 #include <algorithm>
@@ -197,19 +198,6 @@ namespace {
                 return ReflectedUniform { variable, base, element, array };
         }
         return std::nullopt;
-    }
-
-    std::uint32_t vertex_component_size(std::uint32_t type)
-    {
-        switch (type) {
-        case byte:
-        case unsigned_byte: return 1;
-        case short_type:
-        case unsigned_short: return 2;
-        case float_type:
-        case fixed: return 4;
-        default: return 0;
-        }
     }
 
     std::optional<std::string> shader_text(AddressSpace64& memory,
@@ -501,11 +489,13 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
     switch (operation) {
     case Gl::VertexAttribPointer: {
         const auto type = u(3);
-        const auto component_size = vertex_component_size(type);
-        if (!component_size)
+        if (!gles_vertex_width(type, 4))
             return error(invalid_enum);
         if (u(1) >= context.vao().vertices.size() || u(2) < 1 || u(2) > 4 || i(5) < 0)
             return error(invalid_value);
+        if (!gles_vertex_width(type, u(2)))
+            return error(
+                invalid_operation); // 2:10:10:10 requires four components
         auto& vertex = context.vao().vertices[u(1)];
         vertex.buffer = context.array;
         vertex.address = cpu.x[6];
@@ -3332,7 +3322,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         attribute.location = location;
         attribute.value = context.constants[location];
         if (vertex.enabled) {
-            const auto stride = vertex.size * vertex_component_size(vertex.type);
+            const auto stride = gles_vertex_width(vertex.type, vertex.size);
             const auto size = std::uint64_t { vertex_count } * stride;
             if ((!vertex.buffer && !vertex.address) || !stride || size > remaining)
                 return set_error(context, invalid_operation);

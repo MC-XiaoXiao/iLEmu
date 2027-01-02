@@ -43,7 +43,7 @@ namespace {
         std::map<std::tuple<Op, std::string, Id>, Id> interfaces;
         std::map<Id, Id> arrays;
         Words values, storage, labels, entry;
-        Id ext = id(), main = id(), sampled { };
+        Id ext = id(), main = id(), sampled { }, subpass_image { }, origin { };
         bool depth_output { }, position_output { };
         Layout layout(Type t)
         {
@@ -71,7 +71,10 @@ namespace {
             auto& n = constants[{ type(t), bits }];
             if (!n) {
                 n = id();
-                if (t.scalar == S::Bool)
+                if (t.array || t.scalar == S::Struct) {
+                    check(!bits, "nonzero aggregate literal");
+                    put(types, 46, { type(t), n }); // OpConstantNull
+                } else if (t.scalar == S::Bool)
                     put(types, bits ? 41 : 42, { type(t), n });
                 else
                     put(types, 43, { type(t), n, bits });
@@ -155,7 +158,7 @@ namespace {
         }
         void resource(Id ix, const Instruction& ins)
         {
-            const auto t = ins.type;
+            const auto t = ir.packed_addresses.contains(ix) ? u32 : ins.type;
             Id index = ins.value & 0x7fffffff, sc = 0, base = type(t);
             MetalResource kind = MetalResource::Buffer;
             Id offset = 0;
@@ -192,11 +195,16 @@ namespace {
             // One descriptor set. Each stage reserves 32 buffers, 128
             // textures and 16 samplers, rounded up to a stride of 192.
             Id binding = static_cast<Id>(ir.stage) * 192 + offset + index;
+            if (ins.name == "constant_sampler")
+                binding = 3 * 192 + static_cast<Id>(ir.stage) * 16 + index;
             for (auto& existing : result.bindings)
                 check(existing.binding != binding, "duplicate binding");
             bool writable = ins.value >> 31;
             result.bindings.push_back(
                 { ir.stage, kind, index, binding, writable });
+            if (ins.name == "constant_sampler")
+                result.bindings.back().constant_sampler =
+                    ir.constant_samplers.at(index);
             Id n = values[ix];
             storage[ix] = sc;
             put(globals, 59, { pointer(sc, base), n, sc });
@@ -231,7 +239,8 @@ namespace {
                 { "threadgroup_position_in_grid", 26 },
                 { "threadgroups_per_grid", 24 },
                 { "thread_index_in_threadgroup", 29 }, { "front_facing", 17 },
-                { "point_size", 1 }, { "depth", 22 } };
+                { "point_size", 1 }, { "point_coord", 16 },
+                { "clip_distance", 3 }, { "depth", 22 } };
             if (ins.name == "position")
                 put(annotations, 71, { n, 11, input ? 15u : 0u });
             else if (auto b = builtins.find(ins.name); b != builtins.end())
@@ -242,8 +251,10 @@ namespace {
                     ((input && ir.stage == Stage::Fragment) ||
                         (!input && ir.stage == Stage::Vertex)))
                     put(annotations, 71, { n, 14 });
+                const bool named = ins.name.starts_with("generated(") ||
+                                   ins.name.starts_with("user(");
                 (input ? result.inputs : result.outputs)
-                    .push_back({ ins.value, ins.type });
+                    .push_back({ ins.value, ins.type, named ? ins.name : "" });
             }
         }
         void instruction(Id ix, const Instruction& ins)
@@ -294,6 +305,9 @@ namespace {
             }
             case Op::Load:
                 make(61, { v(0) });
+                break;
+            case Op::UnpackHalf:
+                make(12, { ext, 62, v(0) }); // GLSL.std.450 UnpackHalf2x16
                 break;
             case Op::Store:
                 put(body, 62, { v(0), v(1) });
@@ -361,8 +375,9 @@ namespace {
                     { "<", { 184, 176, 177 } }, { ">", { 186, 172, 173 } },
                     { "<=", { 188, 178, 179 } }, { ">=", { 190, 174, 175 } },
                     { "&&", { 0, 0, 0, 167 } }, { "||", { 0, 0, 0, 166 } },
-                    { "&", { 0, 199, 199 } }, { "|", { 0, 197, 197 } },
-                    { "^", { 0, 198, 198 } }, { "<<", { 0, 196, 196 } },
+                    { "&", { 0, 199, 199, 167 } },
+                    { "|", { 0, 197, 197, 166 } },
+                    { "^", { 0, 198, 198, 165 } }, { "<<", { 0, 196, 196 } },
                     { ">>", { 0, 194, 195 } }
                 };
                 Id op = ops.at(s)[f ? 0 : u ? 1 : b ? 3 : 2];
@@ -373,7 +388,7 @@ namespace {
             case Op::Math: {
                 static const std::map<std::string, Id> functions = {
                     { "round", 1 }, { "trunc", 3 }, { "abs", 4 }, { "fabs", 4 },
-                    { "floor", 8 }, { "ceil", 9 }, { "fract", 10 },
+                    { "sign", 6 }, { "floor", 8 }, { "ceil", 9 }, { "fract", 10 },
                     { "sin", 13 }, { "cos", 14 }, { "tan", 15 }, { "asin", 16 },
                     { "acos", 17 }, { "atan", 18 }, { "atan2", 25 },
                     { "pow", 26 }, { "exp", 27 }, { "log", 28 }, { "exp2", 29 },
@@ -383,7 +398,20 @@ namespace {
                     { "fma", 50 }, { "length", 66 }, { "distance", 67 },
                     { "cross", 68 }, { "normalize", 69 }, { "reflect", 71 }
                 };
-                if (s == "dot") {
+                if (s == "fwidth" || s == "dfdx" || s == "dfdy") {
+                    check(ir.stage == Stage::Fragment && a.size() == 1 &&
+                              arg(0) == t && t.scalar == S::Float,
+                        "invalid derivative");
+                    make(s == "dfdx"   ? 207
+                         : s == "dfdy" ? 208
+                                       : 209,
+                        operands());
+                } else if (s == "fmod") {
+                    check(a.size() == 2 && arg(0) == t && arg(1) == t &&
+                              t.scalar == S::Float,
+                        "invalid fmod operands");
+                    make(140, operands()); // OpFRem truncates toward zero.
+                } else if (s == "dot") {
                     check(a.size() == 2 && arg(0) == arg(1) &&
                               arg(0).scalar == S::Float && arg(0).lanes > 1,
                         "invalid dot operands");
@@ -402,8 +430,8 @@ namespace {
                                            : 1u;
                     check(a.size() == arity, "wrong argument count for " + s);
                     Id op = fn->second;
-                    if (op == 4 && t.scalar == S::Int)
-                        op = 5;
+                    if ((op == 4 || op == 6) && t.scalar == S::Int)
+                        ++op;
                     if (op >= 37 && op <= 43 && t.scalar != S::Float)
                         op += t.scalar == S::UInt ? 1 : 2;
                     make(12, operands({ ext, op }));
@@ -416,6 +444,31 @@ namespace {
                     "invalid select operands");
                 make(169, operands());
                 break;
+            case Op::FramebufferFetch: {
+                if (!subpass_image) {
+                    subpass_image = id();
+                    // A subpass input reads the current pixel with a zero
+                    // integer offset. It is not a vertex varying.
+                    put(types, 25,
+                        { subpass_image, type(f32), 6, 0, 0, 0, 2, 0 });
+                    origin = id();
+                    auto zero = constant(i32, 0);
+                    put(types, 44, { type({ S::Int, 2 }), origin, zero, zero });
+                }
+                auto binding =
+                    static_cast<Id>(ir.stage) * 192 + 176 + ins.value;
+                auto image = id(), loaded = id();
+                put(globals, 59, { pointer(0, subpass_image), image, 0 });
+                put(annotations, 71, { image, 34, 0 });
+                put(annotations, 71, { image, 33, binding });
+                put(annotations, 71, { image, 43, ins.value });
+                result.bindings.push_back(
+                    { ir.stage, MetalResource::InputAttachment, ins.value,
+                        binding, false });
+                put(body, 61, { subpass_image, loaded, image });
+                make(98, { loaded, origin });
+                break;
+            }
             case Op::Sample: {
                 check(arg(0).scalar == S::Texture &&
                           arg(1).scalar == S::Sampler &&
@@ -428,8 +481,17 @@ namespace {
                 }
                 Id combined = id();
                 put(body, 86, { sampled, combined, v(0), v(1) });
-                if (ir.stage == Stage::Fragment && a.size() == 3)
+                const auto& load = ir.code.at(a[1] - 1);
+                const auto* resource = load.op == Op::Load
+                                           ? &ir.code.at(load.args.at(0) - 1)
+                                           : nullptr;
+                const bool pixel =
+                    resource && resource->name == "constant_sampler" &&
+                    ir.constant_samplers.at(resource->value).pixel_coordinates;
+                if (ir.stage == Stage::Fragment && a.size() == 3 && !pixel)
                     make(87, { combined, v(2) });
+                else if (s == "bias" && ir.stage == Stage::Fragment && !pixel)
+                    make(87, { combined, v(2), 1, v(3) });
                 else
                     make(88, { combined, v(2), 2,
                                  a.size() > 3 ? v(3) : constant(f32, 0) });
@@ -485,7 +547,59 @@ namespace {
             case Op::Return:
                 put(body, 253, { });
                 break;
+            case Op::Discard:
+                put(body, 252, { });
+                break;
+            case Op::Unreachable:
+                put(body, 255, { });
+                break;
             }
+        }
+
+        // Dead AIR arguments need neither Vulkan descriptors nor matching
+        // vertex outputs. Start from effects and follow SSA uses, including
+        // loop back edges. Shuffle indices and branch targets are literals.
+        std::vector<bool> live_instructions() const
+        {
+            std::vector<bool> live(values.size());
+            Words work;
+            auto mark = [&](Id i) {
+                if (!live.at(i)) {
+                    live[i] = true;
+                    work.push_back(i);
+                }
+            };
+            for (Id i = 1; i < values.size(); ++i) {
+                switch (ir.code[i - 1].op) {
+                case Op::Store:
+                case Op::Write:
+                case Op::Branch:
+                    mark(i);
+                    break;
+                case Op::Label:
+                case Op::Jump:
+                case Op::Merge:
+                case Op::Loop:
+                case Op::Barrier:
+                case Op::Return:
+                case Op::Discard:
+                case Op::Unreachable:
+                    live[i] = true;
+                    break;
+                default:
+                    break;
+                }
+            }
+            while (!work.empty()) {
+                const auto& op = ir.code.at(work.back() - 1);
+                work.pop_back();
+                auto count = op.op == Op::Branch    ? 1u
+                             : op.op == Op::Shuffle ? 2u
+                                                    : op.args.size();
+                for (size_t i = 0; i < count; i += op.op == Op::Phi ? 2 : 1)
+                    mark(op.args.at(i));
+            }
+            return live;
         }
 
     public:
@@ -504,6 +618,13 @@ namespace {
             result.name = ir.name;
             result.stage = ir.stage;
             put(header, 17, { 1 });
+            if (std::ranges::any_of(ir.code, [](const auto& ins) {
+                    return ins.op == Op::Output && ins.name == "clip_distance";
+                }))
+                put(header, 17, { 32 }); // ClipDistance
+            if (std::ranges::find(ir.code, Op::FramebufferFetch,
+                    &Instruction::op) != ir.code.end())
+                put(header, 17, { 40 }); // InputAttachment
             auto import = string("GLSL.std.450");
             import.insert(import.begin(), ext);
             put(header, 11, import);
@@ -520,8 +641,12 @@ namespace {
             put(locals, 248, { labels[0] });
             for (auto& n : values)
                 n = id();
-            for (Id i = 1; i < values.size(); i++)
-                instruction(i, ir.code[i - 1]);
+            const auto live = live_instructions();
+            for (Id pos = 1; pos < values.size(); ++pos) {
+                auto i = ir.schedule.empty() ? pos : ir.schedule.at(pos - 1);
+                if (live[i])
+                    instruction(i, ir.code[i - 1]);
+            }
             put(body, 56, { });
             put(entries, 15, entry);
             if (ir.stage == Stage::Vertex)

@@ -76,7 +76,6 @@ namespace {
                                                  : EventLayout { 36, 88 };
     }
 
-    constexpr std::size_t keyboard_size = 24;
     constexpr std::size_t ambient_light_size = 40;
 
     void queue_header(std::span<std::byte> bytes, std::uint32_t service,
@@ -93,8 +92,11 @@ namespace {
 
     std::vector<std::byte> keyboard_event(EventLayout layout,
         const SystemButtonInput& input,
-        std::uint32_t service, std::uint64_t timestamp)
+        std::uint32_t service, std::uint64_t timestamp, bool extended)
     {
+        // The HIDD client validates the extended keyboard payload. Legacy
+        // clients use the same usage page, usage and down prefix.
+        const auto keyboard_size = extended ? 32U : 24U;
         std::vector<std::byte> bytes(layout.header_size + keyboard_size);
         queue_header(std::span { bytes }.first(layout.header_size), service, timestamp, 1);
         auto body = std::span { bytes }.subspan(layout.header_size);
@@ -104,6 +106,8 @@ namespace {
         write_little_word(body, 8, 1);
         write_little_word(body, 16, key.usage_page | (key.usage << 16U));
         write_little_word(body, 20, key.down ? 1U : 0U);
+        if (extended)
+            body[28] = std::byte { 1 }; // one press
         return bytes;
     }
 
@@ -478,13 +482,13 @@ bool enqueue_arm64_input(
         const auto memory = state.arm64_task_address_spaces.find(pid);
         if (memory == state.arm64_task_address_spaces.end())
             continue;
-        if (bytes.empty()) {
-            if (touch)
-                bytes = digitizer_event(layout, *touch,
-                    state.user_interface_geometry, origin, service, timestamp);
-            else
-                bytes = keyboard_event(layout,
-                    std::get<SystemButtonInput>(input), service, timestamp);
+        if (!touch) {
+            bytes = keyboard_event(layout, std::get<SystemButtonInput>(input),
+                service, timestamp,
+                connection->second.type == event_service_client);
+        } else if (bytes.empty()) {
+            bytes = digitizer_event(layout, *touch,
+                state.user_interface_geometry, origin, service, timestamp);
         }
         if (enqueue_native_report_locked(*memory->second, state, client.queue,
                 queue_size, client.notification_port, bytes)) {

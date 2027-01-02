@@ -389,6 +389,12 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_thread_deadline() const
 std::optional<std::uint64_t> Arm64DarwinKernel::compute_wait_deadline() const
 {
     auto deadline = next_mach_deadline();
+    for (const auto& [address, lock] : user_locks_) {
+        for (const auto& waiter : lock.waiters) {
+            if (waiter.deadline && (!deadline || *waiter.deadline < *deadline))
+                deadline = waiter.deadline;
+        }
+    }
     for (const auto& [slot, wait] : semaphore_waits_) {
         if (wait.deadline && (!deadline || *wait.deadline < *deadline))
             deadline = wait.deadline;
@@ -429,13 +435,16 @@ void Arm64DarwinKernel::collect_ready_threads(
         ((check_deadlines && (!clock_waits_.empty() || !record_lock_waits_.empty())) ||
             (!workqueue_idle_threads_.empty() && workqueue_idle_threads_.front().deadline <= now));
     const bool psynch = direct && psynch_poll_required(now);
+    const bool user_locks = direct && !user_locks_.empty();
     // Notification generations are protected by mach_mutex. Other negative
     // stamps are atomic and can rule out acquiring the lock altogether.
     const bool events = mask != M::None && (!kevent_waits_.empty() || !select_waits_.empty());
     // The wait containers are task-local. Policy type is atomic, but
     // importance and scheduler updates still require the IPC lock.
     if ((!scheduler_ || process_->execution_policy->type() != DarwinProcessType::AdaptiveDaemon) &&
-        !timed && !psynch && (!direct || (semaphore_waits_.empty() && !receive_poll_required(now))) &&
+        !timed && !psynch && !user_locks &&
+        (!direct ||
+            (semaphore_waits_.empty() && !receive_poll_required(now))) &&
         (!(direct || intersects(mask, M::Mach)) || mach_send_waits_.empty()) &&
         (!events || (empty_kevents_ && !empty_kevents_->notifications && kevents_clean(now))) &&
         (!intersects(mask, M::Io | M::Host) || socket_read_waits_.empty()) &&
@@ -482,6 +491,8 @@ void Arm64DarwinKernel::collect_ready_threads(
     }
     if (psynch)
         collect_ready_psynch_waits(now, ready);
+    if (user_locks)
+        collect_ulock_waits(now, ready);
     if (intersects(mask, M::Io) && !signal_suspends_.empty())
         collect_ready_signal_suspends(ready);
 }

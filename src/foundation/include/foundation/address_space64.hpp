@@ -16,6 +16,7 @@
 
 namespace ilemu {
 
+class FilePageTransform;
 struct GuestVerifiedCodeFile;
 
 // Sparse AArch64 guest memory. Mapping intervals reserve virtual addresses,
@@ -85,6 +86,9 @@ public:
         int source_descriptor = -1, VmMappingAttributes attributes = { },
         std::shared_ptr<const GuestVerifiedCodeFile> verified = { },
         std::shared_ptr<GuestFileGenerationRegistry> live_file_registry = { });
+    // Attach a loader recipe to private data before the first page fault.
+    [[nodiscard]] bool transform_file_mapping(std::uint64_t address,
+        std::shared_ptr<const FilePageTransform> transform);
     [[nodiscard]] std::optional<std::uint64_t> allocate_file(std::uint64_t size,
         MemoryPermission permissions, const std::filesystem::path& path,
         std::uint64_t file_offset, std::uint64_t hint = 0,
@@ -267,6 +271,7 @@ private:
         std::shared_ptr<GuestFileBacking> backing;
         std::shared_ptr<const GuestVerifiedCodeFile> verified { };
         bool shared_vnode { };
+        std::shared_ptr<const FilePageTransform> transform { };
     };
 
     struct MappingState {

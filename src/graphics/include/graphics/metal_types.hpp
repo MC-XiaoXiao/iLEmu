@@ -26,7 +26,12 @@ enum class MetalFormat {
     RGBA32Float,
     Depth32Float,
     Stencil8,
-    Depth32Float_Stencil8
+    Depth32Float_Stencil8,
+    A8Unorm,
+    B5G6R5Unorm,
+    A1BGR5Unorm,
+    ABGR4Unorm,
+    BGR5A1Unorm
 };
 enum class MetalCompare {
     Never,
@@ -58,17 +63,24 @@ struct MetalDepthStencilState {
     bool depth_write { }, stencil_test { };
     MetalStencilFace front, back;
 };
-enum class MetalAddress { Clamp, Repeat, Mirror };
+enum class MetalAddress { Clamp, Repeat, Mirror, Zero };
 struct MetalSampler {
     bool linear_min { }, linear_mag { }, linear_mip { };
     MetalAddress s { }, t { };
     float max_lod { 0 };
+    bool pixel_coordinates { };
 };
 struct MetalTexture {
     uint32_t width { }, height { };
     MetalFormat format { };
     uint32_t levels { 1 };
     bool storage { };
+    struct Linear {
+        MetalHandle buffer;
+        uint64_t offset;
+        uint32_t pitch;
+    };
+    std::optional<Linear> linear { };
 };
 struct MetalRegion {
     uint32_t x { }, y { }, width { }, height { }, level { };
@@ -90,6 +102,10 @@ struct MetalAttachment {
 enum class MetalPrimitive { Point, Line, LineStrip, Triangle, TriangleStrip };
 enum class MetalCull { None, Front, Back };
 enum class MetalWinding { Clockwise, CounterClockwise };
+enum class MetalTriangleFill { Fill, Lines };
+struct MetalDepthBias {
+    float bias { }, slope_scale { }, clamp { };
+};
 struct MetalViewport {
     float x { }, y { }, width { }, height { }, near_z { }, far_z { 1 };
 };
@@ -122,8 +138,11 @@ struct MetalDraw {
     MetalPrimitive primitive { MetalPrimitive::Triangle };
     MetalCull cull { };
     MetalWinding winding { };
+    MetalTriangleFill fill { };
+    MetalDepthBias depth_bias;
     std::optional<MetalViewport> viewport;
     std::optional<MetalScissor> scissor;
+    std::array<float, 4> blend_color { };
     uint32_t stencil_reference { }, first { }, count { }, instances { 1 },
         base_instance { };
     MetalHandle index_buffer { };

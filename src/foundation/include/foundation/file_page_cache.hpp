@@ -373,11 +373,15 @@ class PreparedFilePages;
 // does not expose a backing; completion publishes only a fully validated one.
 class FileMappingPreparation {
 public:
+    // A shared vnode may grow after mmap. Its reserved range is independent
+    // of the bytes available to the pager at the time of the call.
+    enum class Extent { Fixed, LiveVnode };
     [[nodiscard]] static std::shared_ptr<FileMappingPreparation> begin(
         std::shared_ptr<FilePageCache> cache, const std::filesystem::path& path,
         std::uint64_t file_offset, std::uint64_t size, int source_descriptor = -1,
         bool defer_completion = false,
-        std::uint64_t eof_alignment = guest_memory_page_size);
+        std::uint64_t eof_alignment = guest_memory_page_size,
+        Extent extent = Extent::Fixed);
     [[nodiscard]] bool ready() const noexcept;
     [[nodiscard]] bool requires_identity() const noexcept
     {
@@ -927,7 +931,9 @@ private:
         std::shared_ptr<const ImmutableFileView> immutable_file_view,
         std::shared_ptr<const GuestFileBacking> reusable_mapping,
         int source_descriptor = -1, bool defer_completion = false,
-        std::uint64_t eof_alignment = guest_memory_page_size);
+        std::uint64_t eof_alignment = guest_memory_page_size,
+        FileMappingPreparation::Extent extent =
+            FileMappingPreparation::Extent::Fixed);
 
     struct Identity {
         GuestFileGeneration generation;

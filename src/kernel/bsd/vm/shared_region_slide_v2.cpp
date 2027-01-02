@@ -45,8 +45,9 @@ namespace {
         std::uint32_t page_starts_count;
         std::uint32_t page_extras_offset;
         std::uint32_t page_extras_count;
-        std::uint32_t delta_mask;
-        std::uint32_t value_add;
+        std::uint64_t delta_mask;
+        std::uint64_t value_add;
+        std::uint32_t pointer_size;
     };
 
     [[nodiscard]] bool within(
@@ -55,10 +56,14 @@ namespace {
         return offset <= size && length <= size - offset;
     }
 
+    template <typename Pointer>
     [[nodiscard]] std::optional<SlideInfo> read_info(
-        std::span<const std::byte> metadata, std::uint32_t mapping_size)
+        std::span<const std::byte> metadata, std::uint64_t mapping_size)
     {
         // Validate the header and tables from the same frozen guest copy.
+        if (metadata.size() < header_size ||
+            metadata.size() > maximum_slide_info_size)
+            return std::nullopt;
         std::array<std::uint32_t, header_size / 4U> words;
         std::memcpy(words.data(), metadata.data(), header_size);
         if constexpr (std::endian::native != std::endian::little) {
@@ -68,43 +73,54 @@ namespace {
         const auto size = static_cast<std::uint32_t>(metadata.size());
         const auto [version, page_size, starts_offset, starts_count,
             extras_offset, extras_count, mask, mask_high, add, add_high] = words;
+        const auto delta_mask = mask | (std::uint64_t { mask_high } << 32U);
+        const auto value_add = add | (std::uint64_t { add_high } << 32U);
         if (version != 2U || page_size != AddressSpace::page_size ||
             starts_count > mapping_size / AddressSpace::page_size ||
             !within(starts_offset, std::uint64_t { starts_count } * 2U, size) ||
             !within(extras_offset, std::uint64_t { extras_count } * 2U, size) ||
-            !mask || mask_high || (mask & 3U) || add_high)
+            !delta_mask || (delta_mask & 3U) ||
+            delta_mask > std::numeric_limits<Pointer>::max() ||
+            value_add > std::numeric_limits<Pointer>::max())
             return std::nullopt;
         return SlideInfo { starts_offset, starts_count, extras_offset,
-            extras_count, mask, add };
+            extras_count, delta_mask, value_add, sizeof(Pointer) };
     }
 
+    template <typename Pointer>
     [[nodiscard]] std::uint32_t decode_chain(std::span<std::byte> page,
         std::uint32_t start, const SlideInfo& info, std::uint32_t slide)
     {
-        constexpr auto last_pointer = AddressSpace::page_size - 4U;
+        constexpr auto last_pointer = AddressSpace::page_size - sizeof(Pointer);
         if (start > last_pointer)
             return invalid_argument;
-        const auto little_endian = [](std::uint32_t value) {
+        const auto little_endian = [](Pointer value) {
             if constexpr (std::endian::native == std::endian::little)
                 return value;
+            else if constexpr (sizeof(Pointer) == 8)
+                return __builtin_bswap64(value);
             else
                 return __builtin_bswap32(value);
         };
-        const auto shift = std::countr_zero(info.delta_mask) - 2;
+        const auto mask = static_cast<Pointer>(info.delta_mask);
+        const auto shift = std::countr_zero(mask) - 2;
         auto offset = start;
         while (offset <= last_pointer) {
-            std::uint32_t encoded;
+            Pointer encoded;
             std::memcpy(&encoded, page.data() + offset, sizeof(encoded));
             encoded = little_endian(encoded);
-            const auto delta = (encoded & info.delta_mask) >> shift;
-            auto pointer = encoded & ~info.delta_mask;
+            // Both formats encode distances in units of four bytes.
+            const auto delta = (encoded & mask) >> shift;
+            auto pointer = encoded & ~mask;
             if (pointer != 0U)
-                pointer += info.value_add + slide;
+                pointer += static_cast<Pointer>(info.value_add) + slide;
             pointer = little_endian(pointer);
             std::memcpy(page.data() + offset, &pointer, sizeof(pointer));
             if (delta == 0U)
                 return 0U;
-            offset += delta;
+            if (delta > last_pointer - offset)
+                return invalid_argument;
+            offset += static_cast<std::uint32_t>(delta);
         }
         return invalid_argument;
     }
@@ -121,14 +137,16 @@ namespace {
         std::span<std::byte> page, std::uint16_t entry, const SlideInfo& info,
         std::uint32_t slide)
     {
+        const auto chain = info.pointer_size == 8 ? decode_chain<std::uint64_t>
+                                                  : decode_chain<std::uint32_t>;
         if ((entry & extra_chain) == 0U)
-            return decode_chain(
+            return chain(
                 page, static_cast<std::uint32_t>(entry) << 2U, info, slide);
         auto index = static_cast<std::uint32_t>(entry & chain_value);
         while (index < info.page_extras_count) {
             const auto extra =
                 table_entry(metadata, info.page_extras_offset + index * 2U);
-            const auto error = decode_chain(page,
+            const auto error = chain(page,
                 static_cast<std::uint32_t>(extra & chain_value) << 2U, info,
                 slide);
             if (error != 0U)
@@ -143,7 +161,7 @@ namespace {
     [[nodiscard]] bool validate_tables(
         std::span<const std::byte> metadata, const SlideInfo& info)
     {
-        constexpr auto last_pointer = AddressSpace::page_size - 4U;
+        const auto last_pointer = AddressSpace::page_size - info.pointer_size;
         // Pages can reference overlapping suffixes of the same extra chain.
         // Walk each extra at most once, even for repeated guest offsets.
         std::vector<bool> validated(info.page_extras_count);
@@ -285,6 +303,14 @@ namespace {
             return std::ranges::equal(metadata_, metadata);
         }
 
+        bool matches_mapping(const ImmutableFileView& view,
+            std::uint64_t file_offset, std::uint32_t slide,
+            std::span<const std::byte> metadata) const
+        {
+            return view_.get() == &view && file_offset_ == file_offset &&
+                   slide_ == slide && matches(metadata);
+        }
+
         std::shared_ptr<GuestPageBacking> try_resident_page(
             const ImmutableFileView& view, std::uint64_t offset) const override
         {
@@ -369,10 +395,45 @@ std::shared_ptr<const FilePageTransform> prepare_shared_region_slide_v2(
     auto metadata = memory.read_bytes(slide_info_address, slide_info_size);
     if (!metadata)
         return { };
-    const auto info = read_info(*metadata, mapping_size);
+    const auto info = read_info<std::uint32_t>(*metadata, mapping_size);
     if (!info || !validate_tables(*metadata, *info))
         return { };
     return std::make_shared<SharedRegionSlideV2>(
         std::move(*metadata), *info, file_offset, slide, std::move(view));
+}
+
+std::shared_ptr<const FilePageTransform> prepare_shared_region_slide_v2_64(
+    std::vector<std::byte> metadata, std::uint64_t mapping_size,
+    std::uint64_t file_offset, std::uint32_t slide,
+    std::shared_ptr<const ImmutableFileView> view)
+{
+    const auto info = read_info<std::uint64_t>(metadata, mapping_size);
+    if (!info)
+        return { };
+
+    // Share the relocated page index across tasks mapping the same pinned
+    // image. Each caller still has to supply valid bounds and identical
+    // slide tables. A weak reference lets the last mapping free the index.
+    static std::mutex mutex;
+    static std::weak_ptr<const SharedRegionSlideV2> recent;
+    if (view) {
+        std::shared_ptr<const SharedRegionSlideV2> candidate;
+        {
+            const std::lock_guard lock { mutex };
+            candidate = recent.lock();
+        }
+        if (candidate &&
+            candidate->matches_mapping(*view, file_offset, slide, metadata))
+            return candidate;
+    }
+    if (!validate_tables(metadata, *info))
+        return { };
+    auto transform = std::make_shared<SharedRegionSlideV2>(
+        std::move(metadata), *info, file_offset, slide, view);
+    if (view) {
+        const std::lock_guard lock { mutex };
+        recent = transform;
+    }
+    return transform;
 }
 } // namespace ilemu

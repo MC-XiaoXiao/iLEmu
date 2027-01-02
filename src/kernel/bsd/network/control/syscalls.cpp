@@ -220,34 +220,10 @@ bool CompatibilityKernel::write_kernel_control_socket(
     const auto endpoint = kernel_control_endpoints_.find(fd);
     if (endpoint == kernel_control_endpoints_.end())
         return false;
-    auto& connection = *endpoint->second;
-    {
-        std::lock_guard lock { connection.mutex };
-        if (!connection.peer) {
-            bsd_error(cpu, bsd_support::not_connected);
-            return true;
-        }
-        const auto pending = connection.pending_bytes();
-        std::uint32_t error { };
-        switch (connection.peer->identifier) {
-        case bsd::kernel_control::statistics_identifier:
-            error =
-                connection.send_statistics(bytes, process_.effective_uid == 0);
-            break;
-        case bsd::kernel_control::source_identifier:
-            error = connection.select_source(bytes, *shared_state_);
-            break;
-        default:
-            // The offline modem accepts configuration without a reply.
-            break;
-        }
-        if (error) {
-            bsd_error(cpu, error);
-            return true;
-        }
-        connection.transmitted_bytes += bytes.size();
-        if (pending != connection.pending_bytes())
-            shared_state_->note_io_event_transition();
+    if (const auto error = endpoint->second->send(
+            bytes, *shared_state_, process_.effective_uid == 0)) {
+        bsd_error(cpu, error);
+        return true;
     }
     if (socket_payload_trace_count_ < 32U) {
         output_.write(

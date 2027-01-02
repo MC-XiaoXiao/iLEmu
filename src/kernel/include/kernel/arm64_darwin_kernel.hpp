@@ -112,8 +112,9 @@ public:
     {
         diagnostic_task_query_ = std::move(query);
     }
-    void set_thread_cpu_limit_handler(
-        std::function<bool(std::uint32_t, std::uint32_t, std::uint32_t)> handler);
+    using ThreadCpuLimitHandler =
+        std::function<bool(std::uint32_t, std::uint32_t, std::uint64_t)>;
+    void set_thread_cpu_limit_handler(ThreadCpuLimitHandler handler);
     void set_resident_guest_pages_query(std::function<std::size_t()> query);
     void set_scheduler_runnable_query(std::function<bool()> query);
     void set_task_priority_handler(
@@ -195,7 +196,7 @@ public:
     void terminate_process(std::uint32_t status, std::uint32_t signal = 0);
     void finalize_exit(const XnuTaskStatistics& statistics);
     [[nodiscard]] std::optional<Arm64ThreadStart> take_workqueue_start(
-        const XnuScheduler& scheduler);
+        const XnuScheduler& scheduler, std::uint64_t now);
 
 private:
     using Arguments = std::array<std::uint64_t, 8>;
@@ -279,6 +280,7 @@ private:
 
     using NetworkSocket = Arm64SocketDescription;
     struct Kqueue;
+    struct WorkqueueKqueue;
     struct DescriptorTransfer;
     struct OpenSocket {
         std::shared_ptr<NetworkSocket> socket;
@@ -322,7 +324,8 @@ private:
     [[nodiscard]] XnuTaskStatistics process_task_statistics(
         const Cpu64& cpu, std::uint32_t target) const;
     ReturnValue stack_snapshot(const Cpu64& cpu, const Arguments& args);
-    ReturnValue signal_processes(const Arguments& args);
+    ReturnValue signal_processes(
+        const Arguments& args, bool terminate_with_payload = false);
     ReturnValue signal_thread(const Arguments& args);
     ReturnValue suspend_for_signal(const Arguments& args);
     [[nodiscard]] std::uint32_t restore_signal_context(
@@ -375,8 +378,13 @@ private:
     void clear_mach_waits();
     void dispatch_platform(Cpu64& cpu);
 
+    [[nodiscard]] const std::filesystem::path& working_directory() const;
+    void set_working_directory(
+        std::filesystem::path directory, bool per_thread);
     [[nodiscard]] std::filesystem::path resolve_guest_path(
         std::string_view path, bool follow_final_symlink = true) const;
+    [[nodiscard]] std::uint32_t resolve_at_path(
+        int directory, std::string& path) const;
     [[nodiscard]] int available_descriptor(int minimum = 0) const;
     ReturnValue open(const Arguments& args);
     ReturnValue open_data_protected(const Arguments& args);
@@ -409,7 +417,7 @@ private:
     ReturnValue getattrlist(const Arguments& args);
     ReturnValue directory_attributes(const Arguments& args, bool bulk);
     ReturnValue getdirentries64(const Arguments& args);
-    ReturnValue fchdir(int fd);
+    ReturnValue fchdir(int fd, bool per_thread);
     ReturnValue statfs(std::uint32_t number, const Arguments& args);
     ReturnValue mount_filesystem(const Arguments& args);
     ReturnValue unmount_filesystem(const Arguments& args);
@@ -430,6 +438,8 @@ private:
     ReturnValue apple80211_link_ioctl(std::uint32_t selector, bool setting,
         std::uint64_t request, std::uint32_t length, std::uint64_t data);
     ReturnValue system_event_ioctl(NetworkSocket& socket, const Arguments& args);
+    ReturnValue control_socket_ioctl(
+        NetworkSocket& socket, const Arguments& args);
     ReturnValue socket_message(std::uint32_t number, const Arguments& args);
     struct SocketMessage;
     ReturnValue send_socket_message(NetworkSocket& socket, const SocketMessage& message);
@@ -477,7 +487,7 @@ private:
     std::optional<std::uint32_t> receive_kevent_mach_message_locked(
         std::uint32_t receive_name, std::uint64_t address, std::uint64_t capacity,
         std::uint32_t options, std::uint64_t& message_size,
-        SandboxAuditSenders* senders);
+        SandboxAuditSenders* senders, bool include_trailer = false);
     struct KqueueStat {
         std::uint32_t count;
         std::uint32_t event_size;
@@ -546,7 +556,8 @@ private:
     };
     ReturnValue static_content_hint(int fd);
     [[nodiscard]] bool guest_vnode_allows(
-        const hfs::Metadata& metadata, std::uint32_t mode) const;
+        const hfs::Metadata& metadata, std::uint32_t mode,
+        std::uint32_t acl_right = 0) const;
     [[nodiscard]] std::optional<hfs::Metadata> guest_vnode_metadata_locked(
         const std::filesystem::path& host, bool follow, int descriptor = -1,
         hfs::MetadataQueryFields fields = hfs::MetadataQueryFields::All) const;
@@ -583,6 +594,10 @@ private:
     ReturnValue bsdthread_create(const Arguments& args);
     ReturnValue bsdthread_terminate(const Arguments& args);
     ReturnValue bsdthread_control(const Arguments& args);
+    std::uint32_t bsdthread_set_self(const Arguments& args);
+    std::uint32_t set_current_thread_qos(std::uint32_t priority);
+    std::uint32_t set_thread_voucher(std::uint32_t name);
+    void clear_thread_vouchers_locked();
     ReturnValue bsdthread_register(const Arguments& args);
     struct PthreadStack {
         std::uint64_t base;
@@ -595,6 +610,12 @@ private:
     [[nodiscard]] std::uint32_t create_pthread_port(std::uint32_t slot);
     ReturnValue workqueue_open();
     ReturnValue workqueue_return(Cpu64& cpu, const Arguments& args);
+    void request_workqueue_kevents_locked(std::uint64_t now);
+    void deliver_workqueue_kevents(Arm64ThreadStart& start,
+        const DarwinWorkqueueItem& item, std::uint64_t now);
+    std::optional<std::uint32_t> workqueue_kevent_bucket(
+        std::uint32_t slot) const;
+    void release_workqueue_kevents(std::uint32_t slot);
     void expire_workqueue_idle_locked(std::uint64_t now);
     void cancel_workqueue_idle(std::uint32_t slot);
     ReturnValue psynch_call(Cpu64& cpu, std::uint32_t number,
@@ -603,6 +624,24 @@ private:
     void collect_ready_psynch_waits(std::uint64_t now,
         std::vector<Arm64ThreadWake>& ready);
     void clear_psynch_waits();
+    struct UserLock {
+        struct Waiter {
+            std::uint32_t slot;
+            bool no_errno;
+            std::optional<std::uint64_t> deadline;
+            bool awakened { };
+        };
+        std::uint32_t opcode { };
+        std::vector<Waiter> waiters;
+        std::optional<std::uint32_t> owner;
+        XnuUserPromotionToken promotion { };
+    };
+    std::map<std::uint64_t, UserLock> user_locks_;
+    ReturnValue ulock_call(
+        const Cpu64& cpu, bool waiting, const Arguments& args);
+    void drop_ulock_owner(UserLock& lock);
+    void collect_ulock_waits(
+        std::uint64_t now, std::vector<Arm64ThreadWake>& ready);
     [[nodiscard]] std::uint64_t current_thread_id() const;
     // The caller holds the shared Mach lock.
     [[nodiscard]] std::uint32_t current_thread_object() const;
@@ -633,6 +672,8 @@ private:
     hfs::VolumeLayout hfs_volumes_;
     hfs::MetadataProvider hfs_metadata_;
     std::filesystem::path working_directory_ = "/";
+    std::map<std::uint32_t, std::filesystem::path> thread_working_directories_;
+    std::map<std::uint32_t, std::uint32_t> thread_vouchers_;
     Arm64SharedRegion shared_region_;
     std::shared_ptr<KernelSharedState> shared_state_;
     std::unique_ptr<ProcessContext> process_;
@@ -642,6 +683,8 @@ private:
     const HostNetworkPolicy network_policy_;
     std::map<int, OpenSocket> sockets_;
     std::map<int, std::shared_ptr<Kqueue>> kqueues_;
+    // The process workqueue has no file descriptor and never crosses exec.
+    std::shared_ptr<WorkqueueKqueue> workqueue_kqueue_;
     struct KeventWait {
         std::weak_ptr<Kqueue> queue;
         std::uint64_t address;
@@ -742,14 +785,13 @@ private:
     std::function<Arm64DarwinKernel*(std::uint32_t)> task_policy_lookup_;
     std::shared_ptr<std::atomic_bool> policy_dirty_;
     std::function<std::size_t()> resident_guest_pages_query_;
-    std::function<bool(std::uint32_t, std::uint32_t, std::uint32_t)>
-        thread_cpu_limit_handler_;
+    ThreadCpuLimitHandler thread_cpu_limit_handler_;
     std::function<bool()> scheduler_runnable_query_;
     std::function<void(std::uint32_t, std::int32_t)> task_priority_handler_;
     std::optional<Arm64ThreadSchedule> scheduler_request_;
     DarwinPthreadRuntime pthread_runtime_;
-    // Only dispatch requests enter ARM64's workqueue. Track non-idle slots
-    // by class, but always consult the scheduler for blocking/suspension.
+    // Dispatch and kevent requests share the same worker pool. Track non-idle
+    // slots by class, consulting the scheduler for blocking/suspension.
     struct DispatchClass {
         // Only active slots are counted. Admission doesn't depend on their
         // order, and parking a worker retains space for the next upcall.

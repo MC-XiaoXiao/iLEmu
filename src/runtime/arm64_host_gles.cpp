@@ -1445,8 +1445,9 @@ std::uint32_t Arm64HostGles::attach_surface(Context& context, std::uint32_t pid,
     if (!pages)
         return bad_value;
     const auto& info = pages->mapping.metadata;
+    const auto mask_bytes = surface_mask_bytes(info.pixel_format);
     if (words[3] != info.width || words[4] != info.height ||
-        !SurfaceStore::valid_shared_argb(*pages) ||
+        (mask_bytes ? words[1] == gles_abi::renderbuffer : !SurfaceStore::valid_shared_argb(*pages)) ||
         std::ranges::any_of(pages->pages, [](const auto& page) { return !page; }))
         return bad_value;
     // Rebinding replaces the view, not the backing. Any pending producer
@@ -1458,6 +1459,9 @@ std::uint32_t Arm64HostGles::attach_surface(Context& context, std::uint32_t pid,
     if (*image && !retire_image_view(*image))
         return bad_renderer;
     storage->deferred = display.deferred_surface(*storage->iosurface);
+    if (mask_bytes)
+        storage->internal_format =
+            mask_bytes == 1 ? gles_abi::alpha : gles_abi::luminance_alpha;
     if (words[1] == gles_abi::renderbuffer) {
         auto& buffers = sharegroups_.at(context.sharegroup).renderbuffers;
         buffers.at(context.renderbuffer)->replace_storage(std::move(storage));
@@ -1625,6 +1629,9 @@ void Arm64HostGles::get_integerv(AddressSpace64& memory, Context& context,
     std::array<float, 4> floats {};
     bool real = false;
     switch (name) {
+    case 0x0d50:
+        values[0] = 4;
+        break; // GL_SUBPIXEL_BITS
     case 0x0d56:
         if (frame && frame->depth && frame->depth->storage)
             values[0] = frame->depth->storage->internal_format == depth_component16 ? 16 : 24;

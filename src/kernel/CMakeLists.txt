@@ -74,6 +74,7 @@ target_sources(ilemu_kernel PRIVATE
     arm64_process_information.cpp
     arm64_process_request.cpp
     arm64_psynch.cpp
+    arm64_ulock.cpp
     arm64_semaphore.cpp
     arm64_signals.cpp
     arm64_thread_scheduler.cpp

@@ -9,6 +9,28 @@
 
 namespace ilemu::metal_abi {
 using Word = std::uint64_t;
+// The device SPI exposes this table by address as well as through the
+// individual limit getters. Entries are 32-bit even on LP64.
+struct MTLDeviceLimits {
+    uint32_t color_attachments, vertex_attributes;
+    struct Stage {
+        uint32_t buffers, textures, samplers, inline_bytes;
+    } vertex;
+    uint32_t interpolants;
+    Stage fragment, compute;
+    uint32_t local_memory_slots, threads_per_group, threadgroup_memory;
+    float line_width, point_size;
+    uint32_t visibility_offset, buffer_length, constant_alignment,
+        no_copy_alignment;
+    uint32_t width_1d, width_2d, height_2d, width_3d, height_3d, depth_3d;
+    uint32_t cube_size, layers, linear_alignment, surface_alignment;
+    uint32_t readonly_surface_alignment, device_alignment,
+        readonly_device_alignment;
+    uint32_t function_constants, threadgroup_alignment, interpolated_components;
+    uint32_t framebuffer_bits;
+};
+static_assert(sizeof(MTLDeviceLimits) == 41 * 4 &&
+              offsetof(MTLDeviceLimits, constant_alignment) == 0x58);
 struct MTLClearColor {
     double red, green, blue, alpha;
 };

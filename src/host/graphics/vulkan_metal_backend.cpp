@@ -48,9 +48,29 @@ namespace {
             { VK_FORMAT_D32_SFLOAT, 4, VK_IMAGE_ASPECT_DEPTH_BIT },
             { VK_FORMAT_S8_UINT, 1, VK_IMAGE_ASPECT_STENCIL_BIT },
             { VK_FORMAT_D32_SFLOAT_S8_UINT, 8,
-                VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT } };
+                VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT },
+            { VK_FORMAT_R8_UNORM, 1 },
+            // Metal names the least significant component first.
+            { VK_FORMAT_R5G6B5_UNORM_PACK16, 2 },
+            { VK_FORMAT_R5G5B5A1_UNORM_PACK16, 2 },
+            { VK_FORMAT_R4G4B4A4_UNORM_PACK16, 2 },
+            { VK_FORMAT_A1R5G5B5_UNORM_PACK16, 2 } };
         require(size_t(f) < std::size(formats), "invalid format");
         return formats[size_t(f)];
+    }
+    VkBlendFactor blend_factor(MetalBlendFactor factor)
+    {
+        static constexpr std::array factors { VK_BLEND_FACTOR_ZERO,
+            VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC_COLOR,
+            VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, VK_BLEND_FACTOR_SRC_ALPHA,
+            VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_DST_COLOR,
+            VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_DST_ALPHA,
+            VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
+            VK_BLEND_FACTOR_SRC_ALPHA_SATURATE, VK_BLEND_FACTOR_CONSTANT_COLOR,
+            VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR,
+            VK_BLEND_FACTOR_CONSTANT_ALPHA,
+            VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA };
+        return factors.at(size_t(factor));
     }
     struct Buffer {
         VmaAllocator allocator { };
@@ -119,6 +139,39 @@ namespace {
                 vkDestroySampler(device, handle, nullptr);
         }
     };
+    void make_sampler(VkDevice device, Sampler& sampler, const MetalSampler& s)
+    {
+        auto mode = [](MetalAddress a) {
+            return a == MetalAddress::Clamp
+                       ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+                   : a == MetalAddress::Zero
+                       ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
+                   : a == MetalAddress::Repeat
+                       ? VK_SAMPLER_ADDRESS_MODE_REPEAT
+                       : VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+        };
+        auto i =
+            info<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
+        i.minFilter = s.linear_min ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        i.magFilter = s.linear_mag ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        i.mipmapMode = s.linear_mip ? VK_SAMPLER_MIPMAP_MODE_LINEAR
+                                    : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        i.addressModeU = mode(s.s);
+        i.addressModeV = mode(s.t);
+        i.maxLod = s.max_lod;
+        if (s.pixel_coordinates) {
+            auto clamp = [](auto a) {
+                return a == MetalAddress::Clamp || a == MetalAddress::Zero;
+            };
+            require(i.minFilter == i.magFilter && !s.linear_mip && clamp(s.s) &&
+                        clamp(s.t),
+                "invalid pixel sampler");
+            i.unnormalizedCoordinates = VK_TRUE;
+            i.maxLod = 0;
+        }
+        sampler.device = device;
+        vkcheck(vkCreateSampler(device, &i, nullptr, &sampler.handle));
+    }
     VkDescriptorType descriptor(MetalResource r)
     {
         switch (r) {
@@ -128,6 +181,8 @@ namespace {
             return VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         case MetalResource::Sampler:
             return VK_DESCRIPTOR_TYPE_SAMPLER;
+        case MetalResource::InputAttachment:
+            return VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
         default:
             return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         }
@@ -143,6 +198,8 @@ namespace {
         VkDescriptorSetLayout set { };
         VkPipelineLayout layout { };
         std::vector<MetalBinding> bindings;
+        std::map<U, Sampler> constant_samplers;
+        bool framebuffer_fetch { };
         std::map<std::vector<H>, VkPipeline> variants;
         MetalRenderPipeline render;
         MetalComputePipeline compute;
@@ -161,9 +218,9 @@ namespace {
             std::initializer_list<const MetalFunction*> shaders)
         {
             std::vector<VkDescriptorSetLayoutBinding> entries;
-            std::array<U, 4> total { };
+            std::array<U, 5> total { };
             for (auto f : shaders) {
-                std::array<U, 4> counts { };
+                std::array<U, 5> counts { };
                 require(f->bindings.size() <= limits.maxPerStageResources,
                     "stage resource limit");
                 for (auto b : f->bindings) {
@@ -176,8 +233,15 @@ namespace {
                             "graphics storage writes not supported");
                     counts.at(size_t(b.resource))++;
                     total.at(size_t(b.resource))++;
+                    framebuffer_fetch |=
+                        b.resource == MetalResource::InputAttachment;
                     entries.push_back({ b.binding, descriptor(b.resource), 1,
                         stage(b.stage), nullptr });
+                    if (b.constant_sampler) {
+                        auto& sampler = constant_samplers[b.binding];
+                        make_sampler(device, sampler, *b.constant_sampler);
+                        entries.back().pImmutableSamplers = &sampler.handle;
+                    }
                     bindings.push_back(b);
                 }
                 require(
@@ -185,13 +249,17 @@ namespace {
                         counts[1] <=
                             limits.maxPerStageDescriptorSampledImages &&
                         counts[2] <= limits.maxPerStageDescriptorSamplers &&
-                        counts[3] <= limits.maxPerStageDescriptorStorageImages,
+                        counts[3] <=
+                            limits.maxPerStageDescriptorStorageImages &&
+                        counts[4] <=
+                            limits.maxPerStageDescriptorInputAttachments,
                     "stage descriptor limit");
             }
             require(total[0] <= limits.maxDescriptorSetStorageBuffers &&
                         total[1] <= limits.maxDescriptorSetSampledImages &&
                         total[2] <= limits.maxDescriptorSetSamplers &&
-                        total[3] <= limits.maxDescriptorSetStorageImages,
+                        total[3] <= limits.maxDescriptorSetStorageImages &&
+                        total[4] <= limits.maxDescriptorSetInputAttachments,
                 "descriptor set limit");
             auto d = info<VkDescriptorSetLayoutCreateInfo>(
                 VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
@@ -360,11 +428,13 @@ namespace {
         void allocate(
             Buffer& buffer, uint64_t size, std::span<const uint8_t> initial)
         {
-            require(size && size <= SIZE_MAX && initial.size() <= size,
+            require(size && size <= SIZE_MAX - 3 && initial.size() <= size,
                 "buffer size");
             auto b =
                 info<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
-            b.size = size;
+            // Packed half constants can end halfway through a shader word.
+            // Keep transfers and CPU mappings bounded by the logical length.
+            b.size = (size + 3) & ~uint64_t { 3 };
             b.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                       VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -380,7 +450,7 @@ namespace {
                 &buffer.memory, &mapped));
             buffer.data = { static_cast<uint8_t*>(mapped.pMappedData),
                 size_t(size) };
-            std::fill(buffer.data.begin(), buffer.data.end(), 0);
+            std::memset(mapped.pMappedData, 0, size_t(b.size));
             std::ranges::copy(initial, buffer.data.begin());
             buffer.sync(true);
         }
@@ -471,6 +541,19 @@ namespace {
                 t.fmt = format(d.format);
                 t.surface = surface;
                 t.device = device;
+                if (d.linear) {
+                    const auto& view = *d.linear;
+                    auto row = H(d.width) * t.fmt.bytes;
+                    require(!surface && d.levels == 1 &&
+                                t.fmt.aspect == color && view.pitch >= row &&
+                                view.pitch % t.fmt.bytes == 0 &&
+                                view.offset % 4 == 0 &&
+                                view.offset % t.fmt.bytes == 0,
+                        "invalid linear texture");
+                    buffers.at(view.buffer)
+                        .range(
+                            view.offset, H(view.pitch) * (d.height - 1) + row);
+                }
                 if (surface) {
                     auto desc = surface->descriptor();
                     require(desc.width == d.width && desc.height == d.height &&
@@ -495,7 +578,8 @@ namespace {
                     VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                     (t.fmt.aspect == color
                             ? VK_IMAGE_USAGE_SAMPLED_BIT |
-                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                  VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT
                             : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
                 if (d.storage)
                     i.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
@@ -510,10 +594,17 @@ namespace {
                 v.viewType = VK_IMAGE_VIEW_TYPE_2D;
                 v.format = i.format;
                 v.subresourceRange = { t.fmt.aspect, 0, d.levels, 0, 1 };
+                if (d.format == MetalFormat::A8Unorm) {
+                    // A8 is stored in the red channel on Vulkan 1.0.
+                    v.components = { VK_COMPONENT_SWIZZLE_ZERO,
+                        VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
+                        VK_COMPONENT_SWIZZLE_R };
+                }
                 vkcheck(vkCreateImageView(device, &v, nullptr, &t.view));
-                if (d.levels == 1)
+                if (d.levels == 1 && d.format != MetalFormat::A8Unorm)
                     t.attachment = t.view;
                 else {
+                    v.components = { };
                     v.subresourceRange.levelCount = 1;
                     vkcheck(
                         vkCreateImageView(device, &v, nullptr, &t.attachment));
@@ -553,26 +644,7 @@ namespace {
         H create_sampler(MetalSampler s) override
         {
             return create(samplers, [&](Sampler& sampler) {
-                auto mode = [](MetalAddress a) {
-                    return a == MetalAddress::Clamp
-                               ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
-                           : a == MetalAddress::Repeat
-                               ? VK_SAMPLER_ADDRESS_MODE_REPEAT
-                               : VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
-                };
-                auto i = info<VkSamplerCreateInfo>(
-                    VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
-                i.minFilter =
-                    s.linear_min ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-                i.magFilter =
-                    s.linear_mag ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-                i.mipmapMode = s.linear_mip ? VK_SAMPLER_MIPMAP_MODE_LINEAR
-                                            : VK_SAMPLER_MIPMAP_MODE_NEAREST;
-                i.addressModeU = mode(s.s);
-                i.addressModeV = mode(s.t);
-                i.maxLod = s.max_lod;
-                sampler.device = device;
-                vkcheck(vkCreateSampler(device, &i, nullptr, &sampler.handle));
+                make_sampler(device, sampler, s);
             });
         }
         void destroy_sampler(H h) override { destroy(samplers, h); }
@@ -588,6 +660,7 @@ namespace {
                 pipe.render = link_render_pipeline(p.vertex, p.fragment);
                 pipe.render.attributes = p.attributes;
                 pipe.render.alpha_blend = p.alpha_blend;
+                pipe.render.blend = p.blend;
                 pipe.init(*context, limits, { &p.vertex, &p.fragment });
             });
         }
@@ -606,7 +679,8 @@ namespace {
 
     private:
         void bind(Batch&, Pipeline&, const MetalBindings&,
-            const MetalBindings* fragment = nullptr);
+            const MetalBindings* fragment = nullptr,
+            std::span<const VkImageView> colors = { });
         VkPipeline graphics(Batch&, Pipeline&, const MetalDraw&,
             const std::vector<H>&, VkRenderPass, U);
         void encode(Batch&, const MetalRenderPass&);
@@ -620,7 +694,8 @@ namespace {
     };
 
     void VulkanMetalBackend::bind(Batch& b, Pipeline& pipe,
-        const MetalBindings& bindings, const MetalBindings* fragment)
+        const MetalBindings& bindings, const MetalBindings* fragment,
+        std::span<const VkImageView> colors)
     {
         if (pipe.bindings.empty())
             return;
@@ -645,6 +720,8 @@ namespace {
         VkDescriptorSet set { };
         vkcheck(vkAllocateDescriptorSets(device, &a, &set));
         for (auto r : pipe.bindings) {
+            if (r.constant_sampler)
+                continue;
             const auto& state =
                 r.stage == MetalStage::Fragment ? *fragment : bindings;
             auto w = info<VkWriteDescriptorSet>(
@@ -671,11 +748,18 @@ namespace {
                         0,
                     "unaligned storage buffer");
                 buf = { buffer->buffer, binding.offset,
-                    std::min<VkDeviceSize>(buffer->data.size() - binding.offset,
+                    std::min<VkDeviceSize>(
+                        ((buffer->data.size() + 3) & ~size_t { 3 }) -
+                            binding.offset,
                         limits.maxStorageBufferRange) };
                 w.pBufferInfo = &buf;
             } else {
-                if (r.resource == MetalResource::Sampler)
+                if (r.resource == MetalResource::InputAttachment) {
+                    require(
+                        r.index < colors.size(), "missing framebuffer input");
+                    image.imageView = colors[r.index];
+                    image.imageLayout = general;
+                } else if (r.resource == MetalResource::Sampler)
                     image.sampler =
                         samplers.at(state.samplers.at(r.index)).handle;
                 else {
@@ -723,9 +807,33 @@ namespace {
         bind(b, pipe, dispatch.bindings);
         vkCmdDispatch(b.cmd, g.x, g.y, g.z);
     }
-    VkFormat attribute_format(MetalType t)
+    VkFormat attribute_format(MetalType t, U source)
     {
         require(t.lanes && t.lanes <= 4 && t.columns == 1, "vertex attribute");
+        // Vertex fetch performs widening, normalization and missing-channel
+        // expansion. Shader arithmetic may use float even for a half or
+        // normalized byte attribute.
+        static constexpr VkFormat packed[] = { VK_FORMAT_UNDEFINED,
+            VK_FORMAT_R8G8_UINT, VK_FORMAT_R8G8B8_UINT, VK_FORMAT_R8G8B8A8_UINT,
+            VK_FORMAT_R8G8_SINT, VK_FORMAT_R8G8B8_SINT, VK_FORMAT_R8G8B8A8_SINT,
+            VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8B8_UNORM,
+            VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8_SNORM,
+            VK_FORMAT_R8G8B8_SNORM, VK_FORMAT_R8G8B8A8_SNORM,
+            VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16B16_UINT,
+            VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16_SINT,
+            VK_FORMAT_R16G16B16_SINT, VK_FORMAT_R16G16B16A16_SINT,
+            VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16B16_UNORM,
+            VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16_SNORM,
+            VK_FORMAT_R16G16B16_SNORM, VK_FORMAT_R16G16B16A16_SNORM,
+            VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16B16_SFLOAT,
+            VK_FORMAT_R16G16B16A16_SFLOAT };
+        if (source && source < std::size(packed))
+            return packed[source];
+        if (source == 40 || source == 41)
+            return source == 40 ? VK_FORMAT_A2B10G10R10_SNORM_PACK32
+                                : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        if (source == 42)
+            return VK_FORMAT_B8G8R8A8_UNORM;
         static constexpr VkFormat formats[][4] = {
             { VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
                 VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT },
@@ -736,6 +844,10 @@ namespace {
         };
         require(t.scalar >= MetalScalar::Float && t.scalar <= MetalScalar::UInt,
             "vertex scalar");
+        if (source) {
+            require(source >= 28 && source < 40, "vertex format");
+            return formats[(source - 28) / 4][(source - 28) % 4];
+        }
         return formats[U(t.scalar) - 1][t.lanes - 1];
     }
     VkPipeline VulkanMetalBackend::graphics(Batch& b, Pipeline& pipe,
@@ -747,7 +859,7 @@ namespace {
         auto key = formats;
         key.insert(key.end(),
             { colors, H(draw.primitive), H(draw.cull), H(draw.winding),
-                draw.depth_stencil, draw.stencil_reference });
+                H(draw.fill), draw.depth_stencil, draw.stencil_reference });
         auto& p = pipe.variants[key];
         std::vector<VkVertexInputAttributeDescription> attrs;
         std::vector<VkVertexInputBindingDescription> inputs;
@@ -761,7 +873,7 @@ namespace {
                         a.stride <= limits.maxVertexInputBindingStride,
                 "vertex layout");
             attrs.push_back({ a.location, a.buffer,
-                attribute_format(input.type), a.offset });
+                attribute_format(input.type, a.format), a.offset });
             if (std::ranges::find(inputs, a.buffer,
                     &VkVertexInputBindingDescription::binding) ==
                 inputs.end()) {
@@ -804,6 +916,11 @@ namespace {
         auto rs = info<VkPipelineRasterizationStateCreateInfo>(
             VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
         rs.lineWidth = 1;
+        rs.depthBiasEnable = VK_TRUE;
+        if (draw.fill == MetalTriangleFill::Lines) {
+            require(context->features.fillModeNonSolid, "triangle line fill");
+            rs.polygonMode = VK_POLYGON_MODE_LINE;
+        }
         rs.cullMode = U(draw.cull);
         rs.frontFace = draw.winding == MetalWinding::Clockwise
                            ? VK_FRONT_FACE_CLOCKWISE
@@ -830,12 +947,17 @@ namespace {
             ds.back = face(s.back);
         }
         VkPipelineColorBlendAttachmentState blend { };
-        blend.colorWriteMask = 15;
+        // Metal's RGBA write mask runs from the high bit to the low bit.
+        auto mask = r.blend.write_mask;
+        blend.colorWriteMask = ((mask & 8) >> 3) | ((mask & 4) >> 1) |
+                               ((mask & 2) << 1) | ((mask & 1) << 3);
         blend.blendEnable = r.alpha_blend;
-        blend.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-        blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-        blend.dstColorBlendFactor = blend.dstAlphaBlendFactor =
-            VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend.srcColorBlendFactor = blend_factor(r.blend.source_rgb);
+        blend.dstColorBlendFactor = blend_factor(r.blend.destination_rgb);
+        blend.srcAlphaBlendFactor = blend_factor(r.blend.source_alpha);
+        blend.dstAlphaBlendFactor = blend_factor(r.blend.destination_alpha);
+        blend.colorBlendOp = VkBlendOp(r.blend.rgb_op);
+        blend.alphaBlendOp = VkBlendOp(r.blend.alpha_op);
         std::vector<VkPipelineColorBlendAttachmentState> attachments(
             colors, blend);
         auto cb = info<VkPipelineColorBlendStateCreateInfo>(
@@ -843,10 +965,11 @@ namespace {
         cb.attachmentCount = colors;
         cb.pAttachments = attachments.data();
         VkDynamicState dynamic[] { VK_DYNAMIC_STATE_VIEWPORT,
-            VK_DYNAMIC_STATE_SCISSOR };
+            VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+            VK_DYNAMIC_STATE_DEPTH_BIAS };
         auto dyn = info<VkPipelineDynamicStateCreateInfo>(
             VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
-        dyn.dynamicStateCount = 2;
+        dyn.dynamicStateCount = std::size(dynamic);
         dyn.pDynamicStates = dynamic;
         auto ci = info<VkGraphicsPipelineCreateInfo>(
             VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
@@ -926,6 +1049,27 @@ namespace {
         rp.pAttachments = descriptions.data();
         rp.subpassCount = 1;
         rp.pSubpasses = &sub;
+        const auto feedback =
+            std::ranges::any_of(pass.draws, [&](const auto& draw) {
+                return pipelines.at(draw.pipeline).framebuffer_fetch;
+            });
+        // Reading a prior fragment's color is a subpass input, not
+        // arbitrary sampling of an image currently being rendered.
+        const VkSubpassDependency between_draws { 0, 0,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT };
+        if (feedback) {
+            require(
+                colors.size() <= limits.maxPerStageDescriptorInputAttachments,
+                "too many framebuffer inputs");
+            sub.inputAttachmentCount = U(colors.size());
+            sub.pInputAttachments = colors.data();
+            rp.dependencyCount = 1;
+            rp.pDependencies = &between_draws;
+        }
+        formats.push_back(feedback);
         auto& render = b.passes.emplace_back();
         vkcheck(vkCreateRenderPass(device, &rp, nullptr, &render));
         auto fb = info<VkFramebufferCreateInfo>(
@@ -971,6 +1115,11 @@ namespace {
             VkViewport viewport { v.x, v.y, v.width, v.height, v.near_z,
                 v.far_z };
             vkCmdSetViewport(b.cmd, 0, 1, &viewport);
+            vkCmdSetBlendConstants(b.cmd, d.blend_color.data());
+            const auto& bias = d.depth_bias;
+            require(bias.clamp == 0 || context->features.depthBiasClamp,
+                "depth bias clamp");
+            vkCmdSetDepthBias(b.cmd, bias.bias, bias.clamp, bias.slope_scale);
             auto s = d.scissor.value_or(
                 MetalScissor { 0, 0, extent.width, extent.height });
             require(s.x <= extent.width && s.y <= extent.height &&
@@ -980,7 +1129,17 @@ namespace {
             VkRect2D rect { { int32_t(s.x), int32_t(s.y) },
                 { s.width, s.height } };
             vkCmdSetScissor(b.cmd, 0, 1, &rect);
-            bind(b, pipe, d.vertex, &d.fragment);
+            bind(b, pipe, d.vertex, &d.fragment,
+                std::span(views).first(colors.size()));
+            if (pipe.framebuffer_fetch) {
+                const VkMemoryBarrier barrier {
+                    VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                    between_draws.srcAccessMask, between_draws.dstAccessMask
+                };
+                vkCmdPipelineBarrier(b.cmd, between_draws.srcStageMask,
+                    between_draws.dstStageMask, between_draws.dependencyFlags,
+                    1, &barrier, 0, nullptr, 0, nullptr);
+            }
             if (d.index_buffer) {
                 auto& indices = buffers.at(d.index_buffer);
                 U stride = d.index32 ? 4 : 2;
@@ -1115,9 +1274,15 @@ namespace {
         std::lock_guard lock(mutex);
         try {
             Batch batch(device);
+            // Vulkan optimal images are distinct from the Metal buffer
+            // they alias. Synchronize each active view at encoder boundaries
+            // in this same command buffer, preserving row padding.
+            std::vector<std::map<H, bool>> linear;
             auto use = [&](H handle, bool write) {
                 auto& t = textures.at(handle);
                 batch.used.insert(&t);
+                if (t.desc.linear)
+                    linear.back()[handle] |= write;
                 if (t.surface) {
                     auto& item = batch.images[t.surface->key()];
                     require(!item.surface || item.surface == t.surface,
@@ -1138,7 +1303,8 @@ namespace {
                     use(state.textures.at(r.index), r.writable);
                 }
             };
-            for (auto& cmd : commands)
+            for (auto& cmd : commands) {
+                linear.emplace_back();
                 std::visit(
                     [&](auto& c) {
                         using T = std::decay_t<decltype(c)>;
@@ -1165,6 +1331,7 @@ namespace {
                             use(c.texture, false);
                     },
                     cmd);
+            }
             auto execute = [&] {
                 batch.begin(context->family);
                 for (auto& [_, s] : batch.images)
@@ -1190,9 +1357,26 @@ namespace {
                         batch.transition(t->image, t->fmt.aspect,
                             t->desc.levels, VK_IMAGE_LAYOUT_UNDEFINED, general);
                 }
+                size_t index = 0;
                 for (auto& cmd : commands) {
+                    const auto& views = linear[index++];
+                    auto synchronize = [&](bool upload) {
+                        for (auto [handle, write] : views) {
+                            if (!upload && !write)
+                                continue;
+                            const auto& d = textures.at(handle).desc;
+                            const auto& v = *d.linear;
+                            batch.barrier();
+                            encode(batch,
+                                MetalBufferTextureCopy { v.buffer, handle,
+                                    v.offset, v.pitch,
+                                    { 0, 0, d.width, d.height }, upload });
+                        }
+                    };
+                    synchronize(true);
                     batch.barrier();
                     std::visit([&](auto& c) { encode(batch, c); }, cmd);
+                    synchronize(false);
                 }
                 batch.finish(*context);
             };

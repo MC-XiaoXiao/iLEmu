@@ -615,7 +615,7 @@ namespace {
             PlatformTrustCache::from_kernel_file(options.rootfs.parent_path() /
                                                  "firmware" / "kernelcache.macho"));
         auto mapped = load_arm64_process(*memory, options, &*shared_->platform_trust_cache);
-        initialize_arm64_commpage(*memory, device_);
+        initialize_arm64_commpage(*memory, device_, shared_->darwin_version);
         auto process = std::make_unique<Arm64Process>(
             scheduler_, initial_pid, std::move(memory), initial_state(mapped),
             execution_frequency_, lanes_.placement(options.binary));
@@ -709,7 +709,8 @@ namespace {
         UserlandHleRegistry64& registry, std::uint32_t slide)
     {
         if (metal_functions_)
-            process.metal.install(registry, *process.memory, *metal_functions_, slide);
+            process.metal.install(registry, *process.memory, *metal_functions_,
+                slide, { }, &output_);
     }
 
     void Arm64Session::install_public_api(
@@ -1007,7 +1008,8 @@ namespace {
                 wake.slot, process.cpu, wake.x0, wake.carry);
             static_cast<void>(scheduler_.wake_thread(thread));
         }
-        while (const auto start = process.kernel->take_workqueue_start(scheduler_)) {
+        while (const auto start = process.kernel->take_workqueue_start(
+                   scheduler_, timestamp)) {
             if (start->reuse) {
                 process.threads.restart(*start, process.cpu);
                 if (start->workqueue_importance &&
@@ -1097,14 +1099,17 @@ namespace {
         });
         kernel.set_thread_cpu_limit_handler(
             [this, &process](std::uint32_t slot, std::uint32_t percent,
-                std::uint32_t interval_ns) {
+                std::uint64_t interval_ns) {
                 const XnuThreadId thread { process.kernel->pid(), slot };
                 if (!scheduler_.contains(thread))
                     return false;
+                if (percent == 0) {
+                    cpu_limits_.erase(thread);
+                    return true;
+                }
                 const auto period = VirtualClock::scale_ticks(interval_ns,
                     nanoseconds_per_second, execution_frequency_, true);
-                const auto allowance_ns = static_cast<std::uint64_t>(interval_ns) *
-                    percent / 100U;
+                const auto allowance_ns = interval_ns * percent / 100U;
                 const auto allowance = VirtualClock::scale_ticks(
                     allowance_ns, nanoseconds_per_second, execution_frequency_);
                 try {
@@ -1955,7 +1960,8 @@ namespace {
             memory = std::make_unique<AddressSpace64>();
             mapped = load_arm64_process(*memory, options_.rootfs, request.image,
                 std::addressof(*shared_->platform_trust_cache));
-            initialize_arm64_commpage(*memory, device_);
+            initialize_arm64_commpage(
+                *memory, device_, shared_->darwin_version);
             // Allocate a cold slab while the original image is still intact.
             if (request.replace)
                 placement = lanes_.placement(request.image.path);
@@ -2502,7 +2508,7 @@ namespace {
                 process.public_api->forget_thread(slot);
             process.threads.retire(slot, cpu);
         } else if (ledger != cpu_limits_.end() && slice_started_at >= ledger->second.installed_at) {
-            // A sysctl that installed the ledger ended this slice, after its work.
+            // The call installing the ledger ended this slice, after its work.
             ledger->second.charged += consumed;
         }
         if (progress.shutdown)
@@ -2727,6 +2733,8 @@ void run_arm64_session(const BootOptions& options,
     const DarwinConfiguration& configuration, SessionHost& host, Output& output)
 {
     auto device = arm64_session_device(options.device, options.cores);
+    device.input.system_gestures.unlock_interaction =
+        configuration.unlock_interaction;
     if (options.baseband_input)
         device.baseband.transport = BasebandTransport::Virtual;
     if (options.display_geometry) {

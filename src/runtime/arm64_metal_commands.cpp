@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "arm64_metal_internal.hpp"
+#include "foundation/output.hpp"
 #include <algorithm>
+#include <bit>
 
 namespace ilemu {
 using namespace metal_runtime;
@@ -71,10 +73,13 @@ Task Arm64MetalBridge::Impl::commit(Frame& f, Word id, Submission& s)
             if (auto t = lookup(p.texture, Texture); t->surface)
                 s.list.present(t->handle);
         std::map<std::shared_ptr<Surface>, Word> images;
+        std::set<Word> buffers;
         for (auto ref : s.resources) {
             auto o = objects.at(ref);
             if (o->kind == Buffer)
-                o->sync(memory, true);
+                buffers.insert(ref);
+            if (o->texture.linear)
+                buffers.insert(o->owner);
             if (o->surface && !images.contains(o->surface)) {
                 auto surface = o->surface;
                 surface->upload();
@@ -83,18 +88,32 @@ Task Arm64MetalBridge::Impl::commit(Frame& f, Word id, Submission& s)
                     surface, surface->image->surface->gpu_generation());
             }
         }
+        for (auto ref : buffers)
+            objects.at(ref)->sync(memory, true);
         auto result = host->submit(s.list);
         check(host->wait_completed(result), "Metal submission failed");
-        for (auto ref : s.resources) {
-            auto o = objects.at(ref);
-            if (o->kind == Buffer)
-                o->sync(memory, false);
-        }
+        for (auto ref : buffers)
+            objects.at(ref)->sync(memory, false);
         for (auto& [surface, previous] : images) {
             if (previous != surface->image->surface->gpu_generation())
                 surface->publish(*display);
             else
                 surface->image->current = surface->generation.has_value();
+        }
+        // Report an actual completed draw, not just a device capability probe.
+        if (output && !reported_render) {
+            size_t draws = 0;
+            for (const auto& command : s.list)
+                if (const auto* pass = std::get_if<MetalRenderPass>(&command))
+                    for (const auto& draw : pass->draws)
+                        if (draw.count && draw.instances)
+                            ++draws;
+            if (draws) {
+                reported_render = true;
+                output->marker("[metal] ARM64 render completed pid=" +
+                               std::to_string(pid) +
+                               " draws=" + std::to_string(draws));
+            }
         }
     } catch (const std::exception&) {
         s.invalid = true;
@@ -233,6 +252,9 @@ Task Arm64MetalBridge::Impl::encode(Frame& f, Name name, Obj o)
     const auto& state = f.original;
     const auto& x = state.x;
     auto arg = [&](size_t i) { return argument(memory, state, i); };
+    auto scalar = [&](size_t i) {
+        return std::bit_cast<float>(uint32_t(state.v[i][0]));
+    };
     check(!e.ended && s.status < 2 && s.active == x[0]);
     if (name == "endEncoding") {
         if (o->kind == Render)
@@ -248,7 +270,15 @@ Task Arm64MetalBridge::Impl::encode(Frame& f, Name name, Obj o)
         draw.depth_stencil = co_await pin(f, s, x[2], Depth);
     else if (name == "setStencilReferenceValue:")
         draw.stencil_reference = uint32_t(x[2]);
-    else if (name == "setViewport:") {
+    else if (name == "setBlendColorRed:green:blue:alpha:") {
+        for (size_t i = 0; i < draw.blend_color.size(); ++i)
+            draw.blend_color[i] = scalar(i);
+    } else if (name == "setDepthBias:slopeScale:clamp:") {
+        draw.depth_bias = { scalar(0), scalar(1), scalar(2) };
+    } else if (name == "setTriangleFillMode:") {
+        check(x[2] <= 1);
+        draw.fill = MetalTriangleFill(x[2]);
+    } else if (name == "setViewport:") {
         auto v = indirect<MTLViewport>(memory, state);
         draw.viewport = MetalViewport { float(v.originX), float(v.originY),
             float(v.width), float(v.height), float(v.znear), float(v.zfar) };
@@ -262,6 +292,9 @@ Task Arm64MetalBridge::Impl::encode(Frame& f, Name name, Obj o)
     } else if (name == "setFrontFacingWinding:") {
         check(x[2] <= 1);
         draw.winding = MetalWinding(x[2]);
+    } else if (name == "setFragmentTexture:atTextureIndex:samplerState:atSamplerIndex:") {
+        draw.fragment.textures.at(x[3]) = co_await pin(f, s, x[2], Texture);
+        draw.fragment.samplers.at(x[5]) = co_await pin(f, s, x[4], Sampler);
     } else if (name.starts_with("draw")) {
         check(x[2] <= 4);
         auto d = draw;

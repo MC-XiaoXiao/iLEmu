@@ -6,7 +6,7 @@
 #include "bsd/filesystem/fsevents.hpp"
 
 #include "bsd/hfs_disk_device.hpp"
-#include "bsd/filesystem/guest_file_security.hpp"
+#include "bsd/filesystem/vnode_acl.hpp"
 #include "bsd/posix_shared_memory.hpp"
 #include "bsd/security/sandbox.hpp"
 #include "bsd/support.hpp"
@@ -41,6 +41,7 @@
 namespace ilemu {
 namespace {
 
+    using bsd::file_security::VnodeAcl;
     namespace error = darwin::error;
     namespace flags = darwin::open_flag;
     namespace pf = darwin::packet_filter;
@@ -364,19 +365,40 @@ bool Arm64DarwinKernel::writable_guest_path(
 }
 
 bool Arm64DarwinKernel::guest_vnode_allows(
-    const hfs::Metadata& metadata, std::uint32_t mode) const
+    const hfs::Metadata& metadata, std::uint32_t mode, std::uint32_t acl_right) const
 {
     const auto credentials = current_posix_identity();
     if (credentials.effective_uid == 0)
         return (mode & X_OK) == 0 || (metadata.mode & 0111U) != 0;
-    if (credentials.effective_uid == metadata.owner)
-        return ((metadata.mode >> 6U) & mode) == mode;
-    if (credentials.effective_gid == metadata.group)
-        return ((metadata.mode >> 3U) & mode) == mode;
-    for (std::uint32_t index = 0; index < credentials.groups.count(); ++index)
-        if (credentials.groups.at(index, credentials.effective_gid) == metadata.group)
-            return ((metadata.mode >> 3U) & mode) == mode;
-    return (metadata.mode & mode) == mode;
+    const auto in_group = [&](std::uint32_t group) {
+        if (credentials.effective_gid == group)
+            return true;
+        for (std::uint32_t index = 0; index < credentials.groups.count();
+            ++index)
+            if (credentials.groups.at(index, credentials.effective_gid) ==
+                group)
+                return true;
+        return false;
+    };
+    const auto shift = credentials.effective_uid == metadata.owner ? 6U
+                       : in_group(metadata.group)                  ? 3U
+                                                                   : 0U;
+    const auto missing = mode & ~(metadata.mode >> shift);
+    if (!missing)
+        return true;
+    const auto security = named_attribute_locked(
+        metadata, bsd::file_security::attribute_name, true);
+    if (!security)
+        return false;
+    std::uint32_t requested = 0;
+    if (missing & R_OK)
+        requested |= acl_right ? acl_right : VnodeAcl::read_data;
+    if (missing & W_OK)
+        requested |= acl_right ? acl_right : VnodeAcl::write_data;
+    if (missing & X_OK)
+        requested |= VnodeAcl::execute;
+    return requested && VnodeAcl::grants(*security, credentials.effective_uid,
+                            in_group, requested);
 }
 
 std::optional<hfs::Metadata> Arm64DarwinKernel::guest_vnode_metadata_locked(
@@ -531,18 +553,22 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
     std::uint32_t number, const Arguments& args)
 {
     using namespace darwin::extended_attribute;
-    const bool writing = number == darwin::syscall::set_extended_attribute ||
+    const bool setting = number == darwin::syscall::set_extended_attribute ||
                          number == darwin::syscall::set_extended_attribute_fd;
-    const bool descriptor_form = number == darwin::syscall::set_extended_attribute_fd ||
-                                 number == darwin::syscall::list_extended_attributes_fd;
+    const bool removing =
+        number == darwin::syscall::remove_extended_attribute ||
+        number == darwin::syscall::remove_extended_attribute_fd;
+    const bool writing = setting || removing;
+    // Each path-based xattr operation is followed by its fd variant.
+    const bool descriptor_form = (number & 1U) != 0;
     const bool listing = number == darwin::syscall::list_extended_attributes ||
                          number == darwin::syscall::list_extended_attributes_fd;
-    const auto options = static_cast<std::uint32_t>(args[listing ? 3U : 5U]);
+    const auto options = static_cast<std::uint32_t>(args[listing ? 3U : removing ? 2U : 5U]);
     const auto forbidden = descriptor_form ? no_follow | no_security | no_default
-                         : writing         ? ~(no_follow | create | replace)
+                         : setting         ? ~(no_follow | create | replace)
                                            : ~no_follow;
     if ((options & forbidden) != 0 ||
-        (writing && (options & (create | replace)) == (create | replace)))
+        (setting && (options & (create | replace)) == (create | replace)))
         return ReturnValue::failure(error::invalid_argument);
     const bool follow = (options & no_follow) == 0;
     std::optional<std::string> path;
@@ -570,7 +596,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
                                  *name != bsd::file_security::attribute_name))
             return ReturnValue::failure(error::operation_not_permitted);
     }
-    if (writing && descriptor_form && args[3] != 0 && args[2] == 0)
+    if (setting && descriptor_form && args[3] != 0 && args[2] == 0)
         return ReturnValue::failure(error::invalid_argument);
     const OpenFile* opened = nullptr;
     if (descriptor_form) {
@@ -618,7 +644,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
         return ReturnValue::failure(denied);
     if (writing && (!writable_guest_path(host) || !writable_guest_path(live)))
         return ReturnValue::failure(readonly_filesystem);
-    if (!guest_vnode_allows(*metadata, writing ? W_OK : R_OK))
+    if (!guest_vnode_allows(*metadata, writing ? W_OK : R_OK,
+            writing ? VnodeAcl::write_xattr : VnodeAcl::read_xattr))
         return ReturnValue::failure(error::permission_denied);
 
     if (listing) {
@@ -659,11 +686,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
     if (resource && opened && (linked.empty() || metadata->link_count != 1U))
         return ReturnValue::failure(error::not_supported);
     const auto existing = named_attribute_locked(*metadata, *name, follow);
-    const auto position = static_cast<std::uint32_t>(args[4]);
-    const auto value = args[2];
-    const auto size = args[3];
+    const auto position = removing ? 0U : static_cast<std::uint32_t>(args[4]);
+    const auto value = removing ? 0U : args[2];
+    const auto size = removing ? 0U : args[3];
     const bool size_query =
-        value == 0 || size == UINT64_MAX || size == UINT32_MAX;
+        value == 0 || size == 0 || size == UINT64_MAX || size == UINT32_MAX;
     if (position != 0 && !resource && (writing || !size_query))
         return ReturnValue::failure(error::invalid_argument);
     if (!writing) {
@@ -686,13 +713,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
         return ReturnValue::failure(error::operation_not_permitted);
     if (metadata->object_type == 5U)
         return ReturnValue::failure(error::not_supported);
-    if ((options & create) != 0 && existing)
+    if (setting && (options & create) != 0 && existing)
         return ReturnValue::failure(error::file_exists);
-    if ((options & replace) != 0 && !existing)
+    if ((removing || (options & replace) != 0) && !existing)
         return ReturnValue::failure(error::no_attribute);
     if ((size != 0 && value == 0) || size > maximum_io_size)
         return ReturnValue::failure(error::invalid_argument);
-    if (*name == finder_info_name && size != 32U)
+    if (setting && *name == finder_info_name && size != 32U)
         return ReturnValue::failure(error::result_too_large);
     if (resource && metadata->object_type != 1U)
         return ReturnValue::failure(error::operation_not_permitted);
@@ -700,7 +727,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
     std::vector<std::byte> incoming(static_cast<std::size_t>(size));
     if (!incoming.empty() && !memory_.copy_out(value, incoming))
         return ReturnValue::failure(error::bad_address);
-    if (resource) {
+    if (removing) {
+        // Remove any legacy inline resource fork before unlinking the
+        // sidecar, so it cannot reappear when the file is reopened.
+        if (!hfs::MetadataProvider::persist_named_attribute(
+                *metadata, *name, std::nullopt))
+            return ReturnValue::failure(file_error());
+        if (resource &&
+            ::unlink(hfs::MetadataProvider::resource_sidecar(live).c_str()) !=
+                0 &&
+            errno != ENOENT)
+            return ReturnValue::failure(file_error());
+    } else if (resource) {
         if (position > maximum_io_size || size > maximum_io_size - position)
             return ReturnValue::failure(error::argument_list_too_long);
         auto bytes = existing.value_or(std::vector<std::byte> { });
@@ -741,7 +779,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
     if (!linked.empty()) {
         static_cast<void>(shared_state_->guest_file_generation_registry->publish_descriptor(
             linked, descriptor, GuestFileMutationKind::Metadata));
-        publish_fsevent_locked(bsd::FseventType::SetAttribute, *metadata);
+        publish_fsevent_locked(removing ? bsd::FseventType::RemoveAttribute
+                                        : bsd::FseventType::SetAttribute,
+            *metadata);
     }
     shared_state_->note_io_event_transition();
     return { };
@@ -948,8 +988,21 @@ bool Arm64DarwinKernel::create_file_metadata(const std::filesystem::path& host,
     update.change_time = timestamp;
     update.data_protection_class = protection;
     const auto persisted = hfs::MetadataProvider::persist_override(*metadata, update);
-    if (!persisted && protection)
+    if (!persisted && protection) {
         shared_state_->hfs_metadata_overrides.erase(metadata->host_identity);
+        return false;
+    }
+    constexpr auto name = bsd::file_security::attribute_name;
+    if (const auto parent =
+            guest_vnode_metadata_locked(host.parent_path(), true)) {
+        if (const auto security = named_attribute_locked(*parent, name, true)) {
+            auto acl = VnodeAcl::inherit(*security, type == S_IFDIR);
+            if (acl && !hfs::MetadataProvider::persist_named_attribute(
+                           *metadata, name, acl))
+                shared_state_->hfs_named_attribute_overrides[metadata
+                        ->host_identity][name] = std::move(acl);
+        }
+    }
     return persisted;
 }
 
@@ -1138,8 +1191,20 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     } else {
         filesystem_vnode = true;
         const bool writable = writable_guest_path(host);
-        if (writes && !writable)
+        if (writes && !writable) {
+            // A non-creating open must first find the vnode. In particular,
+            // absent device nodes report ENOENT even on a read-only root.
+            if (!creates) {
+                const auto anchor = anchor_path(rootfs_, host);
+                if (!anchor)
+                    return ReturnValue::failure(file_error());
+                struct stat status { };
+                if (::fstatat(anchor->parent.get(), anchor->name.c_str(),
+                        &status, AT_SYMLINK_NOFOLLOW) != 0)
+                    return ReturnValue::failure(file_error());
+            }
             return ReturnValue::failure(readonly_filesystem);
+        }
         std::optional<std::uint32_t> creation_class;
         const bool determine_protection = protection && !raw_encrypted;
         if (determine_protection || assumed_thread_ids_.contains(current_thread_slot_)) {
@@ -1523,8 +1588,14 @@ void Arm64DarwinKernel::collect_ready_file_locks(
     }
 }
 
-Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fchdir(int fd)
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fchdir(
+    int fd, bool per_thread)
 {
+    // __pthread_fchdir(-1) restores the process directory for this thread.
+    if (per_thread && fd == -1)
+        return thread_working_directories_.erase(current_thread_slot_)
+                   ? ReturnValue { }
+                   : ReturnValue::failure(error::bad_file_descriptor);
     const auto credentials = current_posix_identity();
     const auto file = files_.find(fd);
     if (file == files_.end()) {
@@ -1586,7 +1657,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fchdir(int fd)
             return ReturnValue::failure(error::permission_denied);
     }
 
-    working_directory_ = ("/" / relative).lexically_normal();
+    set_working_directory(("/" / relative).lexically_normal(), per_thread);
     return { };
 }
 
@@ -1941,8 +2012,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_extended_file_attribute
         const auto requested_uid = static_cast<std::uint32_t>(args[1]);
         const auto requested_gid = static_cast<std::uint32_t>(args[2]);
         const auto requested_mode = static_cast<std::uint32_t>(args[3]);
-        const bool has_uid = requested_uid != UINT32_MAX;
-        const bool has_gid = requested_gid != UINT32_MAX;
+        constexpr auto kauth_id_none =
+            0xffff'ff9bU; // KAUTH_UID_NONE / KAUTH_GID_NONE
+        const bool has_uid =
+            requested_uid != UINT32_MAX && requested_uid != kauth_id_none;
+        const bool has_gid =
+            requested_gid != UINT32_MAX && requested_gid != kauth_id_none;
         const bool set_uid = has_uid && requested_uid != metadata->owner;
         const bool set_gid = has_gid && requested_gid != metadata->group;
         const bool set_mode = requested_mode != UINT32_MAX;
@@ -1962,8 +2037,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_extended_file_attribute
         }
         constexpr auto security_name = bsd::file_security::attribute_name;
         bool set_acl = false;
-        // POSIX mode checks cannot authorize against active Darwin ACEs.
-        // Leave enforcement of that format to a backend that evaluates them.
         std::optional<std::vector<std::byte>> current;
         if (change_acl || (path_form && uid != 0 && (set_mode || has_uid || has_gid)))
             current = named_attribute_locked(*metadata, security_name, true);
@@ -1992,10 +2065,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_extended_file_attribute
             if (set_gid || clears_set_id)
                 mode &= ~06000U;
         }
+        const auto supported = [](const auto& security) {
+            return !security ||
+                   VnodeAcl::visit_grants(*security, [](const auto&) { });
+        };
         if (path_form &&
-            ((set_acl && acl && bsd::file_security::GuestFileSecurity::contains_aces(*acl)) ||
-                (uid != 0 && current &&
-                    bsd::file_security::GuestFileSecurity::contains_aces(*current))))
+            ((set_acl && !supported(acl)) || (uid != 0 && !supported(current))))
             return ReturnValue::failure(error::not_supported);
 
         // Publish mode/owner/group and the ACL as one VFS operation.
@@ -2069,47 +2144,58 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sync_file(
     return result ? ReturnValue::failure(result) : ReturnValue { };
 }
 
+std::uint32_t Arm64DarwinKernel::resolve_at_path(
+    int directory, std::string& path) const
+{
+    constexpr int at_fdcwd = -2;
+    if (path.empty())
+        return error::no_entry;
+    if (path.front() == '/' || directory == at_fdcwd)
+        return 0;
+    const auto entry = files_.find(directory);
+    if (entry == files_.end())
+        return error::bad_file_descriptor;
+    const auto fd = entry->second.descriptor();
+    struct stat status { };
+    if (::fstat(fd, &status) < 0)
+        return file_error();
+    if (!S_ISDIR(status.st_mode))
+        return error::not_directory;
+    const auto base = linked_descriptor_path(fd).lexically_relative(rootfs_);
+    if (base.empty() || *base.begin() == "..")
+        return error::no_entry;
+    path = ("/" / base / path).generic_string();
+    return path.size() >= pathname_size ? error::name_too_long : 0;
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     std::uint32_t number, const Arguments& original)
 {
     auto args = original;
     std::optional<std::string> relative;
     bool no_follow = false;
-    if (number == 463 || number == 464 || number == 467 || number == 468) {
+    if (number == 463 || number == 464 || number == 467 || number == 468 ||
+        number == 475) {
         relative = memory_.read_c_string(args[1], pathname_size);
         if (!relative)
             return ReturnValue::failure(error::bad_address);
-        if (relative->empty())
-            return ReturnValue::failure(error::no_entry);
-        constexpr int at_fdcwd = -2;
-        const auto directory = signed_word(args[0]);
-        if (relative->front() != '/' && directory != at_fdcwd) {
-            const auto entry = files_.find(directory);
-            if (entry == files_.end())
-                return ReturnValue::failure(error::bad_file_descriptor);
-            const auto fd = entry->second.descriptor();
-            struct stat status {};
-            if (::fstat(fd, &status) < 0)
-                return ReturnValue::failure(file_error());
-            if (!S_ISDIR(status.st_mode))
-                return ReturnValue::failure(error::not_directory);
-            const auto linked = linked_descriptor_path(fd);
-            const auto base = linked.lexically_relative(rootfs_);
-            if (base.empty() || *base.begin() == "..")
-                return ReturnValue::failure(error::no_entry);
-            *relative = ("/" / base / *relative).generic_string();
-            if (relative->size() >= pathname_size)
-                return ReturnValue::failure(error::name_too_long);
-        }
+        if (const auto status =
+                resolve_at_path(signed_word(args[0]), *relative))
+            return ReturnValue::failure(status);
         if (number == 463 || number == 464)
             return open_path(*relative, static_cast<std::uint32_t>(args[2]),
                 static_cast<std::uint32_t>(args[3]));
-        constexpr std::uint32_t at_symlink_nofollow = 0x20;
-        const auto options = static_cast<std::uint32_t>(args[number == 467 ? 3 : 4]);
-        if (options & ~at_symlink_nofollow)
-            return ReturnValue::failure(error::invalid_argument);
-        no_follow = (options & at_symlink_nofollow) != 0;
-        number = number == 467 ? 15 : 16;
+        if (number == 475) {
+            number = 136; // mkdir
+        } else {
+            constexpr std::uint32_t at_symlink_nofollow = 0x20;
+            const auto options =
+                static_cast<std::uint32_t>(args[number == 467 ? 3 : 4]);
+            if (options & ~at_symlink_nofollow)
+                return ReturnValue::failure(error::invalid_argument);
+            no_follow = (options & at_symlink_nofollow) != 0;
+            number = number == 467 ? 15 : 16;
+        }
         args[1] = original[2];
         args[2] = original[3];
     }
@@ -2165,7 +2251,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     const bool writable = writable_guest_path(host);
     const auto check_parent = [&](const std::filesystem::path& object, bool removing) {
         const auto parent = guest_vnode_metadata_locked(object.parent_path(), true);
-        if (!parent || !guest_vnode_allows(*parent, W_OK | X_OK))
+        const auto right = removing        ? VnodeAcl::delete_child
+                           : number == 136 ? VnodeAcl::add_subdirectory
+                                           : VnodeAcl::write_data;
+        if (!parent || !guest_vnode_allows(*parent, W_OK | X_OK, right))
             return error::permission_denied;
         if (credentials.effective_uid != 0 && (parent->mode & S_ISVTX) != 0 &&
             credentials.effective_uid != parent->owner && removing) {

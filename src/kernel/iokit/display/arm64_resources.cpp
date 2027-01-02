@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#include "../binary_serialization.hpp"
 #include "arm64_swap_packet.hpp"
 #include "foundation/surface_publication_gate.hpp"
 
@@ -37,6 +38,26 @@ namespace {
     constexpr std::uint32_t reference_header_size = 8;
     constexpr auto metadata_size =
         metadata.client_structure_size - reference_header_size;
+    // The compact lock result has the same fixed fields and space for 32
+    // plane records of 28 bytes each. The client advertises its wire size.
+    constexpr std::uint32_t plane_offset = 72;
+    constexpr std::uint32_t plane_stride = 28;
+    constexpr std::uint32_t compact_size = plane_offset + 32 * plane_stride;
+
+    Result metadata_reply(Result result, std::uint32_t capacity)
+    {
+        if (capacity < metadata_size &&
+            result.inband_output.size() == metadata_size)
+            result.inband_output.resize(compact_size);
+        return result;
+    }
+
+    std::vector<std::byte> empty_surface_values()
+    {
+        return kernel_iokit::binary::Encoder::encode(
+            std::map<std::string, kernel_iokit::binary::Property> { });
+    }
+
     constexpr std::uint32_t maximum_surface_dimension = 4096;
     constexpr std::uint32_t maximum_surface_bytes = 64U * 1024U * 1024U;
     constexpr std::uint32_t native_pitch_alignment = 64;
@@ -80,10 +101,30 @@ namespace {
 
     Result status(std::uint32_t error) { return { error, { }, { } }; }
 
+    // Describe the luma plane for bi-planar formats. Packed CoreVideo
+    // buffers can also be CPU-mapped independently of scanout support.
+    constexpr std::uint32_t element_bytes_for_format(std::uint32_t format)
+    {
+        if (surface_is_nv12(format))
+            return 1;
+        if (const auto bytes = surface_mask_bytes(format))
+            return bytes;
+        if (format == 16U)
+            return 2;
+        if (format == surface_fourcc('b', '3', '2', 'a'))
+            return 4;
+        if (format == surface_fourcc('b', '6', '4', 'a'))
+            return 8;
+        return surface_bytes_per_pixel(format);
+    }
+
     Result client_metadata(const SurfaceStore::Backing& surface,
         std::uint64_t address, std::uint64_t shared_address,
         std::uint32_t data_offset, std::uint32_t seed, bool wrapped_client_image)
     {
+        if (surface.planes.size() >
+            (compact_size - plane_offset) / plane_stride)
+            return status(abi::bad_argument);
         if (wrapped_client_image) {
             address += data_offset;
             data_offset = 0;
@@ -105,9 +146,23 @@ namespace {
         word(metadata.bytes_per_row_offset, surface.bytes_per_row);
         word(metadata.data_offset_offset, data_offset);
         word(metadata.pixel_format_offset, surface.pixel_format);
+        word(metadata.plane_count_offset,
+            static_cast<std::uint32_t>(surface.planes.size()));
+        auto offset = plane_offset;
+        for (const auto& plane : surface.planes) {
+            write_integer(result, offset, plane.width);
+            write_integer(result, offset + 4, plane.height);
+            write_integer(result, offset + 8, plane.size);
+            write_integer(result, offset + 12, data_offset + plane.offset);
+            write_integer(result, offset + 16, plane.bytes_per_row);
+            write_integer(result, offset + 24, plane.bytes_per_element, 2);
+            write_integer(result, offset + 26, plane.element_width, 1);
+            write_integer(result, offset + 27, plane.element_height, 1);
+            offset += plane_stride;
+        }
         word(0x48, seed);
         result[0x40 - reference_header_size] = static_cast<std::byte>(
-            surface_bytes_per_pixel(surface.pixel_format));
+            element_bytes_for_format(surface.pixel_format));
         result[0x42 - reference_header_size] = std::byte { 1 };
         result[0x43 - reference_header_size] = std::byte { 1 };
         return { abi::success, { }, std::move(result) };
@@ -125,8 +180,115 @@ namespace {
 #ifdef ILEMU_HAS_LIBPLIST
     using Plist = std::unique_ptr<void, decltype(&plist_free)>;
 
+    Plist property_list(const kernel_iokit::binary::Property& property)
+    {
+        using kernel_iokit::binary::Kind;
+        const auto& bytes = property.value;
+        const auto* data = reinterpret_cast<const char*>(bytes.data());
+        Plist result { nullptr, plist_free };
+        switch (property.kind) {
+        case Kind::Dictionary:
+            result.reset(plist_new_dict());
+            for (const auto& [key, value] : property.dictionary_value) {
+                auto child = property_list(value);
+                if (!child || key.find('\0') != key.npos ||
+                    plist_dict_set_item(result.get(), key.c_str(),
+                        child.get()) != PLIST_ERR_SUCCESS)
+                    return { nullptr, plist_free };
+                child.release();
+            }
+            break;
+        case Kind::Array:
+            result.reset(plist_new_array());
+            for (const auto& value : property.array_value) {
+                auto child = property_list(value);
+                if (!child || plist_array_append_item(result.get(),
+                                  child.get()) != PLIST_ERR_SUCCESS)
+                    return { nullptr, plist_free };
+                child.release();
+            }
+            break;
+        case Kind::Boolean:
+            result.reset(
+                plist_new_bool(!bytes.empty() && bytes[0] != std::byte { }));
+            break;
+        case Kind::Number: {
+            std::uint64_t value = 0;
+            for (std::size_t i = 0; i < std::min(bytes.size(), sizeof(value));
+                ++i)
+                value |= std::to_integer<std::uint64_t>(bytes[i]) << (8 * i);
+            result.reset(plist_new_uint(value));
+            break;
+        }
+        case Kind::String:
+            if (std::ranges::find(bytes, std::byte { }) == bytes.end())
+                result.reset(
+                    plist_new_string(std::string(data, bytes.size()).c_str()));
+            break;
+        case Kind::Data:
+            result.reset(plist_new_data(data, bytes.size()));
+            break;
+        }
+        return result;
+    }
+
+    std::uint64_t integer_property(
+        plist_t dictionary, const char* key, std::uint64_t default_value = 0)
+    {
+        const auto item = plist_dict_get_item(dictionary, key);
+        if (!item)
+            return default_value;
+        if (plist_get_node_type(item) != PLIST_UINT)
+            return std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t value = 0;
+        plist_get_uint_val(item, &value);
+        return value;
+    }
+
+    bool read_nv12_planes(plist_t array, SurfaceStore::Backing& backing)
+    {
+        if (!array || plist_get_node_type(array) != PLIST_ARRAY ||
+            plist_array_get_size(array) != 2)
+            return false;
+        for (unsigned index = 0; index < 2; ++index) {
+            const auto dict = plist_array_get_item(array, index);
+            if (plist_get_node_type(dict) != PLIST_DICT)
+                return false;
+            SurfacePlane plane;
+            const auto read = [&](const char* key, std::uint32_t& field,
+                                  std::uint64_t fallback = 0) {
+                const auto value = integer_property(dict, key, fallback);
+                if (value > maximum_surface_bytes)
+                    return false;
+                field = static_cast<std::uint32_t>(value);
+                return true;
+            };
+            if (!read("IOSurfacePlaneWidth", plane.width) ||
+                !read("IOSurfacePlaneHeight", plane.height) ||
+                !read("IOSurfacePlaneOffset", plane.offset) ||
+                !read("IOSurfacePlaneBytesPerRow", plane.bytes_per_row) ||
+                !read("IOSurfacePlaneBytesPerElement", plane.bytes_per_element,
+                    1U << index) ||
+                !read("IOSurfacePlaneElementWidth", plane.element_width, 1) ||
+                !read("IOSurfacePlaneElementHeight", plane.element_height, 1) ||
+                !read("IOSurfacePlaneSize", plane.size,
+                    std::uint64_t { plane.height } * plane.bytes_per_row) ||
+                plane.width > maximum_surface_dimension ||
+                plane.height > maximum_surface_dimension)
+                return false;
+            backing.planes.push_back(plane);
+        }
+        return true;
+    }
+
     Plist parse_iocf(std::span<const std::byte> input)
     {
+        if (input.size() >= 4 &&
+            read_word(input, 0) == kernel_iokit::binary::signature) {
+            const auto property = kernel_iokit::binary::Decoder(input).decode();
+            return property ? property_list(*property)
+                            : Plist { nullptr, plist_free };
+        }
         std::string_view xml { reinterpret_cast<const char*>(input.data()),
             input.size() };
         if (xml.ends_with('\0'))
@@ -253,45 +415,44 @@ namespace {
 #ifdef ILEMU_HAS_LIBPLIST
         const auto plist = parse_iocf(input);
         const auto parsed = plist.get();
-        if (!parsed || plist_get_node_type(parsed) != PLIST_DICT ||
-            plist_dict_get_item(parsed, "IOSurfacePlaneInfo"))
+        if (!parsed || plist_get_node_type(parsed) != PLIST_DICT)
             return std::nullopt;
 
         const auto number = [parsed](const char* key,
                                 std::uint64_t default_value = 0) {
-            const auto item = plist_dict_get_item(parsed, key);
-            if (!item)
-                return default_value;
-            if (plist_get_node_type(item) != PLIST_UINT)
-                return std::numeric_limits<std::uint64_t>::max();
-            std::uint64_t value = 0;
-            plist_get_uint_val(item, &value);
-            return value;
+            return integer_property(parsed, key, default_value);
         };
-        const auto width = number("IOSurfaceWidth");
-        const auto height = number("IOSurfaceHeight");
+        SurfaceSpecification spec { };
         const auto format = number("IOSurfacePixelFormat");
         const auto data_offset = number("IOSurfaceOffset");
-        if (width == 0 || width > maximum_surface_dimension || height == 0 ||
-            height > maximum_surface_dimension ||
-            format > std::numeric_limits<std::uint32_t>::max() ||
+        if (format > std::numeric_limits<std::uint32_t>::max() ||
             data_offset >= maximum_surface_bytes)
             return std::nullopt;
         const auto pixel_format = static_cast<std::uint32_t>(format);
-        const auto pixel_bytes = surface_bytes_per_pixel(pixel_format);
-        if (!surface_is_32bit(pixel_format) ||
-            number("IOSurfaceBytesPerElement", pixel_bytes) != pixel_bytes)
+        const auto planes = plist_dict_get_item(parsed, "IOSurfacePlaneInfo");
+        const bool planar = surface_is_nv12(pixel_format);
+        if (planar ? !read_nv12_planes(planes, spec.backing)
+                   : planes || !element_bytes_for_format(pixel_format))
+            return std::nullopt;
+        const auto& luma =
+            planar ? spec.backing.planes.front() : SurfacePlane { };
+        const auto width = number("IOSurfaceWidth", luma.width);
+        const auto height = number("IOSurfaceHeight", luma.height);
+        const auto pixel_bytes = element_bytes_for_format(pixel_format);
+        if (width == 0 || width > maximum_surface_dimension || height == 0 ||
+            height > maximum_surface_dimension ||
+            (!planar &&
+                number("IOSurfaceBytesPerElement", pixel_bytes) != pixel_bytes))
             return std::nullopt;
 
         const auto row_bytes = width * pixel_bytes;
-        const auto pitch = number("IOSurfaceBytesPerRow",
+        const auto pitch = number("IOSurfaceBytesPerRow", planar ? luma.bytes_per_row :
             (row_bytes + native_pitch_alignment - 1U) &
                 ~std::uint64_t { native_pitch_alignment - 1U });
-        if (pitch < row_bytes || pitch > maximum_surface_dimension * 4U)
+        if (pitch < row_bytes || pitch > maximum_surface_dimension * std::max(4U, pixel_bytes))
             return std::nullopt;
         // kIOSurfaceClientAddress serializes as IOSurfaceAddress. A client
         // bitmap need not include padding after its final row.
-        SurfaceSpecification spec { };
         for (const auto* key : { "IOSurfaceAddress", "IOSurfaceClientAddress" }) {
             if (!plist_dict_get_item(parsed, key))
                 continue;
@@ -302,7 +463,11 @@ namespace {
             spec.client_address = address + data_offset;
         }
         const auto padded_size = data_offset + height * pitch;
-        const auto minimum_bytes = spec.client_address ? padded_size - pitch + row_bytes : padded_size;
+        auto minimum_bytes =
+            spec.client_address ? padded_size - pitch + row_bytes : padded_size;
+        for (const auto& plane : spec.backing.planes)
+            minimum_bytes = std::max(
+                minimum_bytes, data_offset + plane.offset + plane.size);
         const auto size = number("IOSurfaceAllocSize", minimum_bytes);
         if (size < minimum_bytes || size > maximum_surface_bytes)
             return std::nullopt;
@@ -313,6 +478,8 @@ namespace {
         spec.backing.height = static_cast<std::uint32_t>(height);
         spec.backing.bytes_per_row = static_cast<std::uint32_t>(pitch);
         spec.backing.pixel_format = pixel_format;
+        if (planar && !spec.backing.valid_nv12())
+            return std::nullopt;
         spec.data_offset = static_cast<std::uint32_t>(data_offset);
         if (const auto global =
                 plist_dict_get_item(parsed, "IOSurfaceIsGlobal")) {
@@ -366,21 +533,28 @@ namespace {
 // 64-bit IOSurfaceClient reads these shared fields directly, even without attachments.
 // Only the guest mapping is read-only. All aliases share the same backing.
 struct Arm64DisplayResources::DeferredSurface::SharedInfo {
-    std::uint32_t accelerator[2] { };
+    std::uint32_t accelerator { };
+    std::atomic<std::uint32_t> compact_seed { };
     std::atomic<std::uint32_t> seed { };
     std::atomic<std::uint32_t> use_count { };
-    std::uint32_t reserved { };
-    std::atomic<std::uint32_t> values_size { };
+    std::atomic<std::uint32_t> values_seed { };
+    std::atomic<std::uint32_t> values_size_or_matrix { };
+    std::atomic<std::uint32_t> compact_values_size { };
 };
 
-Arm64DisplayResources::DeferredSurface::DeferredSurface()
+Arm64DisplayResources::DeferredSurface::DeferredSurface(bool compact)
     : shared_ro(std::make_shared<GuestPageBacking>())
     , info(*new (shared_ro->bytes.data()) SharedInfo { })
-    , seed(info.seed)
+    , values_size(
+          compact ? info.compact_values_size : info.values_size_or_matrix)
+    , seed(compact ? info.compact_seed : info.seed)
 {
     static_assert(offsetof(SharedInfo, seed) == 0x08);
     static_assert(offsetof(SharedInfo, use_count) == 0x0c);
-    static_assert(offsetof(SharedInfo, values_size) == 0x14);
+    static_assert(offsetof(SharedInfo, compact_seed) == 0x04);
+    static_assert(offsetof(SharedInfo, values_seed) == 0x10);
+    static_assert(offsetof(SharedInfo, values_size_or_matrix) == 0x14);
+    static_assert(offsetof(SharedInfo, compact_values_size) == 0x18);
 }
 
 Arm64DisplayResources::SurfaceUse::~SurfaceUse()
@@ -421,6 +595,17 @@ Result Arm64DisplayResources::install_mapping(AddressSpace64& memory,
             return status(abi::no_memory);
         }
         mapping.shared_address = *shared;
+        // A zero attachment generation makes a fresh client reuse its
+        // uninitialized local cache. Compact clients fetch an empty dictionary
+        // even when the creator did not supply any attachments.
+        if (surface_abi_ == SurfaceAbi::Compact &&
+            !mapping.state->info.values_seed.load()) {
+            if (mapping.state->values.empty())
+                mapping.state->values = empty_surface_values();
+            mapping.state->values_size =
+                static_cast<std::uint32_t>(mapping.state->values.size());
+            mapping.state->info.values_seed = 1;
+        }
         auto reply = mapping.metadata(surface, data_offset);
         registered =
             surface_states_.insert_or_assign(surface.id, mapping.state).second;
@@ -480,7 +665,8 @@ bool Arm64DisplayResources::allocate_default_surface()
     backing.allocation_size = backing.bytes_per_row * height;
     const auto mapping_size =
         (backing.allocation_size + page_mask) & ~page_mask;
-    auto state = std::make_shared<SurfaceState>(true);
+    auto state = std::make_shared<SurfaceState>(
+        surface_abi_ == SurfaceAbi::Compact, true);
     auto pages = allocate_surface_pages(mapping_size, state->allocation);
 
     auto lease = surfaces_.publish_shared_pages(backing, 0, std::move(pages),
@@ -677,18 +863,31 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::import_surface(
     AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
     std::uint32_t id, std::uint32_t output_capacity)
 {
-    if (output_capacity < metadata_size)
+    if (output_capacity <
+        (surface_abi_ == SurfaceAbi::Compact ? compact_size : metadata_size))
         return status(abi::bad_argument);
-    return lookup_surface(memory, { pid, connection }, id, true);
+    return metadata_reply(
+        lookup_surface(memory, { pid, connection }, id, true), output_capacity);
 }
 
 kernel_iokit::display::MethodResult Arm64DisplayResources::create_surface(
-    AddressSpace64& memory, Client client, std::span<const std::byte> input)
+    AddressSpace64& memory, Client client, std::span<const std::byte> input,
+    std::uint32_t output_capacity)
 {
     std::uint32_t error;
     auto spec = surface_specification(input, error);
     if (!spec)
         return status(error);
+    // A client can create a surface without first requesting the limits.
+    // Never reinterpret existing shared pages after a buffer-size change.
+    if (surface_abi_ == SurfaceAbi::Unknown) {
+        if (output_capacity == compact_size)
+            surface_abi_ = SurfaceAbi::Compact;
+        else if (output_capacity >= metadata_size)
+            surface_abi_ = SurfaceAbi::Extended;
+        else
+            return status(abi::bad_argument);
+    }
     auto& surface = spec->backing;
     if (spec->client_address) {
         if (spec->globally_visible || spec->tiled)
@@ -699,10 +898,11 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::create_surface(
     constexpr auto page_mask = AddressSpace64::user_page_size - 1U;
     const auto mapped_size = static_cast<std::uint32_t>(
         (surface.allocation_size + spec->data_offset + page_mask) & ~page_mask);
-    auto state = std::make_shared<SurfaceState>(spec->globally_visible,
-        SurfaceStorage::Allocated, spec->tiled);
+    auto state =
+        std::make_shared<SurfaceState>(surface_abi_ == SurfaceAbi::Compact,
+            spec->globally_visible, SurfaceStorage::Allocated, spec->tiled);
     state->values = std::move(spec->values);
-    state->info.values_size = static_cast<std::uint32_t>(state->values.size());
+    state->values_size = static_cast<std::uint32_t>(state->values.size());
     auto pages = allocate_surface_pages(mapped_size, state->allocation);
     const auto address = memory.map_page_backings(0, pages, io_read_write,
         AddressSpace64::user_page_size, {}, std::nullopt, false);
@@ -734,9 +934,10 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::wrap_client_image(
     const auto element_bytes = read_word(input, 20);
     backing.bytes_per_row = read_word(input, 24);
     backing.allocation_size = read_word(input, 28);
-    if (!surface_is_32bit(backing.pixel_format))
+    if (!surface_is_32bit(backing.pixel_format) &&
+        !surface_mask_bytes(backing.pixel_format))
         return status(abi::unsupported);
-    if (element_bytes != surface_bytes_per_pixel(backing.pixel_format) ||
+    if (element_bytes != element_bytes_for_format(backing.pixel_format) ||
         backing.width == 0 || backing.width > maximum_surface_dimension ||
         backing.height == 0 || backing.height > maximum_surface_dimension ||
         backing.allocation_size == 0 || backing.allocation_size > maximum_surface_bytes)
@@ -761,18 +962,43 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::wrap_client_pages(
     const auto start = base & ~page_mask;
     const auto limit = (base + backing.allocation_size + page_mask) & ~page_mask;
     const auto mapping_size = static_cast<std::uint32_t>(limit - start);
+    bool immutable = false;
     for (auto cursor = start; cursor < limit;) {
         const auto region = memory.region_at_or_after(cursor);
-        if (!region || region->address > cursor || region->permissions != io_read_write)
+        if (!region || region->address > cursor ||
+            (region->permissions != io_read_write &&
+                region->permissions != MemoryPermission::Read))
             return status(abi::not_permitted);
+        immutable |= region->permissions == MemoryPermission::Read;
         cursor = region->end;
     }
     const auto data_offset = static_cast<std::uint32_t>(base - start);
     std::optional<std::uint64_t> alias;
     try {
-        auto pages = memory.share_pages(start, mapping_size);
-        if (!pages)
-            return status(abi::no_memory);
+        std::optional<std::vector<std::shared_ptr<GuestPageBacking>>> pages;
+        if (immutable) {
+            // CoreGraphics also wraps immutable images. Snapshot just the
+            // requested bytes, never export a writable alias of a read-only
+            // mapping or any adjacent bytes in the first and last pages.
+            pages.emplace();
+            for (auto cursor = start; cursor < limit;
+                cursor += AddressSpace64::page_size) {
+                auto page = std::make_shared<GuestPageBacking>();
+                const auto begin = std::max(base, cursor);
+                const auto end = std::min(base + backing.allocation_size,
+                    cursor + AddressSpace64::page_size);
+                auto bytes =
+                    std::span { page->bytes.data(), page->bytes.size() }
+                        .subspan(begin - cursor, end - begin);
+                if (!memory.copy_out(begin, bytes))
+                    return status(abi::not_permitted);
+                pages->push_back(std::move(page));
+            }
+        } else {
+            pages = memory.share_pages(start, mapping_size);
+            if (!pages)
+                return status(abi::no_memory);
+        }
         alias = memory.map_page_backings(0, *pages, io_read_write,
             AddressSpace64::user_page_size,
             { .maximum_permissions = io_read_write,
@@ -787,10 +1013,11 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::wrap_client_pages(
         auto lease = surfaces_.publish_shared_pages(backing, data_offset, std::move(*pages));
         if (lease) {
             const bool whole_pages = data_offset == 0 && backing.allocation_size == mapping_size;
-            auto state = std::make_shared<SurfaceState>(false,
+            auto state = std::make_shared<SurfaceState>(surface_abi_ == SurfaceAbi::Compact, false,
                 whole_pages ? SurfaceStorage::WrappedPages : SurfaceStorage::WrappedPartialPages);
             state->values = std::move(values);
-            state->info.values_size = static_cast<std::uint32_t>(state->values.size());
+            state->values_size =
+                static_cast<std::uint32_t>(state->values.size());
             return install_mapping(memory, client, backing, data_offset, { *alias, mapping_size, 1,
                 std::move(lease), std::move(state) });
         }
@@ -928,22 +1155,82 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
     std::uint32_t output_capacity)
 {
     const Client client { pid, connection };
+    // IOSurface initializes its root connection by querying five limits.
+    // The selector for that request and the lock result size distinguish
+    // the compact method table without consulting a firmware version.
+    if (surface_abi_ == SurfaceAbi::Unknown && scalars.empty() &&
+        input.empty() && !scalar_output_capacity && output_capacity == 20) {
+        if (selector == 13)
+            surface_abi_ = SurfaceAbi::Compact;
+        else if (selector == 16)
+            surface_abi_ = SurfaceAbi::Extended;
+    }
+    const bool compact = surface_abi_ == SurfaceAbi::Compact;
+    const auto required_size = compact ? compact_size : metadata_size;
+    if (compact) {
+        switch (selector) {
+        case 0:
+        case 1:
+        case 2:
+        case 3:
+            break;
+        case 4:
+        case 6: // Lookup and WrapClientImage
+        case 9:
+        case 10:
+        case 11: // Set, copy and remove attachments
+            selector += 2;
+            break;
+        case 5: { // SetYCbCrMatrix, read back directly from the shared page
+            if (scalars.size() != 2 || scalars[0] > UINT32_MAX ||
+                scalars[1] > UINT32_MAX || !input.empty() ||
+                scalar_output_capacity || output_capacity)
+                return status(abi::bad_argument);
+            const auto owner = clients_.find(client);
+            if (owner == clients_.end())
+                return status(abi::not_found);
+            const auto it =
+                owner->second.find(static_cast<std::uint32_t>(scalars[0]));
+            if (it == owner->second.end())
+                return status(abi::not_found);
+            it->second.state->info.values_size_or_matrix =
+                static_cast<std::uint32_t>(scalars[1]);
+            return status(abi::success);
+        }
+        case 13:
+        case 14:
+        case 15: // Limits and use counts
+        case 21:
+        case 22: // Tiling
+            selector += 3;
+            break;
+        default:
+            return status(abi::unsupported);
+        }
+    }
     switch (selector) {
     case 0: // IOSurfaceClientCreate
-        if (scalars.empty() && output_capacity >= metadata_size)
-            return create_surface(memory, client, input);
+        if (scalars.empty() && !scalar_output_capacity &&
+            (output_capacity >= required_size ||
+                (surface_abi_ == SurfaceAbi::Unknown &&
+                    output_capacity == compact_size)))
+            return metadata_reply(
+                create_surface(memory, client, input, output_capacity),
+                output_capacity);
         break;
     case 6: // IOSurfaceClientLookup
         if (input.empty() && scalars.size() == 1 &&
             scalars.front() <= std::numeric_limits<std::uint32_t>::max() &&
-            output_capacity >= metadata_size)
-            return lookup_surface(
-                memory, client, static_cast<std::uint32_t>(scalars.front()));
+            output_capacity >= required_size)
+            return metadata_reply(
+                lookup_surface(memory, client,
+                    static_cast<std::uint32_t>(scalars.front())),
+                output_capacity);
         break;
     case 8: // IOSurfaceClientWrapClientImage
         if (scalars.empty() && input.size() == 32 && scalar_output_capacity == 0 &&
-            output_capacity >= metadata_size)
-            return wrap_client_image(memory, client, input);
+            output_capacity >= required_size)
+            return metadata_reply(wrap_client_image(memory, client, input), output_capacity);
         break;
     case 1: { // IOSurfaceClientRelease
         if (!input.empty() || scalars.size() != 1 ||
@@ -968,7 +1255,7 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
     case 2: // IOSurfaceClientLock
     case 3: { // IOSurfaceClientUnlock
         if (!scalars.empty() || input.size() != 12 ||
-            output_capacity < (selector == 2 ? metadata_size : 4U))
+            output_capacity < (selector == 2 ? required_size : 4U))
             break;
         const auto id = read_word(input, 0);
         const auto owner = clients_.find(client);
@@ -993,7 +1280,10 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
         }
         if ((read_word(input, 4) & native_read_only) == 0)
             mapping->second.state->published_seed = DeferredSurface::unpublished;
-        return mapping->second.metadata(surface->mapping.metadata, surface->data_offset);
+        return metadata_reply(
+            mapping->second.metadata(
+                surface->mapping.metadata, surface->data_offset),
+            output_capacity);
     }
     case 10: { // IOSurfaceClientGetYCbCrMatrix
         if (!input.empty() || scalars.size() != 1 ||
@@ -1014,8 +1304,11 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
     case 11: // IOSurfaceClientSetValue
     case 12: // IOSurfaceClientCopyValue / CopyAllValues
     case 13: { // IOSurfaceClientRemoveValue / RemoveAllValues
+        const auto header = compact ? 8U : 4U;
+        const auto seed_size = compact ? 4U : 0U;
         if (!scalars.empty() || scalar_output_capacity != 0 ||
-            input.size() < 5 || (selector != 12 && output_capacity != 0))
+            input.size() <= header ||
+            (selector != 12 && output_capacity != seed_size))
             break;
         const auto owner = clients_.find(client);
         if (owner == clients_.end())
@@ -1025,11 +1318,27 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
             return status(abi::not_found);
 #ifdef ILEMU_HAS_LIBPLIST
         auto& state = *mapping->second.state;
+        const auto prefix = compact && selector == 12 ? 8U : 0U;
+        if (output_capacity < prefix)
+            return status(abi::bad_argument);
         auto reply = surface_values(
-            state.values, selector, input.subspan(4), output_capacity);
-        if (selector != 12 && reply.return_code == abi::success)
-            state.info.values_size =
-                static_cast<std::uint32_t>(state.values.size());
+            state.values, selector, input.subspan(header), output_capacity - prefix);
+        if (prefix && reply.return_code == abi::success) {
+            reply.inband_output.insert(
+                reply.inband_output.begin(), prefix, std::byte { });
+            write_integer(reply.inband_output, 0, mapping->first);
+            write_integer(
+                reply.inband_output, 4, state.info.values_seed.load());
+        }
+        if (selector != 12 && reply.return_code == abi::success) {
+            if (compact && state.values.empty())
+                state.values = empty_surface_values();
+            state.values_size = static_cast<std::uint32_t>(state.values.size());
+            if (compact) {
+                reply.inband_output.resize(seed_size);
+                write_integer(reply.inband_output, 0, ++state.info.values_seed);
+            }
+        }
         return reply;
 #else
         return status(abi::unsupported);

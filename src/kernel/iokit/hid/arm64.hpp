@@ -11,6 +11,7 @@
 
 namespace ilemu::kernel_iokit::hid {
 
+inline constexpr std::uint32_t event_service_client = 0x48494444U; // 'HIDD'
 inline constexpr std::string_view n51_button_service_class = "AppleM68Buttons";
 
 std::uint32_t ensure_arm64_service_locked(

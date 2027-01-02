@@ -1094,6 +1094,7 @@ struct KernelSharedState {
         Baseband,
         NetworkStack,
         AesAccelerator,
+        IpAppender,
     };
     struct IOKitService {
         std::string class_name;

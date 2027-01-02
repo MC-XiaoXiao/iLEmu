@@ -387,6 +387,43 @@ namespace {
         return mach_ipc::enqueue_kernel_reply_locked(state, request, id, payload);
     }
 
+    // The dyld image notifications in task.defs feed kdebug, independently
+    // of TASK_DYLD_INFO. With tracing disabled XNU consumes the OOL copy
+    // without retaining an image list.
+    constexpr std::uint32_t register_dyld_images = 3444;
+    constexpr std::uint32_t unregister_dyld_images = 3445;
+    constexpr std::uint32_t register_dyld_cache = 3447;
+
+    std::uint32_t dyld_notification(
+        const Message& request, std::uint32_t id, std::uint32_t task_pid)
+    {
+        constexpr std::uint32_t image_size = 40; // dyld_kernel_image_info_t
+        const auto& bytes = request.bytes;
+        const auto complex =
+            read_little_word(bytes, header_bits_offset) & message_complex_bit;
+        if (id == register_dyld_cache) {
+            // One inline image, no_cache and private_cache.
+            if (complex || bytes.size() != message_header_size +
+                                               ndr_record_size + image_size +
+                                               2 * word_size)
+                return darwin::mig::bad_arguments;
+            return task_pid == request.sender_pid ? 0U
+                                                  : darwin::mach::invalid_task;
+        }
+        constexpr auto count_offset =
+            complex_descriptor_base + descriptor_size + ndr_record_size;
+        if (!complex || bytes.size() != count_offset + word_size ||
+            read_little_word(bytes, complex_descriptor_count_offset) != 1 ||
+            request.ool_payloads.size() != 1)
+            return darwin::mig::bad_arguments;
+        const auto& images = request.ool_payloads.front();
+        const auto count = read_little_word(bytes, count_offset);
+        if (images.descriptor_offset != complex_descriptor_base ||
+            images.bytes.size() != std::uint64_t { count } * image_size)
+            return darwin::mig::bad_arguments;
+        return count ? 0U : darwin::mach::invalid_address;
+    }
+
     std::optional<std::uint32_t> dispatch_kernel_message(
         KernelSharedState& state, AddressSpace64& memory,
         const DeviceModel& device, Output& output, const ProcessContext& process,
@@ -414,6 +451,13 @@ namespace {
             return vm_mig::arm64_remap::dispatch_locked(state, request, output);
         const auto task = state.task_port_pids.find(request.destination);
         const bool is_task = task != state.task_port_pids.end();
+        if (is_task && state.darwin_version >= DarwinGeneration::Ios10 &&
+            (id == register_dyld_images || id == unregister_dyld_images ||
+                id == register_dyld_cache)) {
+            const auto result = dyld_notification(request, id, task->second);
+            return mach_ipc::enqueue_kernel_reply_locked(
+                state, request, id, std::array { 0U, 1U, result });
+        }
         if (is_task && task_mig::TraceMemory::handles(id))
             return task_mig::TraceMemory::dispatch_locked(
                 memory, state, process.pid, request.destination, request);
@@ -1198,7 +1242,7 @@ namespace {
         KernelSharedState::MachReceiveWaiters::Ticket* ticket = nullptr,
         std::uint64_t* message_size = nullptr,
         std::vector<bsd::sandbox::AuditToken>* senders = nullptr,
-        PendingMachReceive* pending = nullptr)
+        PendingMachReceive* pending = nullptr, bool include_trailer = false)
     {
         using WaitState = KernelSharedState::MachReceiveWaiters::State;
         const auto pid = process.pid;
@@ -1307,7 +1351,9 @@ namespace {
             }
         }
         if (!bytes.empty() && message_size)
-            *message_size = size;
+            *message_size = include_trailer && bytes.size() <= capacity
+                                ? bytes.size()
+                                : size;
         if (!handed_off && bytes.size() > capacity && (options & option_receive_large) != 0)
             return receive_large_status(memory, address, capacity, static_cast<std::uint32_t>(size));
 
@@ -1474,7 +1520,8 @@ struct Arm64DarwinKernel::MachSendWait {
 
 std::optional<std::uint32_t> Arm64DarwinKernel::receive_kevent_mach_message_locked(
     std::uint32_t receive_name, std::uint64_t address, std::uint64_t capacity,
-    std::uint32_t options, std::uint64_t& message_size, SandboxAuditSenders* senders)
+    std::uint32_t options, std::uint64_t& message_size,
+    SandboxAuditSenders* senders, bool include_trailer)
 {
     constexpr std::uint32_t trailer_mask = 0xff00'0000U;
     const auto receive_options =
@@ -1482,7 +1529,7 @@ std::optional<std::uint32_t> Arm64DarwinKernel::receive_kevent_mach_message_lock
         option_receive_timeout;
     const auto result = receive_message(*shared_state_, memory_, *process_,
         receive_name, address, static_cast<std::uint32_t>(capacity),
-        receive_options, 0, nullptr, &message_size, senders);
+        receive_options, 0, nullptr, &message_size, senders, nullptr, include_trailer);
     return result == receive_timed_out ? std::nullopt : result;
 }
 

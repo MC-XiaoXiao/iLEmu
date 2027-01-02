@@ -70,9 +70,10 @@ public:
         struct SharedInfo;
         const std::shared_ptr<GuestPageBacking> shared_ro;
         SharedInfo& info;
+        std::atomic<std::uint32_t>& values_size;
 
     public:
-        DeferredSurface();
+        explicit DeferredSurface(bool compact = false);
         // GPU publications and native IOSurfaceGetSeed observe the same word.
         std::atomic<std::uint32_t>& seed;
         // A page observer can publish the finished frame and retire its GL
@@ -155,9 +156,9 @@ private:
         std::optional<std::uint64_t>* published_generation, std::optional<std::uint32_t> solid);
     enum class SurfaceStorage { Allocated, WrappedPages, WrappedPartialPages };
     struct SurfaceState : DeferredSurface {
-        explicit SurfaceState(bool visible,
+        explicit SurfaceState(bool compact, bool visible,
             SurfaceStorage kind = SurfaceStorage::Allocated, bool tiled_view = false)
-            : globally_visible(visible), storage(kind), tiled(tiled_view) {}
+            : DeferredSurface(compact), globally_visible(visible), storage(kind), tiled(tiled_view) {}
         bool globally_visible;
         SurfaceStorage storage { SurfaceStorage::Allocated };
         bool tiled { };
@@ -212,7 +213,8 @@ private:
         Client client, const SurfaceStore::Backing& surface,
         std::uint32_t data_offset, Mapping mapping);
     kernel_iokit::display::MethodResult create_surface(AddressSpace64& memory,
-        Client client, std::span<const std::byte> input);
+        Client client, std::span<const std::byte> input,
+        std::uint32_t output_capacity);
     kernel_iokit::display::MethodResult wrap_client_image(AddressSpace64& memory,
         Client client, std::span<const std::byte> input);
     kernel_iokit::display::MethodResult wrap_client_pages(AddressSpace64& memory,
@@ -234,6 +236,9 @@ private:
     std::uint32_t present_swap(const Swap& swap);
     std::uint32_t present_ready_swaps();
 
+    // A single IOSurface user-client ABI serves all tasks in this kernel.
+    enum class SurfaceAbi { Unknown, Extended, Compact };
+    SurfaceAbi surface_abi_ { SurfaceAbi::Unknown };
     DisplayState display_;
     SurfaceStore surfaces_;
     std::shared_ptr<SurfaceTransportLease> default_surface_;

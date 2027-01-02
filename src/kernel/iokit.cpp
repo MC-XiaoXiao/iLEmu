@@ -554,6 +554,8 @@ namespace {
         case KernelSharedState::IOKitUserClientKind::Generic:
         case KernelSharedState::IOKitUserClientKind::Baseband:
             return "generic";
+        case KernelSharedState::IOKitUserClientKind::IpAppender:
+            return "ip-appender";
         case KernelSharedState::IOKitUserClientKind::SerialMultiplexer:
             return "serial-multiplexer";
         case KernelSharedState::IOKitUserClientKind::Display:
@@ -609,6 +611,7 @@ namespace {
                 .service_type;
         if (profile == KernelSharedState::IOKitUserClientKind::Generic ||
             profile == KernelSharedState::IOKitUserClientKind::Baseband ||
+            profile == KernelSharedState::IOKitUserClientKind::IpAppender ||
             profile == KernelSharedState::IOKitUserClientKind::NetworkStack ||
             profile ==
                 KernelSharedState::IOKitUserClientKind::SerialMultiplexer ||
@@ -2931,8 +2934,8 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
             dispatch(kernel_iokit::display::dispatch_connect_method,
                 shared_state, process);
             break;
-        // Baseband and IP appender services also use Generic.
         case Kind::Generic:
+        case Kind::IpAppender:
         case Kind::SerialMultiplexer:
             dispatch(kernel_iokit::baseband::dispatch_connect_method,
                 shared_state, process);

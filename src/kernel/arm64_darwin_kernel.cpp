@@ -23,6 +23,7 @@
 #include "bsd/process/resource_monitor.hpp"
 #include "bsd/process/uuid_policy.hpp"
 #include "bsd/security/sandbox.hpp"
+#include "crypto/host_entropy.hpp"
 #include "device_state/darwin_configuration.hpp"
 #include "filesystem/hfs_path_configuration.hpp"
 #include "foundation/address_space64.hpp"
@@ -54,6 +55,7 @@
 #include "mach/task_mig_ids.hpp"
 #include "mach/transport/kernel_reply.hpp"
 #include "mach/transport/port_copyin.hpp"
+#include "mach/vm/arm64_purgable.hpp"
 #include "mach/xnu_scheduler.hpp"
 #include "network/darwin_route_socket.hpp"
 
@@ -419,6 +421,7 @@ Arm64DarwinKernel::~Arm64DarwinKernel()
     clear_mach_waits();
     clear_psynch_waits();
     const std::lock_guard lock { shared_state_->mach_mutex };
+    clear_thread_vouchers_locked();
     const auto registered = shared_state_->arm64_task_address_spaces.find(process_->pid);
     if (registered != shared_state_->arm64_task_address_spaces.end() &&
         registered->second == &memory_)
@@ -581,11 +584,28 @@ void Arm64DarwinKernel::dispatch_platform(Cpu64& cpu)
     }
 }
 
+const std::filesystem::path& Arm64DarwinKernel::working_directory() const
+{
+    const auto it = thread_working_directories_.find(current_thread_slot_);
+    return it == thread_working_directories_.end() ? working_directory_
+                                                   : it->second;
+}
+
+void Arm64DarwinKernel::set_working_directory(
+    std::filesystem::path directory, bool per_thread)
+{
+    if (per_thread)
+        thread_working_directories_.insert_or_assign(
+            current_thread_slot_, std::move(directory));
+    else
+        working_directory_ = std::move(directory);
+}
+
 std::filesystem::path Arm64DarwinKernel::resolve_guest_path(
     std::string_view path, bool follow_final_symlink) const
 {
     const auto resolved = RootfsPathResolver { rootfs_ }.resolve(
-        path, working_directory_, follow_final_symlink);
+        path, working_directory(), follow_final_symlink);
     if (resolved.lexically_normal() == rootfs_)
         return rootfs_;
     std::error_code error;
@@ -614,7 +634,7 @@ std::uint32_t Arm64DarwinKernel::check_guest_path_search_locked(
     const auto check = [&](std::string_view pathname, bool follow_final) {
         std::vector<std::filesystem::path> inspected;
         static_cast<void>(RootfsPathResolver { rootfs_ }.resolve(
-            pathname, working_directory_, follow_final, &inspected));
+            pathname, working_directory(), follow_final, &inspected));
         std::filesystem::path previous;
         for (const auto& entry : inspected) {
             const auto directory = entry.parent_path();
@@ -934,11 +954,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
     std::filesystem::path resolved;
     std::optional<bsd::hfs_disk::Partition> disk;
     std::optional<UnixSocketNode> socket_node;
-    const bool follow = number != 340U && number != 342U;
-    const bool extended = number >= 341U && args[2] != 0;
+    const bool relative = number == 470;
+    constexpr std::uint32_t at_symlink_nofollow = 0x20;
+    const auto options = static_cast<std::uint32_t>(args[3]);
+    if (relative && (options & ~at_symlink_nofollow))
+        return ReturnValue::failure(error::invalid_argument);
+    const bool follow = relative ? !(options & at_symlink_nofollow)
+                                 : number != 340U && number != 342U;
+    const bool extended = !relative && number >= 341U && args[2] != 0;
     std::optional<std::vector<std::byte>> security;
     const auto finish = [&](const std::array<std::byte, 144>& data) {
-        if (!memory_.copy_to_user(args[1], data))
+        if (!memory_.copy_to_user(args[relative ? 2 : 1], data))
             return ReturnValue::failure(error::bad_address);
         return extended ? ReturnValue::failure(bsd::file_security::GuestFileSecurity::copy_out64(
                               memory_, args[2], args[3], security)) : ReturnValue { };
@@ -1005,11 +1031,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
                 return ReturnValue::failure(guest_error(errno));
         }
     } else {
-        const auto path = memory_.read_c_string(args[0], pathname_size);
+        auto path =
+            memory_.read_c_string(args[relative ? 1 : 0], pathname_size);
         if (!path)
             return ReturnValue::failure(error::bad_address);
         if (path->empty())
             return ReturnValue::failure(error::no_entry);
+        if (relative) {
+            if (const auto status_code = resolve_at_path(word(args[0]), *path))
+                return ReturnValue::failure(status_code);
+        }
         resolved = resolve_guest_path(*path, follow);
         const auto& host_path = resolved;
         if (host_path.empty())
@@ -2530,6 +2561,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 464: // openat_nocancel
     case 467: // fchmodat
     case 468: // fchownat
+    case 475: // mkdirat
         if (shared_state_->darwin_version < DarwinGeneration::Ios8)
             return ReturnValue::failure(no_syscall);
         return mutate_file(number, args);
@@ -2559,7 +2591,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case darwin::syscall::posix_semaphore_post:
     case 420: // sem_wait_nocancel
         return bsd_named_semaphore(number, args);
-    case 12: {
+    case 12: // chdir
+    case 348: { // __pthread_chdir
         const auto path = memory_.read_c_string(args[0], pathname_size);
         if (!path)
             return ReturnValue::failure(error::bad_address);
@@ -2588,11 +2621,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
                     resolved, metadata ? metadata->mode : status.st_mode))
                 return ReturnValue::failure(denied);
         }
-        working_directory_ = "/" / resolved.lexically_relative(rootfs_);
+        set_working_directory(
+            ("/" / resolved.lexically_relative(rootfs_)).lexically_normal(),
+            number == 348);
         return { };
     }
     case 13: // fchdir
-        return fchdir(word(args[0]));
+    case 349: // __pthread_fchdir
+        return fchdir(word(args[0]), number == 349);
     case 20:
         return { process_->pid };
     case 24:
@@ -2674,6 +2710,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return { };
     case darwin::syscall::kill:
         return signal_processes(args);
+    case darwin::syscall::terminate_with_payload:
+        if (shared_state_->darwin_version < DarwinGeneration::Ios10)
+            return ReturnValue::failure(no_syscall);
+        return signal_processes(args, true);
     case 39:
         return { process_->parent_pid };
     case 41: // dup
@@ -2751,10 +2791,32 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             memory_, *shared_state_, *process_, output_, static_cast<std::uint32_t>(args[0]),
             static_cast<std::uint32_t>(args[1]), static_cast<std::uint32_t>(args[2]),
             static_cast<std::uint32_t>(args[3]), args[4], word(args[5])));
-    case kernel_bsd::resource_monitor::syscall_number:
+    case kernel_bsd::resource_monitor::syscall_number: {
+        auto target = static_cast<std::uint32_t>(args[0]);
+        const auto flavor = static_cast<std::uint32_t>(args[1]);
+        if (target == UINT32_MAX &&
+            shared_state_->darwin_version >= DarwinGeneration::Ios8) {
+            // RLIMIT_THREAD_CPULIMITS is only valid for the implicit caller.
+            // The high 24 bits of the packed argument are milliseconds.
+            constexpr std::uint32_t thread_cpu_limits = 3;
+            if (flavor == thread_cpu_limits) {
+                const auto packed = static_cast<std::uint32_t>(args[2]);
+                const auto percent = packed & 0xffU;
+                const auto interval =
+                    std::uint64_t { packed >> 8U } * 1'000'000U;
+                if (percent >= 100U || interval == 0)
+                    return ReturnValue::failure(error::invalid_argument);
+                if (!thread_cpu_limit_handler_ ||
+                    !thread_cpu_limit_handler_(
+                        current_thread_slot_, percent, interval))
+                    return ReturnValue::failure(error::io);
+                return { };
+            }
+            target = pid();
+        }
         return ReturnValue::failure(kernel_bsd::resource_monitor::control(
-            memory_, *shared_state_, *process_, static_cast<std::uint32_t>(args[0]),
-            static_cast<std::uint32_t>(args[1]), args[2]));
+            memory_, *shared_state_, *process_, target, flavor, args[2]));
+    }
     case 327: // issetugid
         return { process_->credentials_changed ? 1U : 0U };
     case darwin::syscall::pthread_kill:
@@ -2833,7 +2895,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         auto result = decode_arm64_process_request(memory_,
             number == 59 ? Arm64ProcessOperation::Exec
                          : Arm64ProcessOperation::Spawn,
-            args, working_directory_, shared_state_->darwin_version);
+            args, working_directory(), shared_state_->darwin_version);
         if (result.request) {
             if (const auto error = bsd::sandbox::enforce(
                     *shared_state_, pid(), { .operation = "process-exec" }))
@@ -3127,8 +3189,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 216: // open_dprotected_np
         return open_data_protected(args);
     case darwin::syscall::get_extended_attribute:
+    case darwin::syscall::get_extended_attribute_fd:
     case darwin::syscall::set_extended_attribute:
     case darwin::syscall::set_extended_attribute_fd:
+    case darwin::syscall::remove_extended_attribute:
+    case darwin::syscall::remove_extended_attribute_fd:
     case darwin::syscall::list_extended_attributes:
     case darwin::syscall::list_extended_attributes_fd:
         return extended_attribute(number, args);
@@ -3146,6 +3211,24 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 308: // psynch_rw_unlock
     case 312: // psynch_cvclrprepost
         return psynch_call(cpu, number, args);
+    case 500: { // getentropy
+        if (shared_state_->darwin_version < DarwinGeneration::Ios10)
+            return ReturnValue::failure(no_syscall);
+        std::array<std::byte, 256> bytes;
+        if (args[1] > bytes.size())
+            return ReturnValue::failure(error::invalid_argument);
+        const auto result = std::span { bytes }.first(args[1]);
+        if (!fill_host_entropy(result))
+            return ReturnValue::failure(error::io);
+        return result.empty() || memory_.copy_to_user(args[0], result)
+                   ? ReturnValue { }
+                   : ReturnValue::failure(error::bad_address);
+    }
+    case 515: // ulock_wait
+    case 516: // ulock_wake
+        if (shared_state_->darwin_version < DarwinGeneration::Ios10)
+            return ReturnValue::failure(no_syscall);
+        return ulock_call(cpu, number == 515, args);
     case darwin::proc_info::syscall_number: {
         const auto call = static_cast<std::uint32_t>(args[0]);
         if (call == darwin::proc_info::call_pid_rusage)
@@ -3226,6 +3309,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return ReturnValue::failure(
             *policy == "Sandbox" ? no_syscall : no_mac_policy);
     }
+    case 470: // fstatat64
+        if (shared_state_->darwin_version < DarwinGeneration::Ios8)
+            return ReturnValue::failure(no_syscall);
+        [[fallthrough]];
     case 338:
     case 339:
     case 340:
@@ -3682,6 +3769,18 @@ std::uint64_t Arm64DarwinKernel::dispatch_mach(
     switch (trap) {
     case 10:
         return mach_vm_allocate(args, false);
+    case 11: { // mach_vm_purgable_control
+        auto value = memory_.read32(args[3]);
+        if (!value)
+            return mach::invalid_address;
+        const auto result =
+            vm_mig::arm64_purgable::control_locked(*shared_state_, memory_,
+                args[1], static_cast<std::uint32_t>(args[2]), *value);
+        if (result != mach::success)
+            return result;
+        return memory_.write32(args[3], *value) ? mach::success
+                                                : mach::invalid_address;
+    }
     case 12:
         if (args[2] == 0)
             return mach::success;

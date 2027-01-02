@@ -2,6 +2,7 @@
 
 #include "metal_ir.hpp"
 #include <algorithm>
+#include <mutex>
 
 namespace ilemu {
 namespace {
@@ -78,6 +79,35 @@ namespace {
         return e;
     }
 }
+
+struct MetalLibrary::Archive {
+    std::vector<uint8_t> bitcode;
+    struct Module {
+        size_t offset, size;
+        std::optional<MetalFunction> compiled;
+    };
+    std::vector<Module> modules;
+    std::mutex mutex;
+};
+
+const MetalFunction& MetalLibrary::function(std::string_view name) const
+{
+    auto it = std::ranges::find(functions, name, &MetalFunction::name);
+    if (it == functions.end())
+        fail("unknown function " + std::string(name));
+    if (!archive)
+        return *it;
+    std::lock_guard lock(archive->mutex);
+    auto& module = archive->modules.at(size_t(it - functions.begin()));
+    if (!module.compiled) {
+        auto code = slice(archive->bitcode, module.offset, module.size);
+        auto lib = decode_air(code, it->name, it->stage);
+        check(lib.functions.size() == 1, "missing archive entry");
+        module.compiled.emplace(std::move(lib.functions.front()));
+    }
+    return *module.compiled;
+}
+
 MetalLibrary MetalShaderTranslator::parse_metallib(
     std::span<const uint8_t> bytes) const
 {
@@ -102,6 +132,8 @@ MetalLibrary MetalShaderTranslator::parse_metallib(
     for (size_t i = 0; i < count; i++)
         entries.push_back(tags(functions, cursor));
     MetalLibrary lib;
+    lib.archive = std::make_shared<MetalLibrary::Archive>();
+    lib.archive->bitcode.assign(bitcode.begin(), bitcode.end());
     for (size_t i = 0; i < entries.size(); i++) {
         auto& e = entries[i];
         auto end =
@@ -110,10 +142,12 @@ MetalLibrary MetalShaderTranslator::parse_metallib(
             check(end >= e.offset, "bitcode order");
             e.size = end - e.offset;
         }
-        auto module = decode_air(
-            unwrap(slice(bitcode, e.offset, e.size)), e.name, e.stage);
-        check(module.functions.size() == 1, "missing archive entry");
-        lib.functions.push_back(std::move(module.functions.front()));
+        auto code = unwrap(slice(bitcode, e.offset, e.size));
+        lib.archive->modules.push_back(
+            { size_t(code.data() - bitcode.data()), code.size(), { } });
+        auto& entry = lib.functions.emplace_back();
+        entry.name = std::move(e.name);
+        entry.stage = *e.stage;
     }
     return lib;
 }

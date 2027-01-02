@@ -4,9 +4,11 @@
 
 #include "kernel/arm64_shared_region.hpp"
 
+#include "bsd/vm/shared_region_slide_v2.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/code_signature.hpp"
 #include "foundation/darwin_errno.hpp"
+#include "foundation/file_page_transform.hpp"
 
 #include <array>
 #include <bit>
@@ -146,7 +148,8 @@ std::shared_ptr<const RebasePlan> decode_plan(std::vector<std::byte> metadata,
 
 int rebase(AddressSpace64& memory, const Mapping& data, std::uint32_t slide,
     std::uint64_t info_address, std::uint64_t info_size,
-    const std::filesystem::path& file, int descriptor)
+    const std::filesystem::path& file, int descriptor,
+    const std::shared_ptr<const ImmutableFileView>& view)
 {
     using namespace darwin::error;
     if (info_size < sizeof(SlideInfoV1) || info_size > maximum_slide_info_size)
@@ -157,6 +160,18 @@ int rebase(AddressSpace64& memory, const Mapping& data, std::uint32_t slide,
     std::vector<std::byte> metadata(static_cast<std::size_t>(info_size));
     if (!memory.copy_out(info_address, metadata))
         return bad_address;
+    std::uint32_t version;
+    std::memcpy(&version, metadata.data(), sizeof(version));
+    if (version == 2) {
+        // V2 stores chain links in the pointer itself, even at slide zero.
+        auto transform = prepare_shared_region_slide_v2_64(
+            std::move(metadata), data.size, data.file_offset, slide, view);
+        return memory.transform_file_mapping(data.address, std::move(transform))
+                   ? 0
+                   : invalid_argument;
+    }
+    if (version == 1 && slide == 0)
+        return 0;
     std::optional<GuestFileGeneration> generation;
     if (descriptor >= 0) {
         generation = file_descriptor_generation(descriptor);
@@ -311,9 +326,9 @@ int Arm64SharedRegion::map(const std::filesystem::path& file, std::uint32_t coun
         ++installed;
     }
 
-    if (slide != 0) {
+    if (slide_mapping && (slide != 0 || slide_size != 0)) {
         const auto error = rebase(memory_, *slide_mapping, slide, slide_info, slide_size,
-            file, source_descriptor);
+            file, source_descriptor, verified ? verified->view : nullptr);
         if (error != 0) {
             rollback();
             return error;

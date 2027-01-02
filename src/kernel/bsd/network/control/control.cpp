@@ -7,6 +7,9 @@
 
 #include "kernel/kernel_control.hpp"
 
+#include "foundation/darwin_errno.hpp"
+#include "kernel/kernel_shared_state.hpp"
+
 #include <utility>
 
 namespace ilemu::bsd::kernel_control {
@@ -31,6 +34,33 @@ std::optional<std::string_view> name_for_identifier(std::uint32_t identifier)
     if (identifier == source_identifier)
         return source_name;
     return std::nullopt;
+}
+
+std::uint32_t Endpoint::send(
+    std::span<const std::byte> bytes, KernelSharedState& state, bool privileged)
+{
+    const std::lock_guard lock { mutex };
+    if (!peer)
+        return darwin::error::not_connected;
+    const auto pending = pending_bytes();
+    std::uint32_t error { };
+    switch (peer->identifier) {
+    case statistics_identifier:
+        error = send_statistics(bytes, privileged);
+        break;
+    case source_identifier:
+        error = select_source(bytes, state);
+        break;
+    default:
+        // The offline modem accepts configuration without a reply.
+        break;
+    }
+    if (error)
+        return error;
+    transmitted_bytes += bytes.size();
+    if (pending != pending_bytes())
+        state.note_io_event_transition();
+    return 0;
 }
 
 std::uint32_t Endpoint::enqueue(std::vector<std::byte> reply)

@@ -55,15 +55,24 @@ namespace {
     struct Expr {
         Id id;
         bool ref { }, buffer { };
+        Id swizzle_base { };
     };
     class Parser {
         Tokens tokens;
         size_t pos { };
         MetalIR ir;
         std::map<std::string, Type> types;
+        std::map<std::string, Id> storage_width;
         std::map<std::string, Expr> vars;
         std::vector<std::vector<Field>> structs;
         std::vector<std::pair<size_t, size_t>> globals;
+        struct Helper {
+            Type result;
+            std::vector<std::pair<std::string, Type>> parameters;
+            size_t body;
+        };
+        std::map<std::string, Helper> helpers;
+        std::optional<Id> bias;
         Type result { };
         Attribute returned;
         unsigned nesting { };
@@ -113,7 +122,9 @@ namespace {
                 need("[");
                 a.name = take();
                 if (eat("(")) {
-                    if (a.name == "user" || a.name == "depth")
+                    if (a.name == "user")
+                        a.name += "(" + take() + ")";
+                    else if (a.name == "depth")
                         take();
                     else
                         a.index = number();
@@ -124,7 +135,7 @@ namespace {
             }
             return a;
         }
-        Type parse_type()
+        Type parse_type(Id* scalar_bytes = nullptr)
         {
             Guard guard(nesting);
             while (eat("constexpr") || eat("const") || eat("constant") ||
@@ -148,6 +159,8 @@ namespace {
             auto name = take();
             auto it = types.find(name);
             check(it != types.end(), "unknown type " + name);
+            if (scalar_bytes && storage_width.contains(name))
+                *scalar_bytes = storage_width.at(name);
             return it->second;
         }
         void array(Type& t)
@@ -241,6 +254,55 @@ namespace {
             }
             return args;
         }
+        void helper()
+        {
+            auto type = parse_type();
+            auto name = take();
+            Helper h { type, { }, 0 };
+            need("(");
+            if (!eat(")")) {
+                do {
+                    auto arg = parse_type();
+                    h.parameters.emplace_back(take(), arg);
+                } while (eat(","));
+                need(")");
+            }
+            h.body = pos;
+            need("{");
+            int depth = 1;
+            while (depth) {
+                auto token = take();
+                depth += (token == "{") - (token == "}");
+            }
+            check(
+                helpers.emplace(name, std::move(h)).second, "duplicate helper");
+        }
+        Id inline_call(const Helper& h, const Words& args)
+        {
+            Guard guard(nesting);
+            check(args.size() == h.parameters.size(), "helper argument count");
+            auto outer = vars;
+            auto resume = pos;
+            for (size_t i = 0; i < args.size(); ++i) {
+                auto& [name, type] = h.parameters[i];
+                // By-value parameters are mutable copies, including when
+                // the caller passed a shader input or a constant.
+                auto local = ir.emit(Op::Local, type);
+                ir.emit(Op::Store, { }, { local, ir.convert(args[i], type) });
+                vars[name] = { local, true };
+            }
+            pos = h.body;
+            need("{");
+            while (!eat("return")) {
+                check(peek() != "}" && !statement(), "missing helper return");
+            }
+            auto value = ir.convert(initializer(h.result), h.result);
+            need(";");
+            need("}");
+            pos = resume;
+            vars = std::move(outer);
+            return value;
+        }
         Expr function(std::string name)
         {
             if (name == "threadgroup_barrier") {
@@ -258,10 +320,16 @@ namespace {
             auto args = arguments(")");
             if (types.contains(name))
                 return { construct(types.at(name), args) };
+            if (auto it = helpers.find(name); it != helpers.end())
+                return { inline_call(it->second, args) };
             check(!args.empty(), "empty intrinsic");
             auto t = ir.type(args[0]);
             if (name == "level")
                 return { ir.convert(args[0], f32) };
+            if (name == "bias") {
+                bias = ir.convert(args[0], f32);
+                return { *bias };
+            }
             if (name == "saturate") {
                 name = "clamp";
                 args.push_back(scalar(0));
@@ -355,7 +423,11 @@ namespace {
                             check(args.size() == 2 || args.size() == 3,
                                 "sample arguments");
                             args.insert(args.begin(), image);
-                            e = { ir.emit(Op::Sample, vec4, args) };
+                            bool biased =
+                                args.size() == 4 && bias == args.back();
+                            bias.reset();
+                            e = { ir.emit(
+                                Op::Sample, vec4, args, biased ? "bias" : "") };
                         } else if (member == "read") {
                             check(args.size() == 1 || args.size() == 2,
                                 "read arguments");
@@ -375,6 +447,8 @@ namespace {
                         if (e.ref)
                             e = { ir.access(e.id, ir.literal(i), it->type),
                                 true };
+                        else if (ir.code.at(e.id - 1).op == Op::Construct)
+                            e = { ir.code.at(e.id - 1).args.at(i) };
                         else
                             e = { ir.emit(
                                 Op::Extract, it->type, { e.id }, { }, i) };
@@ -400,7 +474,8 @@ namespace {
                             else {
                                 t.lanes = static_cast<Id>(lanes.size());
                                 lanes.insert(lanes.begin(), { v, v });
-                                e = { ir.emit(Op::Shuffle, t, lanes) };
+                                e = { ir.emit(Op::Shuffle, t, lanes), false,
+                                    false, e.ref ? e.id : 0 };
                             }
                         }
                     }
@@ -437,11 +512,30 @@ namespace {
                 }
                 auto rhs = value(expression(p + (p != 1)));
                 if (p == 1) {
-                    check(lhs.ref && !lhs.buffer, "assignment to non-lvalue");
+                    check((lhs.ref || lhs.swizzle_base) && !lhs.buffer,
+                        "assignment to non-lvalue");
                     if (op != "=")
                         rhs = ir.binary(op.substr(0, 1), value(lhs), rhs);
                     rhs = ir.convert(rhs, ir.type(lhs.id));
-                    ir.emit(Op::Store, { }, { lhs.id, rhs });
+                    if (lhs.swizzle_base) {
+                        auto indices = ir.code.at(lhs.id - 1).args;
+                        auto base = lhs.swizzle_base;
+                        auto type = ir.type(base);
+                        auto v = ir.load(base);
+                        unsigned mask = 0;
+                        for (size_t i = 2; i < indices.size(); ++i) {
+                            auto lane = indices[i];
+                            check(!(mask & (1u << lane)),
+                                "duplicate swizzle assignment");
+                            mask |= 1u << lane;
+                            auto part = ir.emit(Op::Extract, { type.scalar },
+                                { rhs }, { }, Id(i - 2));
+                            v = ir.emit(
+                                Op::Insert, type, { v, part }, { }, lane);
+                        }
+                        ir.emit(Op::Store, { }, { base, v });
+                    } else
+                        ir.emit(Op::Store, { }, { lhs.id, rhs });
                     lhs = { rhs };
                 } else
                     lhs = { ir.binary(op, value(lhs), rhs) };
@@ -467,25 +561,80 @@ namespace {
             }
             return construct(t, items);
         }
+        void sampler_declaration()
+        {
+            need("constexpr");
+            need("sampler");
+            auto name = take();
+            MetalSampler sampler;
+            if (eat("(") && !eat(")")) {
+                do {
+                    auto key = take();
+                    need("::");
+                    auto mode = take();
+                    if (key == "filter" || key == "min_filter" ||
+                        key == "mag_filter") {
+                        check(mode == "linear" || mode == "nearest",
+                            "sampler filter");
+                        if (key != "mag_filter")
+                            sampler.linear_min = mode == "linear";
+                        if (key != "min_filter")
+                            sampler.linear_mag = mode == "linear";
+                    } else if (key == "coord") {
+                        check(mode == "pixel" || mode == "normalized",
+                            "sampler coordinates");
+                        sampler.pixel_coordinates = mode == "pixel";
+                    } else if (key == "mip_filter") {
+                        check(mode == "linear" || mode == "nearest" ||
+                                  mode == "none",
+                            "sampler mip filter");
+                        sampler.linear_mip = mode == "linear";
+                        sampler.max_lod = mode == "none" ? 0.0f : 65504.0f;
+                    } else {
+                        check(key == "address" || key == "s_address" ||
+                                  key == "t_address",
+                            "sampler property");
+                        static const std::map<std::string, MetalAddress> modes {
+                            { "clamp_to_zero", MetalAddress::Zero },
+                            { "clamp_to_edge", MetalAddress::Clamp },
+                            { "repeat", MetalAddress::Repeat },
+                            { "mirrored_repeat", MetalAddress::Mirror }
+                        };
+                        if (key != "t_address")
+                            sampler.s = modes.at(mode);
+                        if (key != "s_address")
+                            sampler.t = modes.at(mode);
+                    }
+                } while (eat(","));
+                need(")");
+            }
+            need(";");
+            vars[name] = { ir.constant_sampler(sampler) };
+        }
         void declaration()
         {
+            if (peek() == "constexpr" && peek(1) == "sampler")
+                return sampler_declaration();
             bool shared = peek() == "threadgroup";
             bool infer = eat("auto");
-            Type t = infer ? Type { } : parse_type();
-            auto name = take();
-            array(t);
-            Id initial = 0;
-            if (eat("=")) {
-                initial = initializer(t);
-                if (infer)
-                    t = ir.type(initial);
-            } else if (peek() == "{")
-                initial = initializer(t);
+            auto base = infer ? Type { } : parse_type();
+            do {
+                auto t = base;
+                auto name = take();
+                array(t);
+                Id initial = 0;
+                if (eat("=")) {
+                    initial = initializer(t);
+                    if (infer)
+                        t = ir.type(initial);
+                } else if (peek() == "{")
+                    initial = initializer(t);
+                Id local = ir.emit(shared ? Op::Shared : Op::Local, t);
+                vars[name] = { local, true };
+                if (initial)
+                    ir.emit(Op::Store, { }, { local, ir.convert(initial, t) });
+            } while (eat(","));
             need(";");
-            Id local = ir.emit(shared ? Op::Shared : Op::Local, t);
-            vars[name] = { local, true };
-            if (initial)
-                ir.emit(Op::Store, { }, { local, ir.convert(initial, t) });
         }
         void outputs(Id v)
         {
@@ -499,7 +648,9 @@ namespace {
             Id location = 0, index = 0;
             for (auto& field : fields(result)) {
                 auto a = field.attribute;
-                if (a.name.empty() || a.name == "user")
+                if (a.name.empty() && ir.stage == Stage::Vertex)
+                    a.name = "user(" + field.name + ")";
+                if (a.name.empty() || a.name.starts_with("user("))
                     a.index = location++;
                 ir.output(
                     ir.emit(Op::Extract, field.type, { v }, { }, index++), a);
@@ -608,7 +759,8 @@ namespace {
         void parameter()
         {
             bool device = peek() == "device" && peek(1) != "const";
-            auto type = parse_type();
+            Id scalar_bytes = 4;
+            auto type = parse_type(&scalar_bytes);
             bool ptr = eat("*");
             eat("&");
             auto name = take();
@@ -622,7 +774,7 @@ namespace {
                           (a.name == "buffer" && type.scalar <= S::Struct),
                     "resource type mismatch");
                 auto r = ir.resource(
-                    type, a, device || type.scalar == S::StorageTexture);
+                    type, a, device || type.scalar == S::StorageTexture, scalar_bytes);
                 if (a.name == "buffer" && !ptr)
                     r = ir.access(r, ir.literal(0), type);
                 vars[name] = { r, true, ptr };
@@ -633,7 +785,9 @@ namespace {
                 Id loc = 0;
                 for (auto& f : fields(type)) {
                     auto attr = f.attribute;
-                    if (attr.name.empty() || attr.name == "user")
+                    if (attr.name.empty() && ir.stage == Stage::Fragment)
+                        attr.name = "user(" + f.name + ")";
+                    if (attr.name.empty() || attr.name.starts_with("user("))
                         attr.index = loc++;
                     members.push_back(ir.input(f.type, attr));
                 }
@@ -663,11 +817,28 @@ namespace {
                                   std::to_string(j)] = { s, j, i };
                 }
             }
+            for (const auto& [name, type] : types)
+                if (name.starts_with("half"))
+                    storage_width[name] = 2;
         }
         MetalLibrary run()
         {
             MetalLibrary lib;
             while (peek() != "<eof>") {
+                if (eat("typedef")) {
+                    Id scalar_bytes = 4;
+                    auto t = parse_type(&scalar_bytes);
+                    auto name = take();
+                    types[name] = t;
+                    storage_width[name] = scalar_bytes;
+                    need(";");
+                    continue;
+                }
+                if (eat("inline") ||
+                    (types.contains(peek()) && peek(2) == "(")) {
+                    helper();
+                    continue;
+                }
                 if (eat("using")) {
                     while (!eat(";"))
                         take();
@@ -678,10 +849,11 @@ namespace {
                     need("{");
                     std::vector<Field> fs;
                     while (!eat("}")) {
-                        auto t = parse_type();
+                        Id scalar_bytes = 4;
+                        auto t = parse_type(&scalar_bytes);
                         auto field = take();
                         array(t);
-                        fs.push_back({ t, field, attribute() });
+                        fs.push_back({ t, field, attribute(), scalar_bytes });
                         need(";");
                     }
                     need(";");

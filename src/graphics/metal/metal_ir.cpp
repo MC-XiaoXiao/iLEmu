@@ -5,26 +5,34 @@
 
 namespace ilemu {
 using namespace metal;
-const MetalFunction& MetalLibrary::function(std::string_view name) const
-{
-    for (auto& f : functions)
-        if (f.name == name)
-            return f;
-    fail("unknown function " + std::string(name));
-}
 MetalRenderPipeline MetalShaderTranslator::link_render_pipeline(
     const MetalFunction& v, const MetalFunction& f) const
 {
     check(
         v.stage == Stage::Vertex && f.stage == Stage::Fragment && v.ir && f.ir,
         "render stage mismatch");
-    for (auto& input : f.inputs)
-        check(std::ranges::any_of(v.outputs,
-                  [&](auto& output) {
-                      return input.location == output.location &&
-                             input.type == output.type;
-                  }),
+    // AIR identifies stage variables by semantic, not their order in
+    // the argument list. Specialized fragments can use just a subset.
+    std::map<std::string, Id> remap;
+    for (auto& input : f.inputs) {
+        auto output =
+            std::ranges::find_if(v.outputs, [&](const auto& candidate) {
+                return input.semantic.empty()
+                           ? input.location == candidate.location
+                           : input.semantic == candidate.semantic;
+            });
+        check(output != v.outputs.end() && input.type == output->type,
             "varying mismatch");
+        if (output->location != input.location)
+            remap.emplace(input.semantic, output->location);
+    }
+    if (!remap.empty()) {
+        auto fragment = *f.ir;
+        for (auto& op : fragment.code)
+            if (op.op == Op::Input && remap.contains(op.name))
+                op.value = remap.at(op.name);
+        return { v, translate(std::move(fragment)) };
+    }
     return { v, f };
 }
 MetalComputePipeline MetalShaderTranslator::link_compute_pipeline(
@@ -130,6 +138,10 @@ Id MetalIR::binary(std::string op, Id a, Id b)
 }
 Id MetalIR::input(Type t, Attribute a)
 {
+    if (stage == Stage::Fragment && a.name == "color") {
+        check(a.index < 8 && t == vec4, "invalid color input");
+        return emit(Op::FramebufferFetch, t, { }, { }, a.index);
+    }
     Type base = t;
     if (a.name == "thread_position_in_grid" ||
         a.name == "thread_position_in_threadgroup" ||
@@ -162,11 +174,117 @@ void MetalIR::output(Id v, Attribute a)
     Id dest = emit(Op::Output, type(v), { }, a.name, a.index);
     emit(Op::Store, { }, { dest, v });
 }
-Id MetalIR::resource(Type t, Attribute attr, bool writable)
+namespace {
+    // The hardware need not expose 16-bit Vulkan storage. Address constant
+    // buffers containing half values as words, keeping Metal's byte layout
+    // even when arithmetic and stage interfaces are widened to float.
+    struct BufferLayout {
+        uint64_t size, alignment;
+        bool has_half;
+    };
+    uint64_t align_offset(uint64_t n, uint64_t a)
+    {
+        return (n + a - 1) / a * a;
+    }
+    BufferLayout buffer_layout(const MetalIR& ir, Type t, Id width,
+        unsigned depth = 0, Id member = UINT32_MAX)
+    {
+        check(depth < 32, "buffer structure nesting");
+        const auto stride = width * (t.lanes == 3 ? 4 : t.lanes);
+        BufferLayout l { stride * t.columns, stride,
+            t.scalar == S::Float && width == 2 };
+        if (t.scalar == S::Struct) {
+            l = { 0, 1, false };
+            Id i = 0;
+            for (const auto& field : ir.structures.at(t.structure)) {
+                const auto child = buffer_layout(
+                    ir, field.type, field.scalar_bytes, depth + 1);
+                l.size = align_offset(l.size, child.alignment);
+                if (i++ == member)
+                    return l;
+                l.size += child.size;
+                l.alignment = std::max(l.alignment, child.alignment);
+                l.has_half |= child.has_half;
+                check(l.size <= UINT32_MAX, "oversized buffer structure");
+            }
+            l.size = align_offset(l.size, l.alignment);
+        }
+        l.size *= std::max(1u, t.array);
+        check(l.size <= UINT32_MAX, "oversized buffer element");
+        return l;
+    }
+}
+Id MetalIR::resource(Type t, Attribute attr, bool writable, Id scalar_bytes)
 {
     check(attr.index < 128 && t.scalar != S::Void && t.scalar != S::Bool,
         "invalid resource");
-    return emit(Op::Resource, t, { }, attr.name,
+    auto r = emit(Op::Resource, t, { }, attr.name,
         attr.index | (writable ? 0x80000000u : 0u));
+    if (!writable && attr.name == "buffer" &&
+        buffer_layout(*this, t, scalar_bytes).has_half)
+        packed_addresses[r] = { r, literal(0), scalar_bytes };
+    return r;
+}
+Id MetalIR::access(Id p, Id index, Type t)
+{
+    auto id = emit(Op::Access, t, { p, index });
+    auto it = packed_addresses.find(p);
+    if (it == packed_addresses.end())
+        return id;
+    auto address = it->second;
+    auto base = type(p);
+    Id delta;
+    if (address.resource != p && !base.array && base.scalar == S::Struct) {
+        const auto& field = code.at(index - 1);
+        check(field.op == Op::Literal, "buffer field index");
+        address.scalar_bytes =
+            structures.at(base.structure).at(field.value).scalar_bytes;
+        delta = literal(Id(buffer_layout(*this, base, 4, 0, field.value).size));
+    } else {
+        // The resource is an implicit array of elements. Subsequent
+        // accesses step by the indexed member's size, including padding.
+        auto stride = buffer_layout(*this, t, address.scalar_bytes).size;
+        delta = binary("*", convert(index, u32), literal(Id(stride)));
+    }
+    address.offset = binary("+", address.offset, delta);
+    packed_addresses[id] = address;
+    return id;
+}
+Id MetalIR::load(Id p)
+{
+    auto it = packed_addresses.find(p);
+    auto t = type(p);
+    if (it == packed_addresses.end())
+        return emit(Op::Load, t, { p });
+    auto [resource, offset, width] = it->second;
+    check(!t.array && t.columns == 1 && t.scalar >= S::Float &&
+              t.scalar <= S::UInt &&
+              (width == 4 || (width == 2 && t.scalar == S::Float)),
+        "packed buffer load");
+    Words lanes;
+    for (Id i = 0; i < t.lanes; ++i) {
+        auto byte = i ? binary("+", offset, literal(i * width)) : offset;
+        auto word = binary(">>", byte, literal(2));
+        auto ptr = emit(Op::Access, u32, { resource, word });
+        auto raw = emit(Op::Load, u32, { ptr });
+        if (width == 2) {
+            auto pair = emit(Op::UnpackHalf, { S::Float, 2 }, { raw });
+            auto lane = binary("&", binary(">>", byte, literal(1)), literal(1));
+            lanes.push_back(emit(Op::Extract, f32, { pair, lane }));
+        } else {
+            lanes.push_back(t.scalar == S::UInt
+                                ? raw
+                                : emit(Op::Bitcast, { t.scalar }, { raw }));
+        }
+    }
+    return t.lanes == 1 ? lanes.front()
+                        : emit(Op::Construct, t, std::move(lanes));
+}
+Id MetalIR::constant_sampler(MetalSampler sampler)
+{
+    check(constant_samplers.size() < 16, "constant sampler count");
+    auto index = Id(constant_samplers.size());
+    constant_samplers.push_back(sampler);
+    return load(resource({ S::Sampler }, { "constant_sampler", index }, false));
 }
 }

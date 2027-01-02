@@ -1881,6 +1881,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 supported_features.fragmentStoresAndAtomics;
             enabled_features.robustBufferAccess =
                 supported_features.robustBufferAccess;
+            enabled_features.depthBiasClamp = supported_features.depthBiasClamp;
+            enabled_features.shaderClipDistance =
+                supported_features.shaderClipDistance;
+            enabled_features.fillModeNonSolid =
+                supported_features.fillModeNonSolid;
             enabled_features.samplerAnisotropy =
                 supported_features.samplerAnisotropy;
             if (enabled_features.samplerAnisotropy) {

@@ -690,11 +690,12 @@ bool SurfaceStore::pin_shared_argb_access(const SharedPages& surface, SurfaceCpu
     return true;
 }
 
-bool SurfaceStore::valid_shared_argb(const SharedPages& surface)
+static bool valid_shared_raster(
+    const SurfaceStore::SharedPages& surface, std::uint32_t pixel_bytes)
 {
     const auto& metadata = surface.mapping.metadata;
-    const auto row_bytes = std::uint64_t { metadata.width } * 4U;
-    return surface_is_32bit(metadata.pixel_format) && metadata.width != 0 &&
+    const auto row_bytes = std::uint64_t { metadata.width } * pixel_bytes;
+    return pixel_bytes && metadata.width != 0 &&
         metadata.height != 0 && row_bytes <= metadata.bytes_per_row &&
         std::uint64_t { metadata.height - 1U } * metadata.bytes_per_row + row_bytes <=
             metadata.allocation_size &&
@@ -702,6 +703,12 @@ bool SurfaceStore::valid_shared_argb(const SharedPages& surface)
         metadata.allocation_size <= surface.mapping.mapping_size - surface.data_offset &&
         surface.mapping.mapping_size % guest_memory_page_size == 0 &&
         surface.pages.size() == surface.mapping.mapping_size / guest_memory_page_size;
+}
+
+bool SurfaceStore::valid_shared_argb(const SharedPages& surface)
+{
+    return surface_is_32bit(surface.mapping.metadata.pixel_format) &&
+           valid_shared_raster(surface, 4);
 }
 
 namespace {
@@ -867,7 +874,9 @@ SurfaceStore::PublishedFrameInfo SurfaceStore::read_frame_pinned(
 std::optional<std::vector<std::uint32_t>> SurfaceStore::read_shared_argb(
     const SharedPages& surface)
 {
-    if (!valid_shared_argb(surface))
+    const auto mask = surface_mask_bytes(surface.mapping.metadata.pixel_format);
+    if (mask ? !valid_shared_raster(surface, mask)
+             : !valid_shared_argb(surface))
         return std::nullopt;
     SurfaceCpuAccessSet access;
     if (!pin_shared_argb_access(surface, access))
@@ -884,12 +893,15 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::gather_argb(const Shared
     // on the same physical page share one lock.
     const bool native_bgra = std::endian::native == std::endian::little &&
         metadata.pixel_format == surface_pixel_format_bgra;
+    const auto mask = surface_mask_bytes(metadata.pixel_format);
+    const auto pixel_bytes = mask ? mask : 4U;
     const auto rows_per_copy = native_bgra &&
         std::uint64_t { metadata.width } * 4U == metadata.bytes_per_row
         ? metadata.height : 1U;
     auto pixels = acquire_pixel_buffer(
         std::size_t { metadata.width } * metadata.height);
-    std::vector<std::byte> buffer(native_bgra ? 0 : std::size_t { metadata.width } * 4U);
+    std::vector<std::byte> buffer(
+        native_bgra ? 0 : std::size_t { metadata.width } * pixel_bytes);
     std::shared_lock<std::shared_mutex> page_lock;
     auto locked_page = surface.pages.size();
     for (std::uint32_t row = 0; row < metadata.height; row += rows_per_copy) {
@@ -921,8 +933,19 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::gather_argb(const Shared
         }
         if (!native_bgra) {
             for (std::uint32_t column = 0; column < metadata.width; ++column) {
-                output[column] = decode_32bit_pixel(
-                    metadata.pixel_format, buffer.data() + std::size_t { column } * 4U);
+                const auto* pixel =
+                    buffer.data() + std::size_t { column } * pixel_bytes;
+                if (!mask) {
+                    output[column] =
+                        decode_32bit_pixel(metadata.pixel_format, pixel);
+                } else {
+                    const auto alpha =
+                        std::to_integer<std::uint32_t>(pixel[mask - 1U]);
+                    const auto luminance =
+                        mask == 2 ? std::to_integer<std::uint32_t>(pixel[0])
+                                  : 0U;
+                    output[column] = (alpha << 24U) | (luminance * 0x010101U);
+                }
             }
         }
     }

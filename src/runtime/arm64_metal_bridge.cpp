@@ -4,7 +4,6 @@
 #include "foundation/macho.hpp"
 #include "foundation/userland_hle64.hpp"
 #include <algorithm>
-#include <cstring>
 
 namespace ilemu {
 using namespace metal_runtime;
@@ -52,37 +51,6 @@ std::optional<Arm64MetalBridge::Functions> Arm64MetalBridge::resolve(
         !f.send || !f.send_super || !f.retain || !f.release ||
         !f.object_class || !f.surface_id)
         return { };
-    // Some Core Animation renderers require the private device protocol,
-    // including a pointer to the driver's limits structure. A public Metal
-    // device cannot satisfy that ABI. Let those clients select their own
-    // fallback while keeping the public API available to applications.
-    if (auto ca = image("/QuartzCore.framework/QuartzCore")) {
-        const auto bytes = ca->bytes();
-        bool priority = false, limits = false;
-        for (const auto& segment : ca->segments()) {
-            for (const auto& section : segment.sections) {
-                if (section.name != "__objc_selrefs" || section.file_offset > bytes.size() ||
-                    section.size > bytes.size() - section.file_offset)
-                    continue;
-                auto refs = bytes.subspan(section.file_offset, section.size);
-                while (refs.size() >= sizeof(Word)) {
-                    Word address;
-                    std::memcpy(&address, refs.data(), sizeof(address));
-                    refs = refs.subspan(sizeof(address));
-                    const auto name = cache.read_vm_c_string(address);
-                    priority |= name == "compilerPropagatesThreadPriority:";
-                    limits |= name == "limits";
-                    if (priority && limits)
-                        break;
-                }
-            }
-        }
-        const auto text = std::ranges::find(ca->segments(), "__TEXT", &MachSegment64::name);
-        if (priority && limits && text != ca->segments().end() && (text->initial_protection & 4)) {
-            f.private_renderer_start = text->vm_address;
-            f.private_renderer_size = text->vm_size;
-        }
-    }
     return f;
 }
 Arm64MetalBridge::Arm64MetalBridge() = default;
@@ -91,7 +59,7 @@ void Arm64MetalBridge::reset() { impl_.reset(); }
 
 bool Arm64MetalBridge::install(UserlandHleRegistry64& api,
     AddressSpace64& memory, Functions f, Word slide,
-    std::shared_ptr<GlesRenderer> renderer)
+    std::shared_ptr<GlesRenderer> renderer, Output* output)
 {
     if (impl_)
         return true;
@@ -100,8 +68,7 @@ bool Arm64MetalBridge::install(UserlandHleRegistry64& api,
             &f.allocate_class, &f.add_protocol, &f.add_method,
             &f.register_class, &f.register_name, &f.create_instance, &f.send,
             &f.send_super, &f.retain, &f.release, &f.object_class,
-            &f.method_description, &f.surface_id, &f.data_size, &f.data_map,
-            &f.private_renderer_start }) {
+            &f.method_description, &f.surface_id, &f.data_size, &f.data_map }) {
         if (!*addr)
             continue;
         if (*addr > UINT64_MAX - slide)
@@ -111,6 +78,7 @@ bool Arm64MetalBridge::install(UserlandHleRegistry64& api,
     auto p = std::make_unique<Impl>(memory);
     p->fn = f;
     p->renderer = std::move(renderer);
+    p->output = output;
     std::vector<uint32_t> code(methods().size() + 3, svc);
     if (code.size() * 4 > page)
         return false;
@@ -144,6 +112,7 @@ void Arm64MetalBridge::inherit(
     auto& src = *parent.impl_;
     auto& p = *(impl_ = std::make_unique<Impl>(memory));
     p.fn = src.fn;
+    p.output = src.output;
     p.gate = src.gate;
     p.strings = src.strings;
     p.used = src.used;
@@ -180,11 +149,6 @@ bool Arm64MetalBridge::dispatch(Arm64State& state, uint32_t thread,
     Word offset = state.pc - 4 - p.gate;
     if (offset % 4 || offset / 4 >= methods().size() + 3)
         return false;
-    if (offset == 4 && state.x[30] - p.fn.private_renderer_start < p.fn.private_renderer_size) {
-        state.x[0] = 0;
-        state.pc = state.x[30];
-        return true;
-    }
     p.display = &display;
     p.pid = pid;
     p.denied = denied;

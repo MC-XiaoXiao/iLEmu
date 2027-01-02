@@ -13,8 +13,11 @@ namespace {
         MetalFormat format;
         uint32_t size;
     };
-    constexpr Format formats[] = { { 10, MetalFormat::R8Unorm, 1 },
-        { 30, MetalFormat::RG8Unorm, 2 }, { 70, MetalFormat::RGBA8Unorm, 4 },
+    constexpr Format formats[] = { { 1, MetalFormat::A8Unorm, 1 },
+        { 10, MetalFormat::R8Unorm, 1 }, { 30, MetalFormat::RG8Unorm, 2 },
+        { 40, MetalFormat::B5G6R5Unorm, 2 },
+        { 41, MetalFormat::A1BGR5Unorm, 2 }, { 42, MetalFormat::ABGR4Unorm, 2 },
+        { 43, MetalFormat::BGR5A1Unorm, 2 }, { 70, MetalFormat::RGBA8Unorm, 4 },
         { 71, MetalFormat::RGBA8Unorm_sRGB, 4 },
         { 80, MetalFormat::BGRA8Unorm, 4 },
         { 81, MetalFormat::BGRA8Unorm_sRGB, 4 },
@@ -28,11 +31,15 @@ namespace {
         for (auto item : formats)
             if (item.code == code)
                 return item;
-        throw std::runtime_error("Unsupported Metal pixel format");
+        throw std::runtime_error(
+            "Unsupported Metal pixel format " + std::to_string(code));
     }
     MetalAddress address(Word mode)
     {
-        check(mode == 0 || mode == 2 || mode == 3);
+        if (mode == 4)
+            return MetalAddress::Zero;
+        check(mode == 0 || mode == 2 || mode == 3,
+            "Unsupported Metal sampler address mode");
         return mode == 0   ? MetalAddress::Clamp
                : mode == 2 ? MetalAddress::Repeat
                            : MetalAddress::Mirror;
@@ -103,6 +110,14 @@ std::shared_ptr<Arm64DisplayResources::NativeImage> Surface::prepare_scanout(
         image->current = false;
     return image->current ? image : nullptr;
 }
+bool Surface::settle_seed()
+{
+    // Metal publishes synchronously after the command buffer completes.
+    // A subsequent writable IOSurface lock invalidates this fence until
+    // the writer publishes its own seed.
+    auto state = publication.lock();
+    return state && state->published_seed.load() == state->seed.load();
+}
 void Surface::upload()
 {
     auto* tracker = SurfaceStore::shared_page_tracker(pages);
@@ -125,6 +140,7 @@ void Surface::publish(Arm64DisplayResources& display)
         { 0, 0, desc.width, desc.height }, { },
         SurfaceStore::ArgbSource::FullSurface, &generation));
     if (auto state = display.deferred_surface(pages)) {
+        publication = state;
         state->producer = shared_from_this();
         image->current = generation.has_value();
     }
@@ -163,12 +179,16 @@ void Arm64MetalBridge::Impl::transfer(
     check(
         row >= width && r.height && r.width && row <= max_transfer / r.height);
     auto data = bytes(ptr, row * (r.height - 1) + width);
+    if (o.texture.linear)
+        lookup(o.owner, Buffer)->sync(memory, true);
     if (o.surface)
         o.surface->upload();
     if (upload) {
         if (o.surface)
             o.surface->image->current = false;
         host->replace_region(o.handle, r, narrow(row), data);
+        if (o.texture.linear)
+            lookup(o.owner, Buffer)->sync(memory, false);
         if (o.surface)
             o.surface->publish(*display);
     } else {
@@ -197,7 +217,9 @@ Task Arm64MetalBridge::Impl::make(Frame& f, Name name, Obj receiver)
         check(o->length && o->length <= max_transfer);
         auto rw = MemoryPermission::Read | MemoryPermission::Write;
         if (no_copy) {
-            check(memory.accessible(desc, o->length, rw));
+            // Read-only image mappings can back sampled textures. Actual
+            // GPU writes still go through the protected guest copyout path.
+            check(memory.accessible(desc, o->length, MemoryPermission::Read));
             o->contents = desc;
         } else {
             o->allocation = &memory;
@@ -214,7 +236,8 @@ Task Arm64MetalBridge::Impl::make(Frame& f, Name name, Obj receiver)
             o->deallocator = co_await send(f, x[5], "copy");
         co_return co_await instance(f, o);
     }
-    if (name.starts_with("newTexture")) {
+    if (name.starts_with("newTexture") ||
+        name.starts_with("newLinearTexture")) {
         auto o = make_object(Texture);
         auto& t = o->texture;
         t.width = narrow(co_await send(f, desc, "width"));
@@ -226,7 +249,16 @@ Task Arm64MetalBridge::Impl::make(Frame& f, Name name, Obj receiver)
         auto usage = co_await sel(f, "usage");
         if (co_await send(f, desc, "respondsToSelector:", usage))
             t.storage = ((co_await send(f, desc, "usage")) & 2) != 0;
-        if (name.ends_with("plane:")) {
+        if (receiver->kind == Buffer) {
+            check(t.levels == 1 && t.height && t.width);
+            auto pitch = narrow(x[4]);
+            auto row = Word(t.width) * format(o->format).size;
+            check(
+                pitch >= row && x[3] <= receiver->length &&
+                Word(pitch) * (t.height - 1) + row <= receiver->length - x[3]);
+            t.linear = MetalTexture::Linear { receiver->handle, x[3], pitch };
+            o->owner = x[0];
+        } else if (name.ends_with("plane:")) {
             check(x[3] && x[4] == 0);
             auto id =
                 static_cast<uint32_t>(co_await call(f, fn.surface_id, x[3]));
@@ -256,11 +288,13 @@ Task Arm64MetalBridge::Impl::make(Frame& f, Name name, Obj receiver)
         MetalSampler s;
         s.linear_min = (co_await send(f, desc, "minFilter")) == 1;
         s.linear_mag = (co_await send(f, desc, "magFilter")) == 1;
-        s.linear_mip = (co_await send(f, desc, "mipFilter")) == 2;
+        const auto mip = co_await send(f, desc, "mipFilter");
+        s.linear_mip = mip == 2;
         s.s = address(co_await send(f, desc, "sAddressMode"));
         s.t = address(co_await send(f, desc, "tAddressMode"));
         co_await send(f, desc, "lodMaxClamp");
-        s.max_lod = std::bit_cast<float>(uint32_t(f.state.v[0][0]));
+        if (mip)
+            s.max_lod = std::bit_cast<float>(uint32_t(f.state.v[0][0]));
         auto o = make_object(Sampler);
         o->handle = host->create_sampler(s);
         co_return co_await instance(f, o);
@@ -375,6 +409,30 @@ Task Arm64MetalBridge::Impl::pipeline(Frame& f, Word desc, Obj o)
     auto colors = co_await send(f, desc, "colorAttachments");
     auto first = co_await send(f, colors, "objectAtIndexedSubscript:", 0);
     p.alpha_blend = ((co_await send(f, first, "isBlendingEnabled")) & 255) != 0;
+    auto& blend = p.blend;
+    blend.write_mask = narrow(co_await send(f, first, "writeMask"));
+    check(blend.write_mask <= 15);
+    if (p.alpha_blend) {
+        auto factor = [](Word value) {
+            check(value <= Word(MetalBlendFactor::OneMinusBlendAlpha));
+            return MetalBlendFactor(value);
+        };
+        auto operation = [](Word value) {
+            check(value <= Word(MetalBlendOp::Max));
+            return MetalBlendOp(value);
+        };
+        blend.source_rgb =
+            factor(co_await send(f, first, "sourceRGBBlendFactor"));
+        blend.destination_rgb =
+            factor(co_await send(f, first, "destinationRGBBlendFactor"));
+        blend.source_alpha =
+            factor(co_await send(f, first, "sourceAlphaBlendFactor"));
+        blend.destination_alpha =
+            factor(co_await send(f, first, "destinationAlphaBlendFactor"));
+        blend.rgb_op = operation(co_await send(f, first, "rgbBlendOperation"));
+        blend.alpha_op =
+            operation(co_await send(f, first, "alphaBlendOperation"));
+    }
     auto vd = co_await send(f, desc, "vertexDescriptor");
     if (vd) {
         auto attrs = co_await send(f, vd, "attributes");
@@ -382,7 +440,8 @@ Task Arm64MetalBridge::Impl::pipeline(Frame& f, Word desc, Obj o)
         for (auto& input : p.vertex.inputs) {
             auto a = co_await send(
                 f, attrs, "objectAtIndexedSubscript:", input.location);
-            if (!(co_await send(f, a, "format")))
+            auto format = narrow(co_await send(f, a, "format"));
+            if (!format)
                 continue;
             auto buffer = narrow(co_await send(f, a, "bufferIndex"));
             auto layout =
@@ -391,7 +450,7 @@ Task Arm64MetalBridge::Impl::pipeline(Frame& f, Word desc, Obj o)
             auto stride = narrow(co_await send(f, layout, "stride"));
             auto step = co_await send(f, layout, "stepFunction");
             p.attributes.push_back(
-                { input.location, buffer, offset, stride, step == 2 });
+                { input.location, buffer, offset, stride, step == 2, format });
         }
     }
     o->handle = host->create_render_pipeline(p);

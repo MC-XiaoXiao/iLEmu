@@ -32,6 +32,8 @@ namespace metal {
         Type type;
         std::string name;
         Attribute attribute { };
+        // Storage width can differ from the widened arithmetic type.
+        Id scalar_bytes { 4 };
     };
     enum class Op {
         Literal,
@@ -54,6 +56,8 @@ namespace metal {
         Math,
         Select,
         Sample,
+        UnpackHalf,
+        FramebufferFetch,
         Read,
         Write,
         Barrier,
@@ -63,7 +67,9 @@ namespace metal {
         Merge,
         Loop,
         Phi,
-        Return
+        Return,
+        Discard,
+        Unreachable
     };
     struct Instruction {
         Op op;
@@ -83,7 +89,14 @@ struct MetalIR {
     MetalStage stage { };
     std::string name;
     std::vector<std::vector<metal::Field>> structures;
+    std::vector<MetalSampler> constant_samplers;
+    struct BufferAddress {
+        Id resource, offset, scalar_bytes;
+    };
+    std::map<Id, BufferAddress> packed_addresses;
     std::vector<metal::Instruction> code;
+    // An empty schedule emits the original instruction order.
+    metal::Words schedule;
     Id labels { };
     Id emit(Op op, Type t = { }, metal::Words args = { },
         std::string text = { }, uint32_t value = 0)
@@ -97,21 +110,21 @@ struct MetalIR {
     {
         return emit(Op::Literal, t, { }, { }, bits);
     }
-    Id load(Id p) { return emit(Op::Load, type(p), { p }); }
-    Id access(Id p, Id index, Type t)
-    {
-        return emit(Op::Access, t, { p, index });
-    }
+    Id load(Id p);
+    Id access(Id p, Id index, Type t);
     void verify_resources();
     Id convert(Id v, Type to);
     Id binary(std::string op, Id a, Id b);
     Id input(Type type, metal::Attribute attr);
     void output(Id value, metal::Attribute attr);
-    Id resource(Type type, metal::Attribute attr, bool writable);
+    Id resource(
+        Type type, metal::Attribute attr, bool writable, Id scalar_bytes = 4);
+    Id constant_sampler(MetalSampler);
     void label(Id n) { emit(Op::Label, { }, { n }); }
     void jump(Id n) { emit(Op::Jump, { }, { n }); }
 };
 namespace metal {
+    void structure_air_branches(MetalIR&);
     MetalFunction translate(MetalIR ir);
     MetalLibrary decode_air(std::span<const uint8_t>,
         std::string_view name = { }, std::optional<Stage> stage = { });
